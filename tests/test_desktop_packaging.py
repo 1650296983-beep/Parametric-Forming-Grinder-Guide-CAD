@@ -61,8 +61,15 @@ def test_tauri_requires_signed_updater_artifacts_and_localhost_endpoint() -> Non
     rust = (ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
     assert 'format!("http://127.0.0.1:{port}")' in rust
     assert ".arg(\"0\")" in rust
-    assert "engine.stop()" in rust
+    assert "engine.take_running()" in rust
+    assert "stop_running_process(" in rust
     assert "fn prepare_for_update" in rust
+    prepare_body = rust.split("fn prepare_for_update", 1)[1].split("\nfn ", 1)[0]
+    assert "engine.take_running()" in prepare_body
+    assert "stop_running_process(" in prepare_body
+    exit_body = rust.split("RunEvent::Exit", 1)[1].split("RunEvent::WindowEvent", 1)[0]
+    assert "engine.take_running()" in exit_body
+    assert "stop_running_process(" in exit_body
 
 
 def test_windows_release_hides_console_and_downloads_use_save_dialog() -> None:

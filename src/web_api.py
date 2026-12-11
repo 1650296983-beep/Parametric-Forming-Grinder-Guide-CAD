@@ -502,10 +502,12 @@ def _run_generation_job(
                     )
                     if release_path is None:
                         raise ValueError("通过校验的正式图纸不存在。")
+                    audit_by_handle = _build_dimension_audit_by_handle(report, task_dir)
                     scene = scene_from_dxf(
                         release_path,
                         _load_matching_machine(request.design),
                         source="release_dxf",
+                        audit_by_handle=audit_by_handle,
                     )
                     result.setdefault("audit_summary", _build_audit_summary(report))
                     result.setdefault("dwg_export", report.get("dwg_export"))
@@ -1485,6 +1487,72 @@ def _read_latest_task_report(task_dir: Path) -> dict[str, Any] | None:
     except (OSError, json.JSONDecodeError):
         return None
     return payload if isinstance(payload, dict) else None
+
+
+def _load_dimension_audit_entries_from_disk(
+    report: dict[str, Any] | None,
+    task_dir: Path | None,
+) -> list[dict[str, Any]]:
+    resolved_task_dir = task_dir.resolve() if task_dir is not None else None
+    candidates: list[Path] = []
+    if isinstance(report, dict) and resolved_task_dir is not None:
+        paths_map = report.get("paths") if isinstance(report.get("paths"), dict) else {}
+        for key in (
+            "dimension_audit_json",
+            "dimension_definition_point_audit_json",
+            "dimension_audit",
+        ):
+            raw_path = paths_map.get(key) or report.get(key)
+            resolved = _resolve_report_artifact_path(raw_path, resolved_task_dir)
+            if resolved is not None and resolved not in candidates:
+                candidates.append(resolved)
+    if resolved_task_dir is not None and resolved_task_dir.is_dir():
+        for candidate in sorted(resolved_task_dir.glob("**/*dimension_definition_point_audit.json")):
+            if candidate.is_symlink():
+                continue
+            resolved = candidate.resolve()
+            if (
+                resolved.is_file()
+                and resolved.is_relative_to(resolved_task_dir)
+                and resolved not in candidates
+            ):
+                candidates.append(resolved)
+    for candidate in candidates:
+        try:
+            payload = json.loads(read_text_with_retry(candidate))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("dimensions"), list):
+            return payload["dimensions"]
+    return []
+
+
+def _build_dimension_audit_by_handle(
+    report: dict[str, Any] | None,
+    task_dir: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build a handle -> audit entry mapping for release scene annotation."""
+    dimensions: Any = None
+    if isinstance(report, dict):
+        dim_audit = report.get("dimension_definition_point_audit")
+        if isinstance(dim_audit, dict):
+            dimensions = dim_audit.get("dimensions")
+    if not isinstance(dimensions, list) or not dimensions:
+        dimensions = _load_dimension_audit_entries_from_disk(report, task_dir)
+    if not isinstance(dimensions, list):
+        return {}
+    audit_by_handle: dict[str, dict[str, Any]] = {}
+    for entry in dimensions:
+        if not isinstance(entry, dict):
+            continue
+        raw_handle = entry.get("dimension_handle") or entry.get("handle")
+        if raw_handle is None:
+            continue
+        handle = str(raw_handle).strip()
+        if not handle or handle == "0":
+            continue
+        audit_by_handle[handle] = entry
+    return audit_by_handle
 
 
 def _normalized_task_audit(report: dict[str, Any]) -> dict[str, Any]:

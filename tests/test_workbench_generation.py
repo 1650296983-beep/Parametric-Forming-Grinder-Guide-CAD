@@ -146,7 +146,43 @@ def test_actual_job_has_one_history_id_snapshot_and_final_release_scene(job_envi
     result = progress['result']
     final_path = Path(result['report']['paths']['release_dxf'])
     assert final_path.is_file()
-    assert progress['scene'] == scene_from_dxf(final_path, load_machine_config(machine_id), source='release_dxf')
+    audit_dimensions = result['report']['dimension_definition_point_audit']['dimensions']
+    assert audit_dimensions
+    audit_by_handle = {
+        str(entry['dimension_handle']): entry
+        for entry in audit_dimensions
+        if entry.get('dimension_handle')
+    }
+    assert audit_by_handle
+    assert progress['scene'] == scene_from_dxf(
+        final_path,
+        load_machine_config(machine_id),
+        source='release_dxf',
+        audit_by_handle=audit_by_handle,
+    )
+    dim_primitives = [
+        primitive
+        for view in progress['scene']['views']
+        for primitive in view['primitives']
+        if 'dim_handle' in primitive
+    ]
+    assert dim_primitives
+    audited_primitives = [
+        primitive for primitive in dim_primitives if primitive['dim_handle'] in audit_by_handle
+    ]
+    assert audited_primitives
+    assert {primitive['dim_handle'] for primitive in audited_primitives} == set(audit_by_handle)
+    seen_roles: set[str] = set()
+    for primitive in audited_primitives:
+        entry = audit_by_handle[primitive['dim_handle']]
+        assert primitive['audit_ok'] is True
+        assert isinstance(primitive['point_error'], float)
+        assert 0.0 <= primitive['point_error'] <= 0.01
+        expected_role = entry.get('role') or entry.get('dimension_role')
+        if expected_role:
+            assert isinstance(primitive.get('role'), str) and primitive['role']
+            seen_roles.add(primitive['role'])
+    assert {'slot_width', 'guide_thickness', 'section_center_opening'}.issubset(seen_roles)
     stages = [event['stage'] for event in progress['events']]
     expected_stages = [
         'queued', 'preparing', 'outline', 'cavity', 'dimensions',
@@ -344,10 +380,11 @@ def test_finish_passed_happens_only_after_scene_and_complete_emit(
         }
         return {'task_id': task_id, 'ok': True, 'release_allowed': True, 'report': report}
 
-    def fake_scene(path, _machine, *, source):
+    def fake_scene(path, _machine, *, source, audit_by_handle=None):
         task_id = path.parents[1].name
         rec = WebTaskRepository(job_environment).get(task_id)
         status_during_scene.append(rec.status if rec else 'missing')
+        assert audit_by_handle == {}
         return {'source': source, 'units': 'mm', 'coordinate_system': 'svg_y_down', 'views': []}
 
     monkeypatch.setattr(api, 'generate_design', fake_generate)
@@ -435,3 +472,90 @@ def test_lifespan_shutdown_closes_worker_and_recreates_on_next_boot(
             assert not getattr(api._GENERATION_WORKER, '_shutdown', False)
 
     asyncio.run(exercise())
+
+
+def test_dimension_audit_by_handle_maps_report_and_falls_back_to_audit_json(
+    job_environment: Path,
+    monkeypatch,
+) -> None:
+    # 1) Embedded dimensions support both `dimension_handle` and `handle` keys.
+    embedded = api._build_dimension_audit_by_handle(
+        {
+            'dimension_definition_point_audit': {
+                'dimensions': [
+                    {'dimension_handle': 'A1', 'dimension_role': 'slot_width', 'bound_to_geometry': True, 'point_error': 0.0001},
+                    {'handle': 'B2', 'role': 'guide_thickness', 'audit_ok': True, 'point_error': 0.0002},
+                    {'dimension_handle': '0', 'dimension_role': 'ignored'},
+                ]
+            }
+        }
+    )
+    assert set(embedded) == {'A1', 'B2'}
+    assert embedded['A1']['dimension_role'] == 'slot_width'
+    assert embedded['B2']['role'] == 'guide_thickness'
+
+    # 2) Fallback to `dimension_audit_json` path when report does not embed `dimensions`.
+    task_dir = job_environment / 'auditpath001'
+    audit_file = task_dir / 'artifacts' / 'reports' / 'custom_audit.json'
+    audit_file.parent.mkdir(parents=True)
+    audit_file.write_text(
+        json.dumps(
+            {
+                'dimensions': [
+                    {'dimension_handle': 'C3', 'dimension_role': 'section_center_opening', 'bound_to_geometry': True, 'point_error': 0.0003},
+                ]
+            }
+        ),
+        encoding='utf-8',
+    )
+    from_explicit_path = api._build_dimension_audit_by_handle(
+        {'paths': {'dimension_audit_json': str(audit_file)}},
+        task_dir,
+    )
+    assert list(from_explicit_path) == ['C3']
+
+    # 3) Fallback to globbing `*dimension_definition_point_audit.json` inside task_dir during a job.
+    captured_audit: list[dict] = []
+
+    def fake_generate(request, user, *, initialized_task):
+        task_id, current_task_dir, _ = initialized_task
+        release = current_task_dir / 'artifacts' / 'final.dxf'
+        audit_json = current_task_dir / 'artifacts' / 'reports' / 'guide_dimension_definition_point_audit.json'
+        release.parent.mkdir(parents=True, exist_ok=True)
+        audit_json.parent.mkdir(parents=True, exist_ok=True)
+        release.write_bytes(b'dxf')
+        audit_json.write_text(
+            json.dumps(
+                {
+                    'dimensions': [
+                        {
+                            'dimension_handle': 'D4',
+                            'dimension_role': 'lower_wheel_notch_opening',
+                            'bound_to_geometry': True,
+                            'point_error': 0.0004,
+                        }
+                    ]
+                }
+            ),
+            encoding='utf-8',
+        )
+        report = {
+            'release_allowed': True,
+            'paths': {'release_dxf': str(release)},
+            'dimension_definition_point_audit': {'release_allowed': True},
+        }
+        return {'task_id': task_id, 'ok': True, 'release_allowed': True, 'report': report}
+
+    def capture_scene(_path, _machine, *, source, audit_by_handle=None):
+        captured_audit.append(dict(audit_by_handle or {}))
+        return {'source': source, 'units': 'mm', 'coordinate_system': 'svg_y_down', 'views': []}
+
+    monkeypatch.setattr(api, 'generate_design', fake_generate)
+    monkeypatch.setattr(api, 'scene_from_dxf', capture_scene)
+    monkeypatch.setattr(api, 'validate_design', lambda value: {})
+
+    api.create_generation_job(api.GenerationRequest(design=design()), LOCAL_ADMIN)
+    api._GENERATION_WORKER.submit(lambda: None).result(timeout=10)
+    assert len(captured_audit) == 1
+    assert set(captured_audit[0]) == {'D4'}
+    assert captured_audit[0]['D4']['dimension_role'] == 'lower_wheel_notch_opening'
