@@ -225,6 +225,15 @@ class ReliefSpec:
     relief_count: int = 4
     relief_size: float = 1.0
 
+    def __post_init__(self) -> None:
+        if self.relief_count != 4:
+            raise ValueError(
+                f"避空数量必须为 4（四处侧部避空 + 中心固定 2-R0.50 拓扑），"
+                f"当前收到 {self.relief_count}；请使用 4-1 或 4-0.6 等格式。"
+            )
+        if self.relief_size <= 0:
+            raise ValueError("避空直径必须大于 0。")
+
     @property
     def relief_label(self) -> str:
         return f"{self.relief_count}-R{format_dimension(self.relief_size / 2.0)}"
@@ -235,44 +244,77 @@ class ProductPreFormTolerance:
     upper: float = 0.0
     lower: float = 0.0
 
+    def __post_init__(self) -> None:
+        if self.upper < self.lower - 1e-12:
+            raise ValueError(
+                f"宽度上公差 ({self.upper:g}) 不能小于下公差 ({self.lower:g})。"
+            )
+
 
 CompanyTileSpec = FinishedSpec
+
+
+def _tolerance_group_pattern(prefix: str) -> str:
+    number = r"[+-]?\d+(?:\.\d+)?"
+    unsigned = r"\d+(?:\.\d+)?"
+    return (
+        r"(?:\s*[（(]\s*(?:"
+        r"(?P<" + prefix + r"_upper>" + number + r")\s*[/／]\s*(?P<" + prefix + r"_lower>" + number + r")"
+        r"|"
+        r"(?:±|\+\s*/?\s*-)\s*(?P<" + prefix + r"_sym>" + unsigned + r")"
+        r")\s*[）)])?"
+    )
+
+
+def _extract_tolerance_pair(
+    values: dict[str, float | None],
+    prefix: str,
+    nominal: float,
+    label: str,
+) -> tuple[float | None, float | None]:
+    sym = values.get(f"{prefix}_sym")
+    if sym is not None:
+        upper = float(sym)
+        lower = -float(sym)
+    else:
+        upper = values.get(f"{prefix}_upper")
+        lower = values.get(f"{prefix}_lower")
+    if upper is None or lower is None:
+        return None, None
+    if upper < lower - 1e-12:
+        raise ValueError(
+            f"{label}上公差 ({upper:g}) 不能小于下公差 ({lower:g})。"
+        )
+    min_limit = nominal + lower
+    if min_limit <= 0.0:
+        raise ValueError(
+            f"{label}最小极限尺寸（{nominal:g} + {lower:g} = {min_limit:g} mm）必须大于 0。"
+        )
+    return upper, lower
 
 
 def parse_relief_spec(label: str) -> ReliefSpec:
     pattern = re.compile(r"^\s*(?P<count>\d+)\s*-\s*(?P<size>\d+(?:\.\d+)?)\s*$")
     match = pattern.match(label)
     if not match:
-        raise ValueError("Relief spec must use format count-size, for example 4-1 or 4-0.6.")
+        raise ValueError("避空规格格式必须为 数量-直径（如 4-1 或 4-0.6）。")
     count = int(match.group("count"))
     size = float(match.group("size"))
-    if count <= 0:
-        raise ValueError("relief_count must be greater than 0.")
+    if count != 4:
+        raise ValueError(
+            f"避空数量必须为 4（四处侧部避空 + 中心固定 2-R0.50 拓扑），"
+            f"当前收到 {count}；请使用 4-1 或 4-0.6 等格式。"
+        )
     if size <= 0:
-        raise ValueError("relief_size must be greater than 0.")
+        raise ValueError("避空直径必须大于 0。")
     return ReliefSpec(relief_count=count, relief_size=size)
 
 
 def parse_company_tile_spec(spec: str, require_chord_tolerance: bool = True) -> FinishedSpec:
     """Parse company format: R_outer * R_inner * chord_width * length * thickness."""
     sep = r"\s*[*xX×]\s*"
-    number = r"[+-]?\d+(?:\.\d+)?"
-    chord_width = (
-        r"(?P<chord_width>\d+(?:\.\d+)?)"
-        r"(?:\s*[（(]\s*(?P<tol_upper>"
-        + number
-        + r")\s*[/／]\s*(?P<tol_lower>"
-        + number
-        + r")\s*[）)])?"
-    )
-    thickness = (
-        r"(?P<thickness>\d+(?:\.\d+)?)"
-        r"(?:\s*[（(]\s*(?P<thickness_tol_upper>"
-        + number
-        + r")\s*[/／]\s*(?P<thickness_tol_lower>"
-        + number
-        + r")\s*[）)])?"
-    )
+    chord_width = r"(?P<chord_width>\d+(?:\.\d+)?)" + _tolerance_group_pattern("tol")
+    thickness = r"(?P<thickness>\d+(?:\.\d+)?)" + _tolerance_group_pattern("thickness_tol")
     pattern = re.compile(
         r"^\s*R(?P<R_outer>\d+(?:\.\d+)?)"
         + sep
@@ -295,6 +337,15 @@ def parse_company_tile_spec(spec: str, require_chord_tolerance: bool = True) -> 
         )
 
     values = {name: (None if value is None else float(value)) for name, value in match.groupdict().items()}
+    for field_name in ("R_outer", "R_inner", "chord_width", "length", "thickness"):
+        if values[field_name] <= 0:
+            raise ValueError(f"{field_name} must be greater than 0.")
+    chord_tol_upper, chord_tol_lower = _extract_tolerance_pair(
+        values, "tol", values["chord_width"], "弦宽"
+    )
+    thick_tol_upper, thick_tol_lower = _extract_tolerance_pair(
+        values, "thickness_tol", values["thickness"], "厚度"
+    )
     tile_spec = FinishedSpec(
         raw=spec,
         R_outer_finished=values["R_outer"],
@@ -302,15 +353,11 @@ def parse_company_tile_spec(spec: str, require_chord_tolerance: bool = True) -> 
         chord_width=values["chord_width"],
         length=values["length"],
         finished_thickness=values["thickness"],
-        chord_width_tolerance_upper=values.get("tol_upper"),
-        chord_width_tolerance_lower=values.get("tol_lower"),
-        thickness_tolerance_upper=values.get("thickness_tol_upper"),
-        thickness_tolerance_lower=values.get("thickness_tol_lower"),
+        chord_width_tolerance_upper=chord_tol_upper,
+        chord_width_tolerance_lower=chord_tol_lower,
+        thickness_tolerance_upper=thick_tol_upper,
+        thickness_tolerance_lower=thick_tol_lower,
     )
-
-    for field_name in ("R_outer_finished", "R_inner_finished", "chord_width", "length", "finished_thickness"):
-        if getattr(tile_spec, field_name) <= 0:
-            raise ValueError(f"{field_name} must be greater than 0.")
 
     if require_chord_tolerance and not tile_spec.has_chord_width_tolerance:
         raise ValueError(
@@ -358,31 +405,9 @@ def parse_company_bread_spec(spec: str) -> FinishedSpec:
 def parse_block_spec(spec: str) -> BlockSpec:
     """Parse QG 38002 block format: length * width * thickness."""
     sep = r"\s*[*xX×]\s*"
-    number = r"[+-]?\d+(?:\.\d+)?"
-    length = (
-        r"(?P<length>\d+(?:\.\d+)?)"
-        r"(?:\s*[（(]\s*(?P<length_tol_upper>"
-        + number
-        + r")\s*[/／]\s*(?P<length_tol_lower>"
-        + number
-        + r")\s*[）)])?"
-    )
-    width = (
-        r"(?P<width>\d+(?:\.\d+)?)"
-        r"(?:\s*[（(]\s*(?P<width_tol_upper>"
-        + number
-        + r")\s*[/／]\s*(?P<width_tol_lower>"
-        + number
-        + r")\s*[）)])?"
-    )
-    thickness = (
-        r"(?P<thickness>\d+(?:\.\d+)?)"
-        r"(?:\s*[（(]\s*(?P<thickness_tol_upper>"
-        + number
-        + r")\s*[/／]\s*(?P<thickness_tol_lower>"
-        + number
-        + r")\s*[）)])?"
-    )
+    length = r"(?P<length>\d+(?:\.\d+)?)" + _tolerance_group_pattern("length_tol")
+    width = r"(?P<width>\d+(?:\.\d+)?)" + _tolerance_group_pattern("width_tol")
+    thickness = r"(?P<thickness>\d+(?:\.\d+)?)" + _tolerance_group_pattern("thickness_tol")
     pattern = re.compile(
         r"^\s*"
         + length
@@ -397,22 +422,30 @@ def parse_block_spec(spec: str) -> BlockSpec:
     if not match:
         raise ValueError("Block specification must use format: length*width*thickness, for example 8.94*3*2.5.")
     values = {name: (None if value is None else float(value)) for name, value in match.groupdict().items()}
-    block_spec = BlockSpec(
+    for field_name in ("length", "width", "thickness"):
+        if values[field_name] <= 0:
+            raise ValueError(f"{field_name} must be greater than 0.")
+    length_tol_upper, length_tol_lower = _extract_tolerance_pair(
+        values, "length_tol", values["length"], "方块长度"
+    )
+    width_tol_upper, width_tol_lower = _extract_tolerance_pair(
+        values, "width_tol", values["width"], "方块宽度"
+    )
+    thick_tol_upper, thick_tol_lower = _extract_tolerance_pair(
+        values, "thickness_tol", values["thickness"], "方块厚度"
+    )
+    return BlockSpec(
         raw=spec,
         length=values["length"],
         width=values["width"],
         thickness=values["thickness"],
-        length_tolerance_upper=values.get("length_tol_upper"),
-        length_tolerance_lower=values.get("length_tol_lower"),
-        width_tolerance_upper=values.get("width_tol_upper"),
-        width_tolerance_lower=values.get("width_tol_lower"),
-        thickness_tolerance_upper=values.get("thickness_tol_upper"),
-        thickness_tolerance_lower=values.get("thickness_tol_lower"),
+        length_tolerance_upper=length_tol_upper,
+        length_tolerance_lower=length_tol_lower,
+        width_tolerance_upper=width_tol_upper,
+        width_tolerance_lower=width_tol_lower,
+        thickness_tolerance_upper=thick_tol_upper,
+        thickness_tolerance_lower=thick_tol_lower,
     )
-    for field_name in ("length", "width", "thickness"):
-        if getattr(block_spec, field_name) <= 0:
-            raise ValueError(f"{field_name} must be greater than 0.")
-    return block_spec
 
 
 def validate_company_tile_spec(

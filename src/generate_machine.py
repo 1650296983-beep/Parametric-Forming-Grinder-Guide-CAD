@@ -9,9 +9,10 @@ import re
 import ezdxf
 
 from .block_geometry import BlockGuideSection, build_block_guide_section
-from .dxf_writer import write_dxf
+from .dxf_writer import build_dxf_document, write_dxf
 from .generation_progress import emit, geometry_ready
 from .dual_guide_release_audit import write_dimension_definition_point_audit
+from .groove_profile import resolve_arc_center_side, uses_lower_arc_center_rule
 from .guide_design_input import build_single_guide_profile_from_input
 from .global_rules import BLOCK_THICKNESS_CLEARANCE
 from .geometry import (
@@ -127,26 +128,27 @@ def main() -> int:
     report_json = report_dir / f"{name}_report.json"
     dimension_audit_json = report_dir / f"{name}_dimension_definition_point_audit.json"
 
-    write_dxf(
+    debug_doc = build_dxf_document(
         profile,
-        debug_dxf,
         output_mode="debug",
         machine_id=args.machine_id,
         machine_config_override=machine,
     )
+    debug_dxf.parent.mkdir(parents=True, exist_ok=True)
+    debug_doc.saveas(debug_dxf)
     geometry_ready(debug_dxf, machine)
     emit("candidate")
     if release_dxf.exists():
         release_dxf.unlink()
     if release_candidate_dxf.exists():
         release_candidate_dxf.unlink()
-    write_dxf(
+    release_doc = build_dxf_document(
         profile,
-        release_candidate_dxf,
         output_mode="release",
         machine_id=args.machine_id,
         machine_config_override=machine,
     )
+    release_doc.saveas(release_candidate_dxf)
     emit("preview")
     if isinstance(profile, TileSection):
         write_png_preview(
@@ -163,6 +165,7 @@ def main() -> int:
         profile,
         machine,
         dimension_audit_json,
+        doc=release_doc,
     )
     report = write_validation_report_json(
         profile,
@@ -175,21 +178,17 @@ def main() -> int:
         release_inspection_dxf=release_candidate_dxf,
         input_rule=input_rule,
         dimension_definition_point_audit=dimension_audit,
+        release_doc=release_doc,
     )
     if report["release_allowed"]:
         emit("promotion")
         release_candidate_dxf.replace(release_dxf)
-        write_validation_report_json(
-            profile,
-            parsed_spec,
-            machine,
-            debug_dxf=debug_dxf,
-            release_dxf=release_dxf,
-            preview_png=png_path,
-            report_path=report_json,
-            release_inspection_dxf=release_dxf,
-            input_rule=input_rule,
-            dimension_definition_point_audit=dimension_audit,
+        report["paths"]["release_inspection_dxf"] = str(release_dxf)
+        if isinstance(report.get("inspection"), dict):
+            report["inspection"]["dxf_path"] = str(release_dxf)
+        report_json.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2),
+            encoding="utf-8",
         )
     else:
         release_candidate_dxf.unlink(missing_ok=True)
@@ -319,6 +318,12 @@ def _build_profile(
             }.get(machine.wheel_positions[0])
             if first_wheel_side is None:
                 raise ValueError("Block-to-tile currently requires an upper or lower first wheel.")
+            radii = (tile_spec.R_outer_finished, tile_spec.R_inner_finished)
+            arc_center_side = (
+                "lower"
+                if uses_lower_arc_center_rule(radii)
+                else resolve_arc_center_side(first_wheel_side)
+            )
             return tile_spec, build_block_to_tile_section(
                 tile_spec,
                 block_preform,
@@ -343,6 +348,7 @@ def _build_profile(
                 ),
                 center_opening=machine.section_center_opening,
                 arc_side=first_wheel_side,
+                arc_center_side=arc_center_side,
             )
         if tolerance is not None:
             tile_spec = replace(
@@ -379,6 +385,7 @@ def _build_profile(
         slot_clearance=block_slot_clearance,
         outer_width=block_outer_width,
         slot_base_height=12.0 if machine is None else machine.section_slot_base_height,
+        center_opening=2.0 if machine is None else machine.section_center_opening,
         thickness_clearance_mid=(
             default_block_thickness_clearance
             if thickness_clearance_mid is None

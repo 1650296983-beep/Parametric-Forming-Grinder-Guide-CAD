@@ -4,7 +4,11 @@ from dataclasses import asdict, dataclass, replace
 from math import cos, radians, sin
 from typing import Any
 
-from .block_geometry import BlockGuideSection, build_block_guide_section
+from .block_geometry import (
+    BlockGuideSection,
+    build_block_guide_section,
+    validate_section_cavity_geometry,
+)
 from .geometry import (
     TileSection,
     build_block_to_tile_section,
@@ -255,6 +259,7 @@ def build_single_guide_profile_from_input(
             profile_type = "flat_arc_big_r_block_preform"
             r_source = "max(finished_product_R_outer, finished_product_R_inner)"
 
+        validate_section_cavity_geometry(profile, machine)
         decision = GuideDesignDecision(
             finished_product_spec=finished_raw,
             pre_grinding_spec=pre_grinding_raw,
@@ -312,6 +317,7 @@ def build_single_guide_profile_from_input(
         slot_base_height=machine.section_slot_base_height,
         center_opening=machine.section_center_opening,
     )
+    validate_section_cavity_geometry(profile, machine)
     decision = GuideDesignDecision(
         finished_product_spec=finished_raw,
         pre_grinding_spec=pre_grinding_raw,

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from math import atan2, cos, degrees, pi, sin, sqrt
 from typing import Iterable, Literal, Union
 
+from .block_geometry import validate_section_cavity_geometry
 from .global_rules import (
     LARGE_TILE_THICKNESS_CLEARANCE,
     LARGE_TILE_WIDTH_THRESHOLD,
@@ -243,13 +244,15 @@ def build_tile_section(
         center_opening=center_opening,
     )
     forming_profile = build_forming_profile(forming_spec, allowance=allowance, guide_spec=guide_spec)
-    return TileSection(
+    section = TileSection(
         finished_spec=spec,
         forming_spec=forming_spec,
         guide_spec=guide_spec,
         finished_profile=finished_profile,
         forming_profile=forming_profile,
     )
+    validate_section_cavity_geometry(section)
+    return section
 
 
 def build_block_to_tile_section(
@@ -319,7 +322,7 @@ def build_block_to_tile_section(
         arc_side=arc_side,
         arc_center_side=resolved_arc_center_side,
     )
-    return TileSection(
+    section = TileSection(
         finished_spec=finished_spec,
         forming_spec=forming_spec,
         guide_spec=guide_spec,
@@ -330,6 +333,8 @@ def build_block_to_tile_section(
         arc_side=arc_side,
         arc_center_side=resolved_arc_center_side,
     )
+    validate_section_cavity_geometry(section)
+    return section
 
 
 def build_block_to_bread_section(
@@ -392,7 +397,7 @@ def build_block_to_bread_section(
         profile_type="forming",
         arc_side=arc_side,
     )
-    return TileSection(
+    section = TileSection(
         finished_spec=finished_spec,
         forming_spec=forming_spec,
         guide_spec=guide_spec,
@@ -402,6 +407,8 @@ def build_block_to_bread_section(
         preform_block_spec=preform_spec,
         arc_side=arc_side,
     )
+    validate_section_cavity_geometry(section)
+    return section
 
 
 def build_bread_profile(

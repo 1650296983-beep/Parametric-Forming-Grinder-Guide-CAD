@@ -2,15 +2,15 @@
 
 校验分为几何校验、DXF 检查、机台配置检查、尺寸一致性检查和报告完整性检查。
 
-## 矩形槽避空前置检查
+## 截面型腔与避空前置检查
 
-参数计算阶段必须检查 `guide_thickness > relief_size`，以及
-`slot_width > center_opening + max(2 * relief_size, 2 * 0.50 + relief_size)`。
-前者和宽度第一项保留生成器已有必要条件；第二项确保槽顶平面有正长度，避免
-侧部外避空与中心固定 R0.50 圆弧相交。`relief_size` 为四处侧部避空的直径，
-中心固定 R0.50 保持不变。计算与画图调用同一检查函数；输入不满足时
-返回中文 HTTP 422，说明当前槽宽、开口、避空直径/半径和限制值，不启动子进程，
-不创建图纸任务或正式 DXF。检查通过后仍须执行完整几何和正式图校验。
+参数计算阶段必须通过统一的 `validate_section_cavity_geometry` 覆盖全部三种型腔拓扑（矩形槽、`block_to_tile` 一平一弧、`same_r_tile` 上下同 R）：
+
+1. 必须满足 `guide_thickness > relief_size`，以及 `slot_width > center_opening + max(2 * relief_size, 2 * 0.50 + relief_size)`。前者和宽度第一项保留生成器已有必要条件；第二项确保槽顶平面或主弧保留段有正长度，避免侧部外避空与中心固定 R0.50 圆弧相交。`relief_size` 为四处侧部避空的直径（`relief_count` 必须为 `4`），中心固定 R0.50 保持不变。
+2. 含主圆弧的拓扑（`block_to_tile`、`same_r_tile`）必须满足 `slot_width < 2 * R_form`，且侧部避空交点与中心 R0.50 外切点保持严格顺序（`center_left_arc_tangent.x > upper_left_intersection.x`、`lower_left_intersection.x < lower_right_intersection.x`），防止生成反向线段或 `>180°` 绕圈主圆弧。
+3. 所有拓扑均须检查导轨外框上下边界净空：型腔顶部过渡高度（中心 R0.50 圆心/颈部起点及侧部避空上沿）必须严格小于外框高度 `outer_height`，槽底避空下沿必须严格大于 `0`，防止 `bed_618` 等高槽底机台在厚料时型腔顶穿导轨上表面。
+
+计算与画图调用同一检查函数；输入不满足时返回中文 HTTP 422（`BlockReliefGeometryError`），说明当前槽宽、开口、避空直径/半径或高度超限值，不启动子进程，不创建图纸任务或正式 DXF。检查通过后仍须执行完整几何和正式图校验。
 
 开口先按 `min(slot_width * 0.30, machine.section_center_opening)` 向下取两位小数，
 其中使用机台配置上限；三头机双导轨（上上上）按 2026-11-16 用户要求改为 2.00 mm，其他机台上限不变。例如槽宽 3.03 mm、上限 2.00 mm 时，
@@ -62,10 +62,10 @@ side_clearance_height = guide_outer_height - slot_base_height - guide_thickness 
 
 ## 旧图元残留校验
 
-release 中不得残留旧规格参数化槽口图元。检查对象包括：
+release 中不得残留旧规格参数化槽口图元。单导轨检查 `_check_old_parametric_geometry_absent` 必须先从实际模型空间 `FIXED_TEMPLATE` 外框定位真实截面工作区坐标（不得硬编码 `(0, 0..27)`）。检查对象包括：
 
-- 固定模板层中位于槽口工作区的旧槽口圆弧；
-- 固定模板层中位于槽口工作区的旧槽口线段；
+- 固定模板层中位于实际截面工作区的旧槽口圆弧；
+- 固定模板层中位于实际截面工作区且非外框/通宽基准线的旧槽口线段；
 - 旧规格尺寸文本；
 - debug/reference 图层。
 
@@ -87,7 +87,9 @@ release 中不得残留旧规格参数化槽口图元。检查对象包括：
 
 三者误差不得超过 0.001 mm。带公差槽宽必须先按标准文件公式计算原始值，再按 0.01 mm 机台精度输出，例如 `4.50(-0.02/-0.05)` 输出 `4.52±0.01`。
 
-`R_form` 原生半径标注数量必须由最终成型磨前型腔拓扑决定，而不是由机台或成品 R 数量决定：矩形槽为 `0`，一平一弧为 `1`，上下同 R 型腔为 `2`。每个 `R_form` 标注的定义点必须绑定对应的真实主圆弧。模板 `DIMENSION` 只可复用样式和文字布局；复制前必须移除旧 `DIMASSOC` 关联，再以最终几何重新建立定义点，禁止继承模板历史关联。
+`R_form` 原生半径标注数量必须由最终成型磨前型腔拓扑决定，而不是由机台或成品 R 数量决定：矩形槽每节为 `0`，一平一弧每节为 `1`，上下同 R 型腔每节为 `2`（双导轨两节合计分别为 `0`、`2`、`4`，`triple_double_down_up_up` 与 `triple_double_up_up_up` 均严格强制）。每个 `R_form` 标注的定义点必须绑定对应的真实保留主圆弧，且其渲染 `*D` 标注块的引出线/箭头必须与 `defpoint4` 同步一致。主圆弧短弧扫角审计（`0° < sweep < 180°`）同时覆盖单导轨与双导轨的 `block_to_tile` 和 `same_r_tile`。模板 `DIMENSION` 只可复用样式和文字布局；复制前必须移除旧 `DIMASSOC` 关联，再以最终几何重新建立定义点，禁止继承模板历史关联。
+
+槽宽与导轨厚度的圆角虚拟基准审计（`_rounded_slot_virtual_datum_is_valid`）仅在定义点未直接落于实体几何时生效，且必须校验定义点位于当前节 `PARAM_SLOT` 避空包络内（槽宽对应左右槽壁，导轨厚度须位于槽壁包络内且虚拟角点与避空圆心重合），禁止槽壁外的悬空定义点通过审计。
 
 截面尺寸角色（外框宽高、槽宽、导轨厚度、中心开口、槽底高度、顶部间隙、4-避空直径、2-R0.5、`R_form`）由模板尺寸自身几何族识别并写入 XDATA `CAD_DIM_ROLE`，再由 `src/section_dimension_spec.py` 按当前 `SlotDimensionGeometry` 重新发射。审计以该角色为准；未分类尺寸、未占用载体或拓扑已不存在的角色（如矩形槽的旧 R）都会使 release 失败。审计报告仍沿用历史标签：`slot_base_height` 在等于机台固定槽底高度时记为 `fixed_slot_base_12`，避空半径/直径记为 `relief`。
 
@@ -126,7 +128,7 @@ release 中不得残留旧规格参数化槽口图元。检查对象包括：
 
 重建后的槽型参数区内不得存在未绑定角色的线性尺寸。参数区按同节 `slot_width` 尺寸的 X 跨度和 `guide_thickness` 尺寸的 Y 区间确定；落入该区域且角色仍为 `other_release_dimension` 的尺寸视为旧模板残留，禁止 release。机台外框、固定台阶和跨槽总尺寸不在参数区内，不受此规则影响。
 
-所有尺寸文字之间必须保留至少 `1.2 mm` 的净间隙。保存 DXF 前统一执行布局：仅对线性尺寸沿其尺寸线法向平移 `group 10`，`defpoint2`/`defpoint3` 保持绑定实测几何，测量值不变；半径、直径和角度尺寸不得平移。单次位移不超过 `24 mm`，仍无法消除碰撞时保留原布局并由 `dimension_text_overlaps` 禁止 release。布局结果和剩余碰撞写入尺寸审计 JSON。
+所有尺寸文字之间必须保留至少 `1.2 mm` 的净间隙。保存 DXF 前统一执行布局：线性尺寸沿其尺寸线法向平移 `group 10`，`defpoint2`/`defpoint3` 保持绑定实测几何，测量值不变；半径/直径尺寸仅在碰撞不可避免时平移文字，并同步更新标注块引出线自由端与箭头方向，保持 `defpoint`/`defpoint4` 绑定实测圆弧不变。单次位移不超过 `24 mm`，仍无法消除碰撞时保留原布局并由 `dimension_text_overlaps` 禁止 release。双导轨全部精度、侧视、重复图元及轮廓审计均必须在最终布局完成后执行。布局结果和剩余碰撞写入尺寸审计 JSON。
 
 跨机台矩阵审计由 `scripts/dimension_matrix_audit.py` 固定执行：7 机台 × 3 条工艺路径 × 7 档槽宽 × 3 档厚度，双导轨必须复用 `DualGuideTemplateEngine`。`bed_618` 在厚度 `6.55 mm` 时机台 27 mm 截面高度不足以容纳 `20.9 mm` 槽底加导轨厚度，整组记录为已知不可制造组合，不视为回归失败。
 
@@ -152,7 +154,7 @@ R0.50 决定，不得随槽宽外移；主 R 的实际圆心必须位于 `arc_si
 中点 X 必须在左槽边外、右侧弧的中点 X 必须在右槽边外。任一短内弧、扫角
 反向或只有部分避空被修正时，禁止 release。双导轨的两节必须分别通过。
 
-所有机台 release 均必须执行：参数图元重复审计、完整 DIMENSION 定义点审计、关键尺寸角色审计和两位小数显示审计。任一失败不得晋级正式 `release.dxf`。砂轮半径审计使用任务输入值，默认 `R80`。
+所有机台 release 均必须执行：参数图元重复审计、完整 DIMENSION 定义点审计、关键尺寸角色审计、侧视砂轮圆弧与外轮廓端点连通性审计（误差 `<= 0.001 mm`，按任务输入砂轮半径而非硬编码 `R80`）、上下砂轮缺口安全审计（含 `BlockGuideSection` 与 `TileSection`）和两位小数显示审计。单导轨与双导轨的失败原因均通过 `src/validation_report.py::build_audit_summary` 与 `validation_failure_message` 输出统一中文诊断。任一失败不得晋级正式 `release.dxf`。砂轮半径审计使用任务输入值，默认 `R80`。
 
 ## report.json
 

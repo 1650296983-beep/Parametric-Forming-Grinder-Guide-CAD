@@ -77,6 +77,16 @@ def inspect_release_dxf(
 
     path = Path(dxf_path)
     doc = ezdxf.readfile(path)
+    return inspect_release_doc(profile, machine, doc, dxf_path=path)
+
+
+def inspect_release_doc(
+    profile: TileSection | BlockGuideSection,
+    machine: MachineConfig,
+    doc: Any,
+    *,
+    dxf_path: str | Path | None = None,
+) -> dict[str, Any]:
     audit = doc.audit()
     checks = [
         _check(
@@ -93,6 +103,7 @@ def inspect_release_dxf(
         _check_block_to_tile_relief_topology(doc, profile),
         _check_four_relief_arcs_are_outer(doc, profile),
         _check_section_contour_closure(doc, machine),
+        _check_side_wheel_arc_outer_connectivity(doc, machine),
         *_dimension_consistency_checks(doc, profile, machine),
     ]
     lower_notch_check = _check_lower_wheel_notch_safety(doc, profile, machine)
@@ -132,7 +143,7 @@ def inspect_release_dxf(
             ]
         )
     return {
-        "dxf_path": str(path),
+        "dxf_path": "" if dxf_path is None else str(dxf_path),
         "release_allowed": all(check.ok for check in checks),
         "checks": [check.as_dict() for check in checks],
     }
@@ -161,7 +172,7 @@ def _check_block_to_tile_main_arc_sweeps(
     doc,
     profile: TileSection | BlockGuideSection,
 ) -> InspectionCheck:
-    if not isinstance(profile, TileSection) or profile.process_type != "block_to_tile":
+    if not isinstance(profile, TileSection):
         return _check("block_to_tile_main_arc_sweeps", True, {"applicable": False})
     radius = profile.forming_spec.R_form
     sweeps = [
@@ -170,15 +181,88 @@ def _check_block_to_tile_main_arc_sweeps(
         if entity.dxf.layer == "PARAM_SLOT"
         and abs(float(entity.dxf.radius) - radius) <= TOLERANCE
     ]
-    valid = bool(sweeps) and all(TOLERANCE < sweep < 180.0 - TOLERANCE for sweep in sweeps)
+    if profile.process_type == "tile":
+        expected_count = 3
+    elif profile.arc_side == "upper" or profile.process_type == "block_to_bread":
+        expected_count = 2
+    else:
+        expected_count = 1
+    valid = (
+        len(sweeps) == expected_count
+        and all(TOLERANCE < sweep < 180.0 - TOLERANCE for sweep in sweeps)
+    )
     return _check(
         "block_to_tile_main_arc_sweeps",
         valid,
         {
             "applicable": True,
+            "process_type": profile.process_type,
             "radius": round(radius, 6),
+            "expected_arc_count": expected_count,
             "sweeps_deg": [round(sweep, 6) for sweep in sweeps],
             "requires_short_production_arc": True,
+        },
+    )
+
+
+def _check_side_wheel_arc_outer_connectivity(
+    doc: Any,
+    machine: MachineConfig,
+) -> InspectionCheck:
+    """Verify every side-view wheel arc connects cleanly to the outer frame."""
+    radius = machine.wheel_radius
+    expected_count = len(machine.wheel_positions)
+    layout = machine.side_layout
+    side_lines = [
+        entity
+        for entity in doc.modelspace().query("LINE")
+        if entity.dxf.layer == "SIDE_TEMPLATE"
+    ]
+    wheel_arcs = [
+        entity
+        for entity in doc.modelspace().query("ARC")
+        if entity.dxf.layer == "SIDE_TEMPLATE"
+        and abs(float(entity.dxf.radius) - radius) <= TOLERANCE
+        and layout.left_x - 1.0 <= float(entity.dxf.center.x) <= layout.right_x + 1.0
+    ]
+    disconnected = []
+    max_gap = 0.0
+    for arc in wheel_arcs:
+        for endpoint_name, endpoint in (
+            ("start", arc.start_point),
+            ("end", arc.end_point),
+        ):
+            nearest_gap = min(
+                (
+                    endpoint.distance(point)
+                    for line in side_lines
+                    for point in (line.dxf.start, line.dxf.end)
+                ),
+                default=float("inf"),
+            )
+            if nearest_gap != float("inf"):
+                max_gap = max(max_gap, nearest_gap)
+            if nearest_gap > TOLERANCE:
+                disconnected.append(
+                    {
+                        "handle": str(arc.dxf.handle),
+                        "endpoint": endpoint_name,
+                        "point": [round(float(endpoint.x), 6), round(float(endpoint.y), 6)],
+                        "nearest_gap": (
+                            None if nearest_gap == float("inf") else round(nearest_gap, 6)
+                        ),
+                    }
+                )
+    ok = len(wheel_arcs) == expected_count and not disconnected
+    return _check(
+        "side_wheel_arc_outer_connectivity",
+        ok,
+        {
+            "wheel_radius": round(radius, 6),
+            "expected_wheel_arc_count": expected_count,
+            "actual_wheel_arc_count": len(wheel_arcs),
+            "max_endpoint_gap": round(max_gap, 6),
+            "disconnected_endpoints": disconnected,
         },
     )
 
@@ -297,19 +381,69 @@ def _check_formula_text_absent(doc) -> InspectionCheck:
     return _check("formula_text_absent", not formula_texts, {"formula_texts": formula_texts})
 
 
+def _locate_section_frame_bounds(
+    doc: Any,
+    profile: TileSection | BlockGuideSection,
+) -> tuple[float, float, float, float, float]:
+    """Locate the actual section frame (left, right, bottom, top, center_x) in modelspace."""
+    guide = profile.guide_spec
+    param_xs: list[float] = []
+    for entity in doc.modelspace():
+        if entity.dxf.layer != "PARAM_SLOT":
+            continue
+        if entity.dxftype() == "LINE":
+            param_xs.extend([float(entity.dxf.start.x), float(entity.dxf.end.x)])
+        elif entity.dxftype() == "ARC":
+            param_xs.append(float(entity.dxf.center.x))
+    param_center_x = (
+        (min(param_xs) + max(param_xs)) / 2.0 if param_xs else guide.slot_center_offset
+    )
+
+    horizontal_candidates = []
+    for entity in doc.modelspace().query("LINE"):
+        if entity.dxf.layer != "FIXED_TEMPLATE":
+            continue
+        start = entity.dxf.start
+        end = entity.dxf.end
+        dx = abs(float(end.x) - float(start.x))
+        dy = abs(float(end.y) - float(start.y))
+        if dy > 0.01:
+            continue
+        if not (abs(dx - guide.outer_width) <= 0.5 or 30.0 <= dx <= 40.5):
+            continue
+        left_x, right_x = sorted((float(start.x), float(end.x)))
+        if param_xs and not (left_x - 1.0 <= param_center_x <= right_x + 1.0):
+            continue
+        horizontal_candidates.append((left_x, right_x, float(start.y)))
+
+    if horizontal_candidates:
+        left_x, right_x, bottom_y = min(horizontal_candidates, key=lambda item: item[2])
+        top_y = bottom_y + guide.outer_height
+        return left_x, right_x, bottom_y, top_y, (left_x + right_x) / 2.0
+
+    half_outer = guide.outer_width / 2.0
+    slot_center = param_center_x
+    return (
+        slot_center - half_outer,
+        slot_center + half_outer,
+        0.0,
+        guide.outer_height,
+        slot_center,
+    )
+
+
 def _check_old_parametric_geometry_absent(doc, profile: TileSection | BlockGuideSection) -> InspectionCheck:
     residues = []
     guide = profile.guide_spec
-    half_outer = guide.outer_width / 2.0
-    slot_center = guide.slot_center_offset
-    min_x = slot_center - half_outer
-    max_x = slot_center + half_outer
-    min_y = 0.0
-    max_y = guide.outer_height
+    min_x, max_x, min_y, max_y, slot_center = _locate_section_frame_bounds(doc, profile)
     if isinstance(profile, TileSection):
-        suspicious_radii = {round(profile.forming_spec.R_form, 6), round(guide.relief.relief_size / 2.0, 6)}
+        suspicious_radii = {
+            round(profile.forming_spec.R_form, 6),
+            round(guide.relief.relief_size / 2.0, 6),
+            0.5,
+        }
     else:
-        suspicious_radii = {round(guide.relief.relief_size / 2.0, 6)}
+        suspicious_radii = {round(guide.relief.relief_size / 2.0, 6), 0.5}
 
     for entity in doc.modelspace():
         if entity.dxf.layer != "FIXED_TEMPLATE":
@@ -317,31 +451,44 @@ def _check_old_parametric_geometry_absent(doc, profile: TileSection | BlockGuide
         if entity.dxftype() == "ARC":
             center = entity.dxf.center
             radius = round(float(entity.dxf.radius), 6)
-            if min_x <= center.x <= max_x and min_y - 30.0 <= center.y <= max_y + 5.0:
-                if radius in suspicious_radii or radius <= 2.0:
+            if min_x - 2.0 <= float(center.x) <= max_x + 2.0 and min_y - 50.0 <= float(center.y) <= max_y + 20.0:
+                if radius in suspicious_radii or radius < 50.0:
                     residues.append(_entity_summary(entity))
         elif entity.dxftype() == "LINE":
             start = entity.dxf.start
             end = entity.dxf.end
-            inside_slot_area = (
-                slot_center - 8.0 <= start.x <= slot_center + 8.0
-                and slot_center - 8.0 <= end.x <= slot_center + 8.0
-                and guide.slot_base_height - 2.0 <= start.y <= guide.outer_height + 0.5
-                and guide.slot_base_height - 2.0 <= end.y <= guide.outer_height + 0.5
+            inside_frame = (
+                min_x - TOLERANCE <= float(start.x) <= max_x + TOLERANCE
+                and min_x - TOLERANCE <= float(end.x) <= max_x + TOLERANCE
+                and min_y - TOLERANCE <= float(start.y) <= max_y + 0.5
+                and min_y - TOLERANCE <= float(end.y) <= max_y + 0.5
             )
-            is_fixed_frame = (
-                abs(start.y - end.y) <= TOLERANCE
-                and (abs(start.y) <= TOLERANCE or abs(start.y - guide.outer_height) <= TOLERANCE)
-            ) or (
-                abs(start.x - end.x) <= TOLERANCE
-                and (abs(abs(start.x) - half_outer) <= TOLERANCE)
+            if not inside_frame:
+                continue
+            is_outer_horizontal = abs(float(start.y) - float(end.y)) <= TOLERANCE and (
+                abs(float(start.y) - min_y) <= TOLERANCE
+                or abs(float(start.y) - max_y) <= TOLERANCE
             )
-            if inside_slot_area and not is_fixed_frame:
+            is_outer_vertical = abs(float(start.x) - float(end.x)) <= TOLERANCE and (
+                abs(float(start.x) - min_x) <= TOLERANCE
+                or abs(float(start.x) - max_x) <= TOLERANCE
+            )
+            is_full_width_datum = (
+                abs(float(start.y) - float(end.y)) <= TOLERANCE
+                and abs(min(float(start.x), float(end.x)) - min_x) <= TOLERANCE
+                and abs(max(float(start.x), float(end.x)) - max_x) <= TOLERANCE
+            )
+            if not (is_outer_horizontal or is_outer_vertical or is_full_width_datum):
                 residues.append(_entity_summary(entity))
     return _check(
         "old_parametric_geometry_absent",
         not residues,
-        {"residue_count": len(residues), "residues": residues[:20]},
+        {
+            "frame_bounds": [round(min_x, 3), round(max_x, 3), round(min_y, 3), round(max_y, 3)],
+            "slot_center_x": round(slot_center, 3),
+            "residue_count": len(residues),
+            "residues": residues[:20],
+        },
     )
 
 
@@ -627,7 +774,7 @@ def _check_lower_wheel_notch_safety(
     profile: TileSection | BlockGuideSection,
     machine: MachineConfig,
 ) -> InspectionCheck | None:
-    if not isinstance(profile, TileSection) or "下" not in machine.wheel_positions:
+    if "下" not in machine.wheel_positions:
         return None
     side = _build_machine_side(profile, machine)
     measured = _measure_lower_wheel_notch_opening_from_geometry(doc, side, machine)
@@ -640,7 +787,7 @@ def _check_lower_wheel_notch_safety(
         "lower_wheel_notch_safety",
         within_limit and matches_report,
         {
-            "product_length": round(profile.finished_spec.length, 6),
+            "product_length": round(profile.process_length, 6),
             "opening_limit": _round_optional(opening_limit),
             "opening_measured_from_geometry": _round_optional(measured),
             "opening_report_value": round(expected_report_value, 6),
@@ -883,7 +1030,14 @@ def _check_required_process_dimensions(
     machine: MachineConfig,
 ) -> InspectionCheck:
     side = _build_machine_side(profile, machine)
-    expectations = _required_dimension_expectations(doc, profile, machine, side)
+    try:
+        expectations = _required_dimension_expectations(doc, profile, machine, side)
+    except ValueError as exc:
+        return _check(
+            "required_dimension_roles",
+            False,
+            {"error": str(exc), "roles": {}},
+        )
     required_roles = (
         REQUIRED_BLOCK_TO_BREAD_DIMENSION_ROLES
         if isinstance(profile, BlockGuideSection)

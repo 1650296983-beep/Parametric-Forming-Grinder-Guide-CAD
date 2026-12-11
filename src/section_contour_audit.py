@@ -12,10 +12,12 @@ def build_section_contour_closure_audit(
     *,
     expected_sections: int,
     tolerance: float = ENDPOINT_TOLERANCE,
+    doc: Any | None = None,
 ) -> dict[str, Any]:
-    import ezdxf
+    if doc is None:
+        import ezdxf
 
-    doc = ezdxf.readfile(dxf_path)
+        doc = ezdxf.readfile(dxf_path)
     return build_modelspace_section_contour_closure_audit(
         doc.modelspace(),
         expected_sections=expected_sections,

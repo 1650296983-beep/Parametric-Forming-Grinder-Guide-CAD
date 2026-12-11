@@ -36,8 +36,9 @@ tolerance
 ```
 
 旧字段 `finished_product_spec`、`pre_grinding_shape`、
-`finished_product_shape` 仅作为兼容别名保留。槽型由
-`src/groove_profile.py::determine_groove_profile` 集中决策，绘图函数不得
+`finished_product_shape` 仅作为兼容别名保留。单导轨（`src/guide_design_input.py`）
+与双导轨（`src/dual_guide_input.py`）均统一经由
+`src/groove_profile.py::determine_groove_profile` 集中决策，并共享规格别名归一化与面包型长宽段序消歧逻辑，绘图函数不得
 自行按 R 数量重复判断。返回结果至少包含 `groove_profile`、`flat_side`、
 `arc_side`、`arc_radius`、`arc_center_side`、`dimension_source`、
 `confidence` 和 `warnings`。
@@ -69,10 +70,7 @@ finished_shape = bread -> process_type = block_to_bread_rectangular
 `10.00 mm`，只翻转型腔主弧的曲率方向：主弧仍与第一砂轮同侧，另一侧仍
 为平面，但主弧圆心改到弧的下方。`10.00 mm` 恰好相等时不得翻转。
 该阈值不得改变 R 的选取规则，也不得覆盖用户明确输入的同 R 瓦型磨前形态。
-判定原因、阈值、圆心方向和导轨厚度基准必须写入输入规则审计。翻转后
-导轨厚度取整个型腔的最窄间距。圆心翻到下方后，下弧向上凸，最窄处为
-主弧中心最高点到对侧平面；原有圆心在上、下弧向下凹时，最窄处仍在弧的
-两端，禁止套用翻转分支的弓高补偿。四处 R0.50 避空不改变该工艺尺寸基准。
+判定原因、阈值、圆心方向和导轨厚度基准必须写入输入规则审计。仅当主弧位于下侧（`arc_side = lower`）且圆心翻到下方后，下弧向上凸入型腔，最窄处为主弧中心最高点到对侧平面（`guide_thickness_reference = narrowest_gap_between_arc_apex_and_opposing_plane`）；当主弧位于上侧（`arc_side = upper`）时，圆心原本即在下方，上弧向上背离下平面，最窄处仍在弧的两端（`guide_thickness_reference = standard_cavity_base_datum`），禁止套用翻转分支的弓高补偿；原有下弧圆心在上、下弧向下凹时同理。四处 R0.50 避空不改变该工艺尺寸基准。
 示例：
 
 ```text
@@ -217,7 +215,7 @@ guide_thickness = 3.35 + 0.12 = 3.47
 
 ## 槽口和避空
 
-导轨槽宽按 `docs/slot_width_rules.md` 执行。默认避空为 `4-1`：
+导轨槽宽按 `docs/slot_width_rules.md` 执行。默认避空为 `4-1`（`relief_count` 必须为 `4`，输入非 4 处避空时必须拒绝并返回中文错误）：
 
 - `relief_count = 4`
 - `relief_size = 1.0`

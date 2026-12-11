@@ -112,7 +112,7 @@ def test_block_side_view_rejects_missing_machine_recipe():
 
 
 def test_block_slot_width_uses_explicit_tolerance_average():
-    spec = parse_block_spec("9.1*4(-0.05/-0.02)*3")
+    spec = parse_block_spec("9.1*4(-0.02/-0.05)*3")
     profile = build_block_guide_section(spec, slot_reference="width", slot_clearance=0.05)
 
     assert profile.guide_spec.guide_slot_width == pytest.approx(4.02)
