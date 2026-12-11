@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DrawingCanvas } from "./DrawingCanvas";
+import { animateGateAuditDots, useStepperGlide } from "./motion";
 import { useToast } from "./Toast";
 import { CopyIconButton, CrossfadeIcon } from "./UiControls";
 import { usePersistentState } from "./usePersistentState";
@@ -261,6 +262,7 @@ export function GateAuditStrip({
   hasDwgFile,
   inspectionPassed,
   dimensionPointsPassed,
+  animateKey = null,
   onOpenSettings,
 }: {
   auditSummary?: AuditSummary | null;
@@ -269,8 +271,18 @@ export function GateAuditStrip({
   hasDwgFile?: boolean;
   inspectionPassed?: boolean;
   dimensionPointsPassed?: boolean;
+  animateKey?: string | null;
   onOpenSettings?: () => void;
 }) {
+  const stripRef = useRef<HTMLDivElement>(null);
+  const lastAnimatedKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!animateKey || lastAnimatedKeyRef.current === animateKey) return;
+    lastAnimatedKeyRef.current = animateKey;
+    return animateGateAuditDots(stripRef.current);
+  }, [animateKey]);
+
   const closedOk =
     auditSummary?.contour_closed ??
     (inspectionPassed != null ? inspectionPassed : releaseAllowed ? true : null);
@@ -341,8 +353,16 @@ export function GateAuditStrip({
   const dotClass = (state: boolean | null) =>
     state === true ? "is-ok" : state === false ? "is-fail" : "is-muted";
 
+  const closedTone = dotClass(closedOk);
+  const layersTone = dotClass(layersOk);
+  const dimsTone = dotClass(dimsOk);
+
   return (
-    <div className="gate-audit-strip" aria-label="校验门禁与导出状态">
+    <div
+      ref={stripRef}
+      className="gate-audit-strip"
+      aria-label="校验门禁与导出状态"
+    >
       <span
         className="gate-pill"
         title={
@@ -353,7 +373,10 @@ export function GateAuditStrip({
               : "未执行闭合校验"
         }
       >
-        <i className={`gate-dot ${dotClass(closedOk)}`} aria-hidden="true" />
+        <span className="gate-dot-wrap" aria-hidden="true">
+          <span className={`gate-dot-ring ${closedTone}`} />
+          <i className={`gate-dot ${closedTone}`} />
+        </span>
         轮廓闭合
       </span>
       <span
@@ -366,15 +389,24 @@ export function GateAuditStrip({
               : "未执行图层检查"
         }
       >
-        <i className={`gate-dot ${dotClass(layersOk)}`} aria-hidden="true" />
+        <span className="gate-dot-wrap" aria-hidden="true">
+          <span className={`gate-dot-ring ${layersTone}`} />
+          <i className={`gate-dot ${layersTone}`} />
+        </span>
         图层纯净
       </span>
       <span className="gate-pill" title={dimsTitle}>
-        <i className={`gate-dot ${dotClass(dimsOk)}`} aria-hidden="true" />
+        <span className="gate-dot-wrap" aria-hidden="true">
+          <span className={`gate-dot-ring ${dimsTone}`} />
+          <i className={`gate-dot ${dimsTone}`} />
+        </span>
         尺寸绑定
       </span>
       <span className="gate-pill" title={dwgTitle}>
-        <i className={`gate-dot ${dwgTone}`} aria-hidden="true" />
+        <span className="gate-dot-wrap" aria-hidden="true">
+          <span className={`gate-dot-ring ${dwgTone}`} />
+          <i className={`gate-dot ${dwgTone}`} />
+        </span>
         <span>{dwgLabel}</span>
         {!dwgGenerated && onOpenSettings && (
           <button
@@ -1191,6 +1223,9 @@ export function Workbench({
   const toast = useToast();
   const { validation, progress } = job;
   const rail = useRef<HTMLElement>(null);
+  const stepperWrapRef = useRef<HTMLDivElement>(null);
+  const stepperIndicatorRef = useRef<HTMLDivElement>(null);
+  useStepperGlide(stepperWrapRef, stepperIndicatorRef, job.step);
 
   // Buffered string state for wheel_radius so Backspace never snaps to 0.
   const [wheelRadiusText, setWheelRadiusText] = useState(() =>
@@ -1485,46 +1520,54 @@ export function Workbench({
         }
       }}
     >
-      <ol className="workbench-steps" aria-label="设计生成步骤">
-        {["输入参数", "确认计算", "生成结果"].map((label, index) => {
-          const stepNumber = index + 1;
-          const isCurrent = job.step === stepNumber;
-          const isDone = job.step > stepNumber;
-          const canJumpBack = index === 0 && job.step > 1;
-          return (
-            <li
-              key={label}
-              className={isCurrent ? "current" : isDone ? "done" : ""}
-              aria-current={isCurrent ? "step" : undefined}
-            >
-              {canJumpBack ? (
-                <button
-                  type="button"
-                  className="step-trigger is-static"
-                  onClick={requestBackToStep1}
-                  title="返回第 1 步修改参数"
-                >
-                  <span className="step-badge">
-                    <Check size={13} strokeWidth={2.2} aria-hidden="true" />
-                  </span>
-                  <strong>{label}</strong>
-                </button>
-              ) : (
-                <>
-                  <span className="step-badge">
-                    {isDone ? (
+      <div ref={stepperWrapRef} className="workbench-steps-wrap">
+        <div
+          ref={stepperIndicatorRef}
+          className="stepper-indicator"
+          aria-hidden="true"
+        />
+        <ol className="workbench-steps" aria-label="设计生成步骤">
+          {["输入参数", "确认计算", "生成结果"].map((label, index) => {
+            const stepNumber = index + 1;
+            const isCurrent = job.step === stepNumber;
+            const isDone = job.step > stepNumber;
+            const canJumpBack = index === 0 && job.step > 1;
+            return (
+              <li
+                key={label}
+                className={isCurrent ? "current" : isDone ? "done" : ""}
+                aria-current={isCurrent ? "step" : undefined}
+              >
+                {canJumpBack ? (
+                  <button
+                    type="button"
+                    data-step-anchor={stepNumber}
+                    className="step-trigger step-anchor is-static"
+                    onClick={requestBackToStep1}
+                    title="返回第 1 步修改参数"
+                  >
+                    <span className="step-badge">
                       <Check size={13} strokeWidth={2.2} aria-hidden="true" />
-                    ) : (
-                      stepNumber
-                    )}
+                    </span>
+                    <strong>{label}</strong>
+                  </button>
+                ) : (
+                  <span data-step-anchor={stepNumber} className="step-anchor">
+                    <span className="step-badge">
+                      {isDone ? (
+                        <Check size={13} strokeWidth={2.2} aria-hidden="true" />
+                      ) : (
+                        stepNumber
+                      )}
+                    </span>
+                    <strong>{label}</strong>
                   </span>
-                  <strong>{label}</strong>
-                </>
-              )}
-            </li>
-          );
-        })}
-      </ol>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      </div>
       <div className="workbench-body">
         <aside ref={rail} className="parameter-rail">
           {draftRestored && job.step === 1 && (
@@ -1717,6 +1760,7 @@ export function Workbench({
                     dwgExport={progress?.result?.dwg_export}
                     releaseAllowed={Boolean(progress?.result?.release_allowed)}
                     hasDwgFile={Boolean(progress?.result?.files?.release_dwg)}
+                    animateKey={job.jobId ? `${job.jobId}:passed` : "passed"}
                     onOpenSettings={onOpenSettings}
                   />
                   {formalFiles.map(([key, file]) => (
@@ -1759,6 +1803,7 @@ export function Workbench({
                       dwgExport={progress.result.dwg_export}
                       releaseAllowed={false}
                       hasDwgFile={false}
+                      animateKey={job.jobId ? `${job.jobId}:failed` : "failed"}
                       onOpenSettings={onOpenSettings}
                     />
                   )}
@@ -1780,6 +1825,13 @@ export function Workbench({
           taskId={job.step === 3 ? job.jobId : null}
           highlightRole={canvasHighlight.role}
           highlightGroup={canvasHighlight.group}
+          generationStage={
+            job.step === 3
+              ? (progress?.stage ?? (job.starting ? "queued" : null))
+              : null
+          }
+          generationRunning={isRunning}
+          generationFailed={job.step === 3 && failed}
           onNotify={handleCanvasNotify}
           onSelectRole={handleCanvasSelectRole}
         />

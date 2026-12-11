@@ -41,6 +41,7 @@ import {
 import { CommandPalette, type Command } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DrawingCanvas } from "./DrawingCanvas";
+import { useInterruptibleDrawer, usePointerSpringPress } from "./motion";
 import { useToast } from "./Toast";
 import { CopyIconButton, CrossfadeIcon } from "./UiControls";
 import { GateAuditStrip, Workbench } from "./Workbench";
@@ -202,6 +203,7 @@ const THEME_MODES: Array<{
 ];
 
 export default function App() {
+  usePointerSpringPress();
   const toast = useToast();
   const [page, setPage] = useState<Page>(initialPage);
   const themeState = usePersistentState<ThemeMode>("theme", "system");
@@ -1559,8 +1561,7 @@ function TaskDetailDrawer({
   onCopy: (input: DesignInput) => void;
   onOpenSettings: () => void;
 }) {
-  const [mounted, setMounted] = useState(open);
-  const [visible, setVisible] = useState(false);
+  const backdropRef = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLElement>(null);
   const lastDetail = useRef<TaskDetail | null>(null);
   const onCloseRef = useRef(onClose);
@@ -1568,21 +1569,11 @@ function TaskDetailDrawer({
 
   if (detail) lastDetail.current = detail;
 
-  useEffect(() => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let frame: number | undefined;
-    if (open) {
-      setMounted(true);
-      frame = requestAnimationFrame(() => setVisible(true));
-    } else {
-      setVisible(false);
-      timer = setTimeout(() => setMounted(false), 170);
-    }
-    return () => {
-      if (timer) clearTimeout(timer);
-      if (frame) cancelAnimationFrame(frame);
-    };
-  }, [open]);
+  const { mounted } = useInterruptibleDrawer({
+    open,
+    backdropRef,
+    panelRef: panel,
+  });
 
   useEffect(() => {
     if (!open || !mounted) return;
@@ -1635,10 +1626,11 @@ function TaskDetailDrawer({
 
   return (
     <div
-      className={`task-detail-layer ${visible ? "is-visible" : "is-closing"}`}
+      className={`task-detail-layer ${open ? "is-visible" : "is-closing"}`}
       aria-hidden={!open}
     >
       <button
+        ref={backdropRef}
         type="button"
         className="task-detail-backdrop is-static"
         aria-label="关闭任务详情"

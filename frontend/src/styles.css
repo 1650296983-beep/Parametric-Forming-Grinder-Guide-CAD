@@ -174,7 +174,7 @@ button {
     color 140ms ease,
     border-color 140ms ease,
     box-shadow 140ms ease-out,
-    transform 120ms var(--ease-out);
+    opacity 140ms ease;
 }
 button:disabled {
   cursor: not-allowed;
@@ -343,11 +343,6 @@ summary {
 .stagger-group > *:nth-child(n + 4) { animation-delay: 45ms; }
 details[open] > :not(summary) {
   animation: page-enter 140ms var(--ease-out) both;
-}
-@media (hover: hover) and (pointer: fine) {
-  button:not(.is-static):not(:focus-visible):active:not(:disabled) {
-    transform: scale(0.97);
-  }
 }
 .icon-swap {
   position: relative;
@@ -958,9 +953,32 @@ details[open] > :not(summary) {
   display: flex;
   flex-direction: column;
 }
+.workbench-steps-wrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+.stepper-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--primary) 9%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--primary) 30%, transparent);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+  will-change: transform, width;
+}
+:root[data-theme="dark"] .stepper-indicator {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent) 38%, transparent);
+}
 .workbench-steps {
+  position: relative;
+  z-index: 1;
   display: flex;
-  flex: 0 0 56px;
+  min-height: 56px;
   justify-content: center;
   align-items: center;
   list-style: none;
@@ -990,6 +1008,14 @@ details[open] > :not(summary) {
 .workbench-steps li:last-child {
   flex: 0 0 auto;
 }
+.workbench-steps .step-anchor {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 4px 10px 4px 6px;
+  border-radius: var(--radius-md);
+}
 .workbench-steps .step-badge {
   display: grid;
   place-items: center;
@@ -1006,13 +1032,8 @@ details[open] > :not(summary) {
     color 180ms var(--ease-out);
 }
 .workbench-steps .step-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  min-height: 40px;
-  padding: 0 4px 0 0;
+  min-height: 36px;
   border: 0;
-  border-radius: var(--radius-sm);
   background: transparent;
   color: inherit;
   font: inherit;
@@ -1399,6 +1420,18 @@ details[open] > :not(summary) {
   overflow: hidden;
   background: var(--cad-bg);
   box-shadow: var(--shadow-surface);
+  transition: box-shadow 180ms ease;
+}
+.cad-panel.is-generation-failed {
+  box-shadow:
+    0 0 0 1.5px color-mix(in srgb, var(--danger) 55%, transparent),
+    var(--shadow-surface);
+}
+.cad-panel.is-generation-failed .cad-surface {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+.cad-panel.is-drafting .cad-layer-group {
+  animation: none;
 }
 .cad-panel[data-canvas-theme="light"] {
   --cad-bg: #f8fafc;
@@ -1572,6 +1605,9 @@ details[open] > :not(summary) {
 .cad-source-dot.is-release {
   background: #22c55e;
 }
+.cad-source-dot.is-failed {
+  background: #ef4444;
+}
 .cad-source-task {
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1672,6 +1708,37 @@ details[open] > :not(summary) {
 }
 .cad-measure-clear:hover {
   background: color-mix(in srgb, var(--cad-text) 14%, transparent);
+}
+.cad-dwg-strip {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--cad-dimensions) 45%, var(--cad-grid));
+  background: color-mix(in srgb, var(--cad-bg-deep) 92%, transparent);
+  color: var(--cad-text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  animation: geometry-enter 160ms var(--ease-out) both;
+}
+.cad-dwg-strip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--cad-dimensions);
+  flex-shrink: 0;
+  animation: dot-pulse 1.6s ease-in-out infinite;
+}
+.cad-dwg-strip-time {
+  color: var(--cad-dimensions);
+  font-weight: 600;
 }
 .cad-layer-group {
   animation: geometry-enter 140ms ease-out both;
@@ -1916,8 +1983,33 @@ details[open] > :not(summary) {
 .gate-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   white-space: nowrap;
+}
+.gate-dot-wrap {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.gate-dot-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--success);
+  opacity: 0;
+  pointer-events: none;
+}
+.gate-dot-ring.is-fail {
+  border-color: var(--danger);
+}
+.gate-dot-ring.is-warn {
+  border-color: var(--warning);
+}
+.gate-dot-ring.is-muted {
+  border-color: var(--border-strong);
 }
 .gate-dot {
   width: 8px;
@@ -2347,7 +2439,6 @@ details[open] > :not(summary) {
   border: 0;
   background: var(--backdrop);
   opacity: 0;
-  transition: opacity var(--drawer-exit) var(--ease-out);
 }
 .task-detail-drawer {
   position: absolute;
@@ -2360,20 +2451,7 @@ details[open] > :not(summary) {
   box-shadow: var(--shadow-lg);
   border-left: 1px solid var(--border);
   opacity: 0;
-  transform: translateX(12px);
-  transition:
-    opacity var(--drawer-exit) var(--ease-out),
-    transform var(--drawer-exit) var(--ease-out);
-}
-.is-visible .task-detail-drawer {
-  opacity: 1;
-  transform: translateX(0);
-  transition-duration: var(--drawer-enter);
-  transition-timing-function: var(--ease-drawer);
-}
-.is-visible .task-detail-backdrop {
-  opacity: 1;
-  transition-duration: var(--drawer-enter);
+  will-change: transform, opacity;
 }
 .task-detail-toolbar {
   position: sticky;
@@ -2885,7 +2963,7 @@ details[open] > :not(summary) {
     overflow: hidden;
   }
   .workbench-steps {
-    flex-basis: 64px;
+    min-height: 64px;
   }
   .workbench-body {
     grid-template-columns: 371px minmax(0, 1fr);
@@ -3079,8 +3157,8 @@ details[open] > :not(summary) {
     overflow: visible;
   }
   .workbench-steps {
+    min-height: 60px;
     height: 60px;
-    flex-basis: 60px;
     gap: 12px;
     padding: 0 20px;
   }
@@ -3191,12 +3269,17 @@ details[open] > :not(summary) {
     min-height: 280px;
   }
   .workbench-steps {
-    padding: 0 12px;
-    gap: 10px;
+    padding: 0 10px;
+    gap: 8px;
   }
   .workbench-steps li {
     gap: 6px;
     font-size: 11px;
+  }
+  .workbench-steps .step-anchor {
+    gap: 6px;
+    min-height: 32px;
+    padding: 3px 7px 3px 4px;
   }
   .workbench-steps li .step-badge {
     width: 23px;
@@ -3408,9 +3491,14 @@ details[open] > :not(summary) {
     min-height: calc(100dvh - 125px);
   }
   .workbench-steps {
-    flex-basis: 50px;
+    min-height: 50px;
     height: 50px;
-    padding: 0 14px;
+    padding: 0 10px;
+  }
+  .workbench-steps .step-anchor {
+    gap: 5px;
+    min-height: 30px;
+    padding: 2px 5px 2px 3px;
   }
   .workbench-body {
     padding: 0 8px 8px;
@@ -3512,10 +3600,8 @@ details[open] > :not(summary) {
     transition:
       background-color 140ms ease,
       color 140ms ease,
-      border-color 140ms ease;
-  }
-  button:not(.is-static):active:not(:disabled) {
-    transform: none;
+      border-color 140ms ease,
+      opacity 140ms ease;
   }
   .page-stage.is-animated,
   .stagger-group > *,
@@ -3525,6 +3611,8 @@ details[open] > :not(summary) {
   .nav-item:before,
   .workbench-steps li:not(:last-child):after,
   .workbench-steps li > span,
+  .workbench-steps .step-badge,
+  .cad-panel,
   dialog,
   dialog::backdrop {
     transition: none;
@@ -3532,17 +3620,13 @@ details[open] > :not(summary) {
   .icon-swap-layer {
     transition: none;
   }
-  .task-detail-drawer,
-  .is-visible .task-detail-drawer {
-    transform: none;
-    transition: opacity 120ms ease;
-  }
-  .task-detail-backdrop,
-  .is-visible .task-detail-backdrop {
-    transition: opacity 120ms ease;
+  .gate-dot-ring {
+    display: none;
   }
   .cad-geometry-group,
   .cad-layer-group,
+  .cad-dwg-strip,
+  .cad-dwg-strip-dot,
   .status-dot.running,
   .live-indicator.is-busy {
     animation: none;

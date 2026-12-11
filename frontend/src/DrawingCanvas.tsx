@@ -2,11 +2,13 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
 } from "react";
+import { gsap } from "gsap";
 import {
   Camera,
   Check,
@@ -19,12 +21,19 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import {
+  SCHEME_A_TIMINGS,
+  getDraftingPhaseRank,
+  mapGenerationStageToDraftingPhase,
+  prefersReducedMotion,
+} from "./motion";
 import { readStoredString, writeStoredString } from "./usePersistentState";
 import type {
   DrawingPoint2D,
   DrawingPrimitive,
   DrawingPrimitiveGroup,
   DrawingScene,
+  GenerationStage,
 } from "./types";
 
 export type CanvasTheme = "dark" | "light";
@@ -34,6 +43,9 @@ export interface DrawingCanvasProps {
   taskId?: string | null;
   highlightRole?: string | null;
   highlightGroup?: DrawingPrimitiveGroup | null;
+  generationStage?: GenerationStage | string | null;
+  generationRunning?: boolean;
+  generationFailed?: boolean;
   onNotify?: (
     message: string,
     tone?: "success" | "info" | "warning" | "error",
@@ -295,11 +307,51 @@ function isEditableEventTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+function safeGeometryLength(node: SVGGeometryElement): number {
+  try {
+    const length = node.getTotalLength();
+    return Number.isFinite(length) && length > 0.001 ? length : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function clearInlineDraftStyles(svgNode: SVGSVGElement | null): void {
+  if (!svgNode) return;
+  const strokes = svgNode.querySelectorAll<SVGPolylineElement>(
+    'polyline[data-cad-stroke="true"]',
+  );
+  if (strokes.length) {
+    gsap.set(strokes, {
+      clearProps:
+        "strokeDasharray,strokeDashoffset,vectorEffect,strokeWidth,opacity",
+    });
+    strokes.forEach((stroke) => stroke.removeAttribute("mask"));
+  }
+  const maskLines = svgNode.querySelectorAll<SVGPolylineElement>(
+    'polyline[data-center-mask-line="true"]',
+  );
+  if (maskLines.length) {
+    gsap.set(maskLines, { clearProps: "strokeDasharray,strokeDashoffset" });
+  }
+  const texts = svgNode.querySelectorAll<SVGTextElement>(
+    'text[data-cad-text="true"]',
+  );
+  if (texts.length) {
+    gsap.set(texts, { clearProps: "opacity,transform" });
+  }
+  const groups = svgNode.querySelectorAll<SVGGElement>("g[data-cad-group]");
+  if (groups.length) {
+    gsap.set(groups, { clearProps: "opacity,transform" });
+  }
+}
+
 function Primitive({
   primitive,
   highlighted,
   dimmed,
   interactive,
+  centerMaskId,
   onHoverStart,
   onHoverEnd,
   onSelect,
@@ -308,6 +360,7 @@ function Primitive({
   highlighted: boolean;
   dimmed: boolean;
   interactive: boolean;
+  centerMaskId?: string;
   onHoverStart?: (primitive: DrawingPrimitive) => void;
   onHoverEnd?: () => void;
   onSelect?: (primitive: DrawingPrimitive) => void;
@@ -348,6 +401,10 @@ function Primitive({
     return (
       <g className={className} opacity={opacity}>
         <polyline
+          data-cad-stroke="true"
+          data-cad-group={primitive.group}
+          data-base-weight={weights.normal}
+          data-center-mask-id={centerMaskId}
           points={pointsAttr}
           fill="none"
           stroke={color}
@@ -382,6 +439,8 @@ function Primitive({
 
   return (
     <text
+      data-cad-text="true"
+      data-cad-group={primitive.group}
       className={className}
       x={primitive.position[0]}
       y={primitive.position[1]}
@@ -413,6 +472,9 @@ export function DrawingCanvas({
   taskId,
   highlightRole = null,
   highlightGroup = null,
+  generationStage = null,
+  generationRunning = false,
+  generationFailed = false,
   onNotify,
   onSelectRole,
   defaultCanvasTheme,
@@ -456,6 +518,25 @@ export function DrawingCanvas({
     useState<DrawingPrimitive | null>(null);
   const [isPanning, setIsPanning] = useState(false);
   const [copiedPng, setCopiedPng] = useState(false);
+
+  // Scheme A (GSAP Blueprint Pen Draft) overlay & session refs
+  const [draftVisualsMounted, setDraftVisualsMounted] = useState(false);
+  const [dwgElapsedSec, setDwgElapsedSec] = useState(0);
+  const draftCtxRef = useRef<gsap.Context | null>(null);
+  const stageOverlaysCtxsRef = useRef<gsap.Context[]>([]);
+  const dwgCtxRef = useRef<gsap.Context | null>(null);
+  const convergeCtxRef = useRef<gsap.Context | null>(null);
+  const penCursorRef = useRef<SVGGElement>(null);
+  const dwgOverlayRef = useRef<SVGGElement>(null);
+  const dwgFramePathRef = useRef<SVGPathElement>(null);
+  const dwgReticleRef = useRef<SVGGElement>(null);
+  const datumCornerRef = useRef<SVGGElement>(null);
+  const draftDefpointsRef = useRef<SVGGElement>(null);
+  const wasRunningRef = useRef(false);
+  const sessionDraftedRef = useRef(false);
+  const sessionViewIdRef = useRef("");
+  const sessionDefpointsLockedRef = useRef(false);
+  const sessionPromotionConfirmedRef = useRef(false);
 
   const panelRef = useRef<HTMLElement>(null);
   const svg = useRef<SVGSVGElement>(null);
@@ -879,7 +960,7 @@ export function DrawingCanvas({
       clone.style.fontFamily =
         getComputedStyle(svgNode).fontFamily || "monospace, sans-serif";
       clone
-        .querySelectorAll('[data-hit-target="true"]')
+        .querySelectorAll('[data-hit-target="true"], [data-draft-overlay="true"]')
         .forEach((node) => node.remove());
 
       const bgRect = document.createElementNS(
@@ -1115,14 +1196,696 @@ export function DrawingCanvas({
   );
 
   const markerUnit = Math.max(visible[2] / 160, 0.02);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
   const groups = GROUP_LABELS.map(([id]) => id);
   const sourceMeta = scene ? SOURCE_META[scene.source] : null;
   const measureStroke = canvasTheme === "light" ? "#b45309" : "#f59e0b";
 
+  const draftingPhase = useMemo(
+    () =>
+      mapGenerationStageToDraftingPhase(
+        generationStage,
+        generationRunning,
+        generationFailed,
+      ),
+    [generationStage, generationRunning, generationFailed],
+  );
+  const isDwgExporting = generationRunning && draftingPhase === "dwg_export";
+
+  // Geometry bounds for Scheme A perimeter trace & corner registration brackets.
+  const geomBounds = useMemo<[number, number, number, number]>(() => {
+    const b = view?.bounds;
+    if (b && finite(b) && b[2] > b[0] && b[3] > b[1]) {
+      return [b[0], b[1], b[2] - b[0], b[3] - b[1]];
+    }
+    return [box[0], box[1], box[2], box[3]];
+  }, [view, box]);
+
+  const draftFrameGeometry = useMemo(() => {
+    const [minX, minY, rawW, rawH] = geomBounds;
+    const pad = Math.max(rawW, rawH) * 0.11;
+    const fx0 = minX - pad * 0.45;
+    const fy0 = minY - pad * 0.45;
+    const fw = rawW + pad * 0.9;
+    const fh = rawH + pad * 0.9;
+    const frameD = `M ${fx0} ${fy0} H ${fx0 + fw} V ${fy0 + fh} H ${fx0} Z`;
+
+    const tick = Math.min(rawW, rawH) * 0.085;
+    const inset = pad * 0.25;
+    const x0 = minX - inset;
+    const y0 = minY - inset;
+    const x1 = minX + rawW + inset;
+    const y1 = minY + rawH + inset;
+    const corners = [
+      `M ${x0} ${y0 + tick} L ${x0} ${y0} L ${x0 + tick} ${y0}`,
+      `M ${x1 - tick} ${y0} L ${x1} ${y0} L ${x1} ${y0 + tick}`,
+      `M ${x1} ${y1 - tick} L ${x1} ${y1} L ${x1 - tick} ${y1}`,
+      `M ${x0 + tick} ${y1} L ${x0} ${y1} L ${x0} ${y1 - tick}`,
+    ];
+    return { fx0, fy0, frameD, corners };
+  }, [geomBounds]);
+
+  // Real DXF defpoints deduplicated for Scheme A validation lock-in.
+  const uniqueDefpoints = useMemo<DrawingPoint2D[]>(() => {
+    if (!draftVisualsMounted || !view) return [];
+    const seen = new Set<string>();
+    const points: DrawingPoint2D[] = [];
+    for (const primitive of view.primitives) {
+      if (!primitive.defpoints?.length) continue;
+      for (const dp of primitive.defpoints) {
+        if (!Number.isFinite(dp.x) || !Number.isFinite(dp.y)) continue;
+        const key = `${Math.round(dp.x * 1000)}:${Math.round(dp.y * 1000)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        points.push({ x: dp.x, y: dp.y });
+      }
+    }
+    return points;
+  }, [draftVisualsMounted, view]);
+
+  // Center polylines & dedicated SVG mask IDs so dash-dot centerlines draft cleanly.
+  const centerMaskEntries = useMemo(() => {
+    if (!draftVisualsMounted || !view) {
+      return {
+        items: [] as Array<{ id: string; maskId: string; pointsAttr: string }>,
+        idMap: new Map<string, string>(),
+      };
+    }
+    const items: Array<{ id: string; maskId: string; pointsAttr: string }> = [];
+    const idMap = new Map<string, string>();
+    let index = 0;
+    for (const primitive of view.primitives) {
+      if (
+        primitive.group === "center" &&
+        primitive.kind === "polyline" &&
+        primitive.points.length >= 2 &&
+        primitive.points.every(finite)
+      ) {
+        const maskId = `${gridId}-cmask-${index++}`;
+        const pointsAttr = primitive.points.map((pt) => pt.join(",")).join(" ");
+        items.push({ id: primitive.id, maskId, pointsAttr });
+        idMap.set(primitive.id, maskId);
+      }
+    }
+    return { items, idMap };
+  }, [draftVisualsMounted, view, gridId]);
+
+  // Honest wall-clock elapsed seconds during real DWG export stage (zero fake percentages).
+  useEffect(() => {
+    if (!isDwgExporting) {
+      setDwgElapsedSec(0);
+      return;
+    }
+    const startedAt = performance.now();
+    setDwgElapsedSec(0);
+    const timer = setInterval(() => {
+      setDwgElapsedSec((performance.now() - startedAt) / 1000);
+    }, 100);
+    return () => clearInterval(timer);
+  }, [isDwgExporting]);
+
+  // Lifecycle transition: start drafting session / immediate U02-04 convergence / failure halt.
+  useLayoutEffect(() => {
+    const svgNode = svg.current;
+
+    if (generationRunning) {
+      if (!wasRunningRef.current) {
+        convergeCtxRef.current?.kill();
+        convergeCtxRef.current = null;
+        draftCtxRef.current?.revert();
+        draftCtxRef.current = null;
+        stageOverlaysCtxsRef.current.forEach((ctx) => ctx.revert());
+        stageOverlaysCtxsRef.current = [];
+        dwgCtxRef.current?.revert();
+        dwgCtxRef.current = null;
+        clearInlineDraftStyles(svgNode);
+
+        wasRunningRef.current = true;
+        sessionDraftedRef.current = false;
+        sessionViewIdRef.current = viewKey;
+        sessionDefpointsLockedRef.current = false;
+        sessionPromotionConfirmedRef.current = false;
+        setDraftVisualsMounted(true);
+      }
+      return;
+    }
+
+    // Immediate halt when generation failed (whether running previously or already failed).
+    if (generationFailed) {
+      wasRunningRef.current = false;
+      sessionDraftedRef.current = false;
+      dwgCtxRef.current?.revert();
+      dwgCtxRef.current = null;
+      stageOverlaysCtxsRef.current.forEach((ctx) => ctx.kill());
+      stageOverlaysCtxsRef.current = [];
+      draftCtxRef.current?.kill();
+      draftCtxRef.current = null;
+      convergeCtxRef.current?.kill();
+      convergeCtxRef.current = null;
+      clearInlineDraftStyles(svgNode);
+      setDraftVisualsMounted(false);
+      return;
+    }
+
+    // Immediate Interruptible Convergence (U02-04): generationRunning flipped true -> false.
+    if (wasRunningRef.current) {
+      wasRunningRef.current = false;
+      dwgCtxRef.current?.revert();
+      dwgCtxRef.current = null;
+      // Stop running drafting timelines IN PLACE (do not revert) so we converge from live progress!
+      draftCtxRef.current?.kill();
+      draftCtxRef.current = null;
+      stageOverlaysCtxsRef.current.forEach((ctx) => ctx.kill());
+      stageOverlaysCtxsRef.current = [];
+
+      if (!svgNode) {
+        setDraftVisualsMounted(false);
+        return;
+      }
+
+      const dur = prefersReducedMotion()
+        ? SCHEME_A_TIMINGS.reducedConvergeDuration
+        : SCHEME_A_TIMINGS.convergeDuration;
+
+      convergeCtxRef.current?.kill();
+      convergeCtxRef.current = gsap.context(() => {
+        const tl = gsap.timeline({
+          onComplete: () => {
+            clearInlineDraftStyles(svgNode);
+            setDraftVisualsMounted(false);
+          },
+        });
+
+        const strokes = Array.from(
+          svgNode.querySelectorAll<SVGPolylineElement>(
+            'polyline[data-cad-stroke="true"]',
+          ),
+        );
+        const maskLines = Array.from(
+          svgNode.querySelectorAll<SVGPolylineElement>(
+            'polyline[data-center-mask-line="true"]',
+          ),
+        );
+        const partialLines = [...strokes, ...maskLines].filter(
+          (el) =>
+            el.style.strokeDashoffset !== "" &&
+            Math.abs(parseFloat(el.style.strokeDashoffset)) > 0.001,
+        );
+        if (partialLines.length) {
+          tl.to(
+            partialLines,
+            { strokeDashoffset: 0, duration: dur, ease: "power2.out" },
+            0,
+          );
+        }
+
+        const fadedTexts = Array.from(
+          svgNode.querySelectorAll<SVGTextElement>('text[data-cad-text="true"]'),
+        ).filter((el) => el.style.opacity !== "");
+        if (fadedTexts.length) {
+          tl.to(fadedTexts, { opacity: 1, duration: dur, ease: "power2.out" }, 0);
+        }
+
+        const fadedGroups = Array.from(
+          svgNode.querySelectorAll<SVGGElement>("g[data-cad-group]"),
+        ).filter((el) => el.style.opacity !== "");
+        if (fadedGroups.length) {
+          tl.to(
+            fadedGroups,
+            { opacity: 1, duration: dur, ease: "power2.out" },
+            0,
+          );
+        }
+
+        const overlays = [
+          penCursorRef.current,
+          dwgOverlayRef.current,
+          datumCornerRef.current,
+          draftDefpointsRef.current,
+        ].filter((el): el is SVGGElement => Boolean(el));
+        if (overlays.length) {
+          tl.to(overlays, { opacity: 0, duration: 0.08, ease: "power2.out" }, 0);
+        }
+        if (tl.duration() === 0) {
+          clearInlineDraftStyles(svgNode);
+          setDraftVisualsMounted(false);
+        }
+      }, svgNode);
+    }
+  }, [generationRunning, generationFailed, viewKey]);
+
+  // Scheme A Blueprint Pen Draft timeline: runs ONCE per active generation session
+  // (never replays on zoom, pan, layer toggle, or view switch).
+  useLayoutEffect(() => {
+    const svgNode = svg.current;
+    if (!generationRunning || !draftVisualsMounted || !svgNode || !viewKey) {
+      return;
+    }
+
+    // If user switches view tab mid-generation, settle cleanly instead of replaying pen draft.
+    if (sessionDraftedRef.current) {
+      if (sessionViewIdRef.current !== viewKey) {
+        sessionViewIdRef.current = viewKey;
+        draftCtxRef.current?.kill();
+        draftCtxRef.current = null;
+        clearInlineDraftStyles(svgNode);
+        if (penCursorRef.current) {
+          gsap.set(penCursorRef.current, { opacity: 0 });
+        }
+      }
+      return;
+    }
+
+    sessionDraftedRef.current = true;
+    sessionViewIdRef.current = viewKey;
+
+    const rect = svgNode.getBoundingClientRect();
+    const pxW = Math.max(rect.width || 800, 320);
+    const pxH = Math.max(rect.height || 520, 260);
+    const curVisible = visibleRef.current;
+    const mmPerPx = Math.max(curVisible[2] / pxW, curVisible[3] / pxH);
+
+    draftCtxRef.current?.revert();
+    draftCtxRef.current = gsap.context(() => {
+      if (prefersReducedMotion()) {
+        const layerGroups = Array.from(
+          svgNode.querySelectorAll<SVGGElement>("g[data-cad-group]"),
+        );
+        if (layerGroups.length) {
+          gsap.fromTo(
+            layerGroups,
+            { opacity: 0.28 },
+            {
+              opacity: 1,
+              duration: SCHEME_A_TIMINGS.reducedOpacityDuration,
+              ease: "power2.out",
+              clearProps: "opacity",
+            },
+          );
+        }
+        return;
+      }
+
+      const prepStrokes = (nodes: SVGPolylineElement[]) =>
+        nodes.map((poly) => {
+          const len = safeGeometryLength(poly);
+          const baseWeight =
+            parseFloat(poly.dataset.baseWeight ?? "1.15") || 1.15;
+          gsap.set(poly, {
+            vectorEffect: "none",
+            strokeWidth: baseWeight * mmPerPx,
+            strokeDasharray: `${len} ${len}`,
+            strokeDashoffset: len,
+          });
+          return { poly, len };
+        });
+
+      const restoreStrokes = (items: Array<{ poly: SVGPolylineElement }>) => {
+        if (!items.length) return;
+        gsap.set(
+          items.map((item) => item.poly),
+          {
+            clearProps:
+              "strokeDasharray,strokeDashoffset,vectorEffect,strokeWidth",
+          },
+        );
+      };
+
+      const outlineLines = Array.from(
+        svgNode.querySelectorAll<SVGPolylineElement>(
+          'g[data-cad-group="outline"] polyline[data-cad-stroke="true"]',
+        ),
+      );
+      const centerLines = Array.from(
+        svgNode.querySelectorAll<SVGPolylineElement>(
+          'g[data-cad-group="center"] polyline[data-cad-stroke="true"]',
+        ),
+      );
+      const centerMaskLines = Array.from(
+        svgNode.querySelectorAll<SVGPolylineElement>(
+          'polyline[data-center-mask-line="true"]',
+        ),
+      );
+      const cavityLines = Array.from(
+        svgNode.querySelectorAll<SVGPolylineElement>(
+          'g[data-cad-group="cavity"] polyline[data-cad-stroke="true"]',
+        ),
+      );
+      const dimLines = Array.from(
+        svgNode.querySelectorAll<SVGPolylineElement>(
+          'g[data-cad-group="dimensions"] polyline[data-cad-stroke="true"]',
+        ),
+      );
+      const dimTexts = Array.from(
+        svgNode.querySelectorAll<SVGTextElement>(
+          'g[data-cad-group="dimensions"] text[data-cad-text="true"]',
+        ),
+      );
+
+      const outlineItems = prepStrokes(outlineLines);
+      const cavityItems = prepStrokes(cavityLines);
+      const dimItems = prepStrokes(dimLines);
+      const centerMaskItems = centerMaskLines.map((maskLine) => {
+        const len = safeGeometryLength(maskLine);
+        gsap.set(maskLine, {
+          strokeDasharray: `${len} ${len}`,
+          strokeDashoffset: len,
+        });
+        return { poly: maskLine, len };
+      });
+      if (centerMaskItems.length) {
+        centerLines.forEach((centerLine) => {
+          const mid = centerLine.dataset.centerMaskId;
+          if (mid) centerLine.setAttribute("mask", `url(#${mid})`);
+        });
+      }
+      if (dimTexts.length) {
+        gsap.set(dimTexts, { opacity: 0 });
+      }
+
+      const tl = gsap.timeline();
+
+      // 1. Machine outline pen draft
+      if (outlineItems.length) {
+        tl.to(
+          outlineItems.map((item) => item.poly),
+          {
+            strokeDashoffset: 0,
+            duration: SCHEME_A_TIMINGS.outlineDuration,
+            stagger: SCHEME_A_TIMINGS.outlineStagger,
+            ease: "power2.out",
+            onComplete: () => restoreStrokes(outlineItems),
+          },
+          0,
+        );
+      }
+
+      // 2. Masked dash-dot centerlines (preserves crisp dash-dot pattern!)
+      if (centerMaskItems.length) {
+        tl.to(
+          centerMaskItems.map((item) => item.poly),
+          {
+            strokeDashoffset: 0,
+            duration: SCHEME_A_TIMINGS.centerDuration,
+            stagger: SCHEME_A_TIMINGS.centerStagger,
+            ease: "power2.inOut",
+            onComplete: () => {
+              centerLines.forEach((line) => line.removeAttribute("mask"));
+              gsap.set(
+                centerMaskItems.map((item) => item.poly),
+                { clearProps: "strokeDasharray,strokeDashoffset" },
+              );
+            },
+          },
+          SCHEME_A_TIMINGS.centerDelay,
+        );
+      }
+
+      // 3. 6-arc relief cavity + subtle drafting crosshair cursor
+      if (cavityItems.length) {
+        const lead = cavityItems.reduce(
+          (best, cur) => (cur.len > best.len ? cur : best),
+          cavityItems[0],
+        );
+        const penNode = penCursorRef.current;
+        if (penNode && lead) {
+          const proxy = { t: 0 };
+          tl.call(
+            () => {
+              try {
+                const startPt = lead.poly.getPointAtLength(0);
+                penNode.setAttribute(
+                  "transform",
+                  `translate(${startPt.x} ${startPt.y})`,
+                );
+              } catch {
+                // Ignore if path length unavailable in synthetic DOM.
+              }
+              gsap.set(penNode, { opacity: 0.9 });
+            },
+            undefined,
+            SCHEME_A_TIMINGS.cavityDelay,
+          );
+          tl.to(
+            proxy,
+            {
+              t: 1,
+              duration: SCHEME_A_TIMINGS.penCursorDuration,
+              ease: "power2.inOut",
+              onUpdate: () => {
+                try {
+                  const pt = lead.poly.getPointAtLength(proxy.t * lead.len);
+                  penNode.setAttribute("transform", `translate(${pt.x} ${pt.y})`);
+                } catch {
+                  // Ignore synthetic DOM errors.
+                }
+              },
+            },
+            SCHEME_A_TIMINGS.cavityDelay,
+          );
+          tl.to(
+            penNode,
+            {
+              opacity: 0,
+              duration: SCHEME_A_TIMINGS.penCursorFadeOut,
+              ease: "power2.out",
+            },
+            SCHEME_A_TIMINGS.cavityDelay + SCHEME_A_TIMINGS.penCursorDuration,
+          );
+        }
+
+        tl.to(
+          cavityItems.map((item) => item.poly),
+          {
+            strokeDashoffset: 0,
+            duration: SCHEME_A_TIMINGS.cavityDuration,
+            stagger: SCHEME_A_TIMINGS.cavityStagger,
+            ease: "power2.inOut",
+            onComplete: () => restoreStrokes(cavityItems),
+          },
+          SCHEME_A_TIMINGS.cavityDelay,
+        );
+      }
+
+      // 4. Bound dimensions stroke + text fade
+      if (dimItems.length) {
+        tl.to(
+          dimItems.map((item) => item.poly),
+          {
+            strokeDashoffset: 0,
+            duration: SCHEME_A_TIMINGS.dimensionsStrokeDuration,
+            stagger: {
+              amount: SCHEME_A_TIMINGS.dimensionsStrokeStaggerAmount,
+              from: "start",
+            },
+            ease: "power2.out",
+            onComplete: () => restoreStrokes(dimItems),
+          },
+          SCHEME_A_TIMINGS.dimensionsDelay,
+        );
+      }
+      if (dimTexts.length) {
+        tl.to(
+          dimTexts,
+          {
+            opacity: 1,
+            duration: SCHEME_A_TIMINGS.dimensionsTextDuration,
+            stagger: { amount: SCHEME_A_TIMINGS.dimensionsTextStaggerAmount },
+            ease: "power2.out",
+            onComplete: () => {
+              gsap.set(dimTexts, { clearProps: "opacity" });
+            },
+          },
+          SCHEME_A_TIMINGS.dimensionsTextDelay,
+        );
+      }
+    }, svgNode);
+  }, [generationRunning, draftVisualsMounted, viewKey]);
+
+  // Real backend stage overlays: validation defpoints lock-in & promotion corner confirmation.
+  useEffect(() => {
+    const svgNode = svg.current;
+    if (!generationRunning || !draftVisualsMounted || !svgNode) return;
+
+    const rank = getDraftingPhaseRank(draftingPhase);
+    const needDefpoints =
+      rank >= getDraftingPhaseRank("validation") &&
+      rank < getDraftingPhaseRank("complete") &&
+      !sessionDefpointsLockedRef.current;
+    const needPromotion =
+      rank >= getDraftingPhaseRank("promotion") &&
+      rank < getDraftingPhaseRank("complete") &&
+      !sessionPromotionConfirmedRef.current;
+
+    if (!needDefpoints && !needPromotion) return;
+
+    const nextCtx = gsap.context(() => {
+      if (needDefpoints && draftDefpointsRef.current) {
+        sessionDefpointsLockedRef.current = true;
+        const dots = Array.from(
+          draftDefpointsRef.current.querySelectorAll<SVGCircleElement>(
+            ".cad-draft-defpoint-dot",
+          ),
+        );
+        const rings = Array.from(
+          draftDefpointsRef.current.querySelectorAll<SVGCircleElement>(
+            ".cad-draft-defpoint-ring",
+          ),
+        );
+        if (prefersReducedMotion()) {
+          if (dots.length) {
+            gsap.to(dots, {
+              opacity: 0.72,
+              duration: SCHEME_A_TIMINGS.reducedOpacityDuration,
+              ease: "power2.out",
+            });
+          }
+        } else {
+          const tl = gsap.timeline();
+          if (dots.length) {
+            tl.fromTo(
+              dots,
+              { opacity: 0, scale: 0.35, transformOrigin: "center center" },
+              {
+                opacity: 0.82,
+                scale: 1,
+                duration: SCHEME_A_TIMINGS.defpointsDotDuration,
+                stagger: {
+                  amount: SCHEME_A_TIMINGS.defpointsDotStaggerAmount,
+                  from: "edges",
+                },
+                ease: "power3.out",
+              },
+              0,
+            );
+          }
+          if (rings.length) {
+            tl.fromTo(
+              rings,
+              { opacity: 0.78, scale: 0.55, transformOrigin: "center center" },
+              {
+                opacity: 0,
+                scale: 1.35,
+                duration: SCHEME_A_TIMINGS.defpointsRingDuration,
+                stagger: {
+                  amount: SCHEME_A_TIMINGS.defpointsRingStaggerAmount,
+                },
+                ease: "power2.out",
+              },
+              0.03,
+            );
+          }
+        }
+      }
+
+      if (needPromotion && datumCornerRef.current && !prefersReducedMotion()) {
+        sessionPromotionConfirmedRef.current = true;
+        const tl = gsap.timeline();
+        tl.fromTo(
+          datumCornerRef.current,
+          { opacity: 0 },
+          { opacity: 0.65, duration: 0.11, ease: "power2.out" },
+        ).to(datumCornerRef.current, {
+          opacity: 0,
+          duration: 0.2,
+          ease: "power2.in",
+        });
+      }
+    }, svgNode);
+
+    stageOverlaysCtxsRef.current.push(nextCtx);
+  }, [generationRunning, draftVisualsMounted, draftingPhase]);
+
+  // Real DWG export stage (~6.7s AutoCAD wait): calm blueprint perimeter coordinate trace.
+  useEffect(() => {
+    const svgNode = svg.current;
+    const overlay = dwgOverlayRef.current;
+    const framePath = dwgFramePathRef.current;
+    const reticle = dwgReticleRef.current;
+
+    if (
+      !isDwgExporting ||
+      !draftVisualsMounted ||
+      !svgNode ||
+      !overlay ||
+      !framePath ||
+      !reticle ||
+      prefersReducedMotion()
+    ) {
+      dwgCtxRef.current?.revert();
+      dwgCtxRef.current = null;
+      if (overlay && svgNode) {
+        dwgCtxRef.current = gsap.context(() => {
+          gsap.to(overlay, {
+            opacity: 0,
+            duration: SCHEME_A_TIMINGS.dwgTraceFadeOut,
+            ease: "power2.out",
+            overwrite: "auto",
+          });
+        }, svgNode);
+      }
+      return;
+    }
+
+    dwgCtxRef.current?.revert();
+    dwgCtxRef.current = gsap.context(() => {
+      const totalLen = safeGeometryLength(framePath);
+      const seg = totalLen * 0.22;
+      framePath.style.strokeDasharray = `${seg} ${Math.max(0.01, totalLen - seg)}`;
+      framePath.style.strokeDashoffset = String(totalLen);
+
+      gsap.to(overlay, {
+        opacity: 1,
+        duration: SCHEME_A_TIMINGS.dwgTraceFadeIn,
+        ease: "power2.out",
+      });
+
+      const { fx0, fy0 } = draftFrameGeometry;
+      const proxy = { offset: totalLen, p: 0 };
+      gsap.to(proxy, {
+        offset: 0,
+        p: 1,
+        duration: SCHEME_A_TIMINGS.dwgTraceLoopDuration,
+        repeat: -1,
+        ease: "none",
+        onUpdate: () => {
+          framePath.style.strokeDashoffset = String(proxy.offset);
+          try {
+            const pt = framePath.getPointAtLength(proxy.p * totalLen);
+            reticle.setAttribute(
+              "transform",
+              `translate(${pt.x - fx0} ${pt.y - fy0})`,
+            );
+          } catch {
+            // Ignore synthetic DOM errors.
+          }
+        },
+      });
+    }, svgNode);
+
+    return () => {
+      dwgCtxRef.current?.revert();
+      dwgCtxRef.current = null;
+    };
+  }, [isDwgExporting, draftVisualsMounted, draftFrameGeometry]);
+
+  // Guaranteed cleanup of all GSAP contexts on unmount (zero RAF / memory leaks).
+  useEffect(
+    () => () => {
+      draftCtxRef.current?.revert();
+      stageOverlaysCtxsRef.current.forEach((ctx) => ctx.revert());
+      stageOverlaysCtxsRef.current = [];
+      dwgCtxRef.current?.revert();
+      convergeCtxRef.current?.revert();
+    },
+    [],
+  );
+
   return (
     <section
       ref={panelRef}
-      className="cad-panel"
+      className={`cad-panel${generationRunning ? " is-drafting" : ""}${generationFailed ? " is-generation-failed" : ""}`}
       data-canvas-theme={canvasTheme}
       style={canvasTheme === "light" ? LIGHT_CANVAS_VARS : undefined}
       aria-label="实际导轨几何预览"
@@ -1254,17 +2017,27 @@ export function DrawingCanvas({
             }}
           >
             <span
-              className={`cad-source-dot ${sourceMeta.dotClass}`}
+              className={`cad-source-dot ${generationFailed ? "is-failed" : sourceMeta.dotClass}`}
               aria-hidden="true"
               style={{
                 width: "7px",
                 height: "7px",
                 borderRadius: "50%",
-                backgroundColor: sourceMeta.dotColor,
+                backgroundColor: generationFailed
+                  ? "#ef4444"
+                  : sourceMeta.dotColor,
                 flexShrink: 0,
               }}
             />
-            <span>{sourceMeta.label}</span>
+            <span>
+              {generationFailed
+                ? "校验阻断"
+                : isDwgExporting
+                  ? "DWG 导出中"
+                  : generationRunning
+                    ? "绘制校验中"
+                    : sourceMeta.label}
+            </span>
             {scene.source === "release_dxf" && taskId && (
               <span
                 className="cad-source-task"
@@ -1419,6 +2192,16 @@ export function DrawingCanvas({
                   : "测量 · 点击起点（自动吸附顶点/圆心）"}
               </span>
             )}
+          </div>
+        )}
+
+        {view && isDwgExporting && !measureMode && (
+          <div className="cad-dwg-strip" role="status" aria-live="polite">
+            <span className="cad-dwg-strip-dot" aria-hidden="true" />
+            <span>AutoCAD 2007 DWG 转换校验中</span>
+            <span className="cad-dwg-strip-time">
+              {dwgElapsedSec.toFixed(1)}s
+            </span>
           </div>
         )}
 
@@ -1621,6 +2404,27 @@ export function DrawingCanvas({
                   vectorEffect="non-scaling-stroke"
                 />
               </pattern>
+              {draftVisualsMounted &&
+                centerMaskEntries.items.map((entry) => (
+                  <mask
+                    key={entry.maskId}
+                    id={entry.maskId}
+                    maskUnits="userSpaceOnUse"
+                    x={box[0] - box[2]}
+                    y={box[1] - box[3]}
+                    width={box[2] * 3}
+                    height={box[3] * 3}
+                  >
+                    <polyline
+                      data-center-mask-line="true"
+                      points={entry.pointsAttr}
+                      fill="none"
+                      stroke="#ffffff"
+                      strokeWidth={Math.max(box[2] * 0.03, 0.5)}
+                      strokeLinecap="round"
+                    />
+                  </mask>
+                ))}
             </defs>
             <rect
               x={visible[0]}
@@ -1643,7 +2447,11 @@ export function DrawingCanvas({
               );
               if (!primitives.length) return null;
               return (
-                <g key={group} className="cad-layer-group">
+                <g
+                  key={group}
+                  data-cad-group={group}
+                  className="cad-layer-group"
+                >
                   {primitives.map((primitive) => {
                     const highlighted = highlightState.isHighlighted(primitive);
                     const dimmed =
@@ -1659,6 +2467,11 @@ export function DrawingCanvas({
                         highlighted={highlighted}
                         dimmed={dimmed}
                         interactive={canInteract}
+                        centerMaskId={
+                          group === "center"
+                            ? centerMaskEntries.idMap.get(primitive.id)
+                            : undefined
+                        }
                         onHoverStart={setHoveredPrimitive}
                         onHoverEnd={() => setHoveredPrimitive(null)}
                         onSelect={(selected) => {
@@ -1673,6 +2486,135 @@ export function DrawingCanvas({
                 </g>
               );
             })}
+
+            {draftVisualsMounted && (
+              <>
+                <g
+                  ref={datumCornerRef}
+                  data-draft-overlay="true"
+                  className="cad-datum-corners"
+                  pointerEvents="none"
+                  opacity={0}
+                >
+                  {draftFrameGeometry.corners.map((d, idx) => (
+                    <path
+                      key={idx}
+                      d={d}
+                      fill="none"
+                      stroke="var(--cad-dimensions)"
+                      strokeWidth="1.15"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  ))}
+                </g>
+
+                {uniqueDefpoints.length > 0 && (
+                  <g
+                    ref={draftDefpointsRef}
+                    data-draft-overlay="true"
+                    className="cad-draft-defpoints"
+                    pointerEvents="none"
+                  >
+                    {uniqueDefpoints.map((dp, idx) => (
+                      <g key={`${dp.x}-${dp.y}-${idx}`}>
+                        <circle
+                          className="cad-draft-defpoint-ring"
+                          cx={dp.x}
+                          cy={dp.y}
+                          r={markerUnit * 1.1}
+                          fill="none"
+                          stroke="#22c55e"
+                          strokeWidth="1.1"
+                          vectorEffect="non-scaling-stroke"
+                          opacity={0}
+                        />
+                        <circle
+                          className="cad-draft-defpoint-dot"
+                          cx={dp.x}
+                          cy={dp.y}
+                          r={markerUnit * 0.52}
+                          fill="#22c55e"
+                          stroke="var(--cad-bg)"
+                          strokeWidth="1.1"
+                          vectorEffect="non-scaling-stroke"
+                          opacity={0}
+                        />
+                      </g>
+                    ))}
+                  </g>
+                )}
+
+                <g
+                  ref={dwgOverlayRef}
+                  data-draft-overlay="true"
+                  className="cad-dwg-trace"
+                  pointerEvents="none"
+                  opacity={0}
+                >
+                  <path
+                    d={draftFrameGeometry.frameD}
+                    fill="none"
+                    stroke="var(--cad-grid)"
+                    strokeWidth="0.85"
+                    strokeDasharray="4 4"
+                    vectorEffect="non-scaling-stroke"
+                    opacity={0.7}
+                  />
+                  <path
+                    ref={dwgFramePathRef}
+                    d={draftFrameGeometry.frameD}
+                    fill="none"
+                    stroke="var(--cad-dimensions)"
+                    strokeWidth={Math.max(visible[2] / 680, 0.04)}
+                    opacity={0.78}
+                  />
+                  <g ref={dwgReticleRef} opacity={0.88}>
+                    <circle
+                      cx={draftFrameGeometry.fx0}
+                      cy={draftFrameGeometry.fy0}
+                      r={markerUnit * 0.62}
+                      fill="var(--cad-bg)"
+                      stroke="var(--cad-dimensions)"
+                      strokeWidth="1.1"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  </g>
+                </g>
+
+                <g
+                  ref={penCursorRef}
+                  data-draft-overlay="true"
+                  className="cad-pen-cursor"
+                  pointerEvents="none"
+                  opacity={0}
+                >
+                  <line
+                    x1={-markerUnit * 1.0}
+                    y1={0}
+                    x2={markerUnit * 1.0}
+                    y2={0}
+                    stroke="var(--cad-cavity)"
+                    strokeWidth="0.95"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <line
+                    x1={0}
+                    y1={-markerUnit * 1.0}
+                    x2={0}
+                    y2={markerUnit * 1.0}
+                    stroke="var(--cad-cavity)"
+                    strokeWidth="0.95"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                  <circle
+                    cx={0}
+                    cy={0}
+                    r={markerUnit * 0.4}
+                    fill="var(--cad-cavity)"
+                  />
+                </g>
+              </>
+            )}
 
             {highlightState.highlightedDefpoints.length > 0 && (
               <g className="cad-defpoint-layer" pointerEvents="none">
