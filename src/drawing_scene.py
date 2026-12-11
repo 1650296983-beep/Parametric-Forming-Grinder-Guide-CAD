@@ -5,6 +5,7 @@ at 0.002 mm chord tolerance; source entities keep stable IDs across stage views.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from math import isfinite
 from pathlib import Path
@@ -15,8 +16,26 @@ import ezdxf
 from ezdxf import path as dxf_path
 from ezdxf.tools.text import plain_text
 
-COLORS = {1: '#ef6464', 2: '#e7d57b', 3: '#5ad38e', 4: '#64cce0', 5: '#849dea', 6: '#d18ce0', 7: '#e3e9ef', 8: '#a3adb8'}
+from .dimension_roles import get_dimension_role
+
+COLORS = {
+    1: '#ef6464',
+    2: '#e7d57b',
+    3: '#5ad38e',
+    4: '#64cce0',
+    5: '#849dea',
+    6: '#d18ce0',
+    7: '#e3e9ef',
+    8: '#a3adb8',
+}
 EXCLUDED = ('DEBUG', 'REFERENCE', 'CONTROL', 'FORMULA')
+METADATA_PRECISION = 4
+DEFAULT_SECTION_OUTER_WIDTH = 40.0
+DEFAULT_SECTION_OUTER_HEIGHT = 27.0
+
+
+def _round_meta(value: float) -> float:
+    return round(float(value), METADATA_PRECISION)
 
 
 def _group(layer: str, kind: str) -> str:
@@ -29,33 +48,204 @@ def _group(layer: str, kind: str) -> str:
     return 'outline'
 
 
-def _entities(entity: Any, group: str | None = None, identity: str = '') -> list[dict[str, Any]]:
-    kind, layer = entity.dxftype(), entity.dxf.get('layer', '0')
-    if any(item in layer.upper() for item in EXCLUDED):
+def _safe_handle(entity: Any) -> str | None:
+    try:
+        raw = entity.dxf.get('handle', None)
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text == '0':
+        return None
+    return text
+
+
+def _lookup_audit_entry(
+    audit_by_handle: Mapping[str, Mapping[str, Any]] | None,
+    handle: str | None,
+) -> Mapping[str, Any] | None:
+    if not audit_by_handle or not handle:
+        return None
+    entry = audit_by_handle.get(handle)
+    if entry is not None:
+        return entry
+    upper = handle.upper()
+    if upper in audit_by_handle:
+        return audit_by_handle[upper]
+    lower = handle.lower()
+    if lower in audit_by_handle:
+        return audit_by_handle[lower]
+    return None
+
+
+def _dimension_measurement(entity: Any) -> float | None:
+    try:
+        value = float(entity.get_measurement())
+        if isfinite(value):
+            return _round_meta(value)
+    except Exception:
+        pass
+    try:
+        if entity.dxf.hasattr('actual_measurement'):
+            value = float(entity.dxf.actual_measurement)
+            if isfinite(value):
+                return _round_meta(value)
+    except Exception:
+        pass
+    return None
+
+
+def _dimension_defpoints_svg(entity: Any) -> list[dict[str, float]]:
+    """Return dimension definition points in SVG Y-down coordinates."""
+    dimtype = int(entity.dxf.get('dimtype', 0)) & 15
+    if dimtype in {3, 4}:
+        names: tuple[str, ...] = ('defpoint', 'defpoint4')
+    elif dimtype in {0, 1}:
+        names = ('defpoint2', 'defpoint3')
+    else:
+        names = ('defpoint2', 'defpoint3', 'defpoint4', 'defpoint5')
+    points: list[dict[str, float]] = []
+    for name in names:
+        value = entity.dxf.get(name)
+        if value is not None and isfinite(value.x) and isfinite(value.y):
+            points.append({'x': _round_meta(value.x), 'y': _round_meta(-value.y)})
+    return points
+
+
+def _build_dimension_metadata(
+    entity: Any,
+    layer: str,
+    dim_handle: str,
+    values: list[dict[str, Any]],
+    audit_by_handle: Mapping[str, Mapping[str, Any]] | None,
+) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        'layer': layer,
+        'handle': dim_handle,
+        'dim_handle': dim_handle,
+    }
+    audit_entry = _lookup_audit_entry(audit_by_handle, dim_handle)
+    role = get_dimension_role(entity)
+    if not role and audit_entry is not None:
+        raw_role = audit_entry.get('role') or audit_entry.get('dimension_role')
+        if raw_role:
+            role = str(raw_role)
+    if role:
+        meta['role'] = role
+    measurement = _dimension_measurement(entity)
+    if measurement is not None:
+        meta['measurement'] = measurement
+
+    explicit_label = str(entity.dxf.get('text', '') or '').strip()
+    display_text: str | None = None
+    if explicit_label and '<>' not in explicit_label:
+        cleaned = plain_text(explicit_label).strip()
+        if cleaned:
+            display_text = cleaned
+    if display_text is None:
+        for value in values:
+            if value.get('kind') == 'text':
+                candidate = plain_text(str(value.get('text', ''))).strip()
+                if candidate:
+                    display_text = candidate
+                    break
+    if display_text is not None:
+        meta['display_text'] = display_text
+
+    defpoints = _dimension_defpoints_svg(entity)
+    if defpoints:
+        meta['defpoints'] = defpoints
+
+    if audit_entry is not None:
+        audit_ok = audit_entry.get('audit_ok')
+        if audit_ok is None and 'bound_to_geometry' in audit_entry:
+            audit_ok = audit_entry.get('bound_to_geometry')
+        if audit_ok is not None:
+            meta['audit_ok'] = bool(audit_ok)
+        raw_error = audit_entry.get('point_error')
+        if raw_error is not None:
+            try:
+                error_val = float(raw_error)
+                if isfinite(error_val):
+                    meta['point_error'] = _round_meta(error_val)
+            except (TypeError, ValueError):
+                pass
+    return meta
+
+
+def _entities(
+    entity: Any,
+    group: str | None = None,
+    identity: str = '',
+    *,
+    parent_layer: str | None = None,
+    parent_handle: str | None = None,
+    audit_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    kind = entity.dxftype()
+    raw_layer = str(entity.dxf.get('layer', '0'))
+    if any(item in raw_layer.upper() for item in EXCLUDED):
         return []
-    group = group or _group(layer, kind)
-    identity = identity or str(entity.dxf.get('handle', 'entity'))
+    effective_layer = parent_layer if (parent_layer is not None and raw_layer == '0') else raw_layer
+    group = group or _group(effective_layer, kind)
+    entity_handle = _safe_handle(entity)
+    resolved_handle = entity_handle or parent_handle
+    identity = identity or entity_handle or 'entity'
+
     if kind in {'DIMENSION', 'INSERT'}:
         try:
-            values = [item for index, child in enumerate(entity.virtual_entities()) for item in _entities(child, group, f'{identity}-{index}')]
+            values = [
+                item
+                for index, child in enumerate(entity.virtual_entities())
+                for item in _entities(
+                    child,
+                    group,
+                    f'{identity}-{index}',
+                    parent_layer=effective_layer,
+                    parent_handle=resolved_handle,
+                    audit_by_handle=audit_by_handle,
+                )
+            ]
             if kind == 'DIMENSION':
-                explicit_label = entity.dxf.get('text', '').strip()
+                explicit_label = str(entity.dxf.get('text', '') or '').strip()
                 if explicit_label and '<>' not in explicit_label:
+                    cleaned_explicit = plain_text(explicit_label)
                     for value in values:
                         if value['kind'] == 'text':
-                            value['text'] = plain_text(explicit_label)
+                            value['text'] = cleaned_explicit
                             break
+                dim_handle = entity_handle or identity
+                dim_meta = _build_dimension_metadata(
+                    entity,
+                    effective_layer,
+                    dim_handle,
+                    values,
+                    audit_by_handle,
+                )
+                for value in values:
+                    value.update(dim_meta)
             return values
         except (AttributeError, TypeError, ValueError):
             return []
+
     color_index = entity.dxf.get('color', 256)
     if color_index in {0, 256}:
         try:
-            color_index = entity.doc.layers.get(layer).dxf.color
+            color_index = entity.doc.layers.get(raw_layer).dxf.color
         except (AttributeError, ezdxf.DXFTableEntryError):
             color_index = 7
     color = COLORS.get(abs(color_index), COLORS[7])
-    base = {'id': identity, 'group': group, 'color': color}
+    base: dict[str, Any] = {
+        'id': identity,
+        'group': group,
+        'color': color,
+        'layer': effective_layer,
+        'entity_type': kind,
+    }
+    if resolved_handle is not None:
+        base['handle'] = resolved_handle
+
     if kind in {'TEXT', 'MTEXT'}:
         insert = entity.dxf.insert
         text = entity.plain_text() if hasattr(entity, 'plain_text') else entity.dxf.text
@@ -86,12 +276,32 @@ def _entities(entity: Any, group: str | None = None, identity: str = '') -> list
                 align_point = entity.dxf.align_point
                 if any(abs(v) > 1e-6 for v in (align_point.x, align_point.y)):
                     insert = align_point
-        rotation = entity.get_rotation() if kind == 'MTEXT' and hasattr(entity, 'get_rotation') else float(entity.dxf.get('rotation', 0))
-        return [{**base, 'kind': 'text', 'position': [insert.x, -insert.y], 'text': text, 'height': float(entity.dxf.get('char_height' if kind == 'MTEXT' else 'height', 1)), 'rotation': -float(rotation), 'anchor': anchor, 'baseline': baseline}]
+        rotation = (
+            entity.get_rotation()
+            if kind == 'MTEXT' and hasattr(entity, 'get_rotation')
+            else float(entity.dxf.get('rotation', 0))
+        )
+        return [
+            {
+                **base,
+                'kind': 'text',
+                'position': [insert.x, -insert.y],
+                'text': text,
+                'height': float(entity.dxf.get('char_height' if kind == 'MTEXT' else 'height', 1)),
+                'rotation': -float(rotation),
+                'anchor': anchor,
+                'baseline': baseline,
+            }
+        ]
+
     if kind not in {'LINE', 'ARC', 'CIRCLE', 'LWPOLYLINE', 'POLYLINE', 'SPLINE', 'ELLIPSE', 'SOLID'}:
         return []
     try:
-        vertices = entity.flattening(sagitta=0.002) if kind in {'ARC', 'CIRCLE'} else dxf_path.make_path(entity).flattening(distance=0.002)
+        vertices = (
+            entity.flattening(sagitta=0.002)
+            if kind in {'ARC', 'CIRCLE'}
+            else dxf_path.make_path(entity).flattening(distance=0.002)
+        )
         points = [[point.x, -point.y] for point in vertices]
     except (TypeError, ValueError, AttributeError, NotImplementedError):
         return []
@@ -100,19 +310,45 @@ def _entities(entity: Any, group: str | None = None, identity: str = '') -> list
     linetype = entity.dxf.get('linetype', 'BYLAYER')
     if linetype == 'BYLAYER':
         try:
-            linetype = entity.doc.layers.get(layer).dxf.linetype
+            linetype = entity.doc.layers.get(raw_layer).dxf.linetype
         except (AttributeError, ezdxf.DXFTableEntryError):
             pass
-    return [{**base, 'kind': 'polyline', 'points': points, 'dash': linetype.upper() not in {'CONTINUOUS', 'BYLAYER', 'BYBLOCK'}}]
+    primitive: dict[str, Any] = {
+        **base,
+        'kind': 'polyline',
+        'points': points,
+        'dash': linetype.upper() not in {'CONTINUOUS', 'BYLAYER', 'BYBLOCK'},
+    }
+    if kind in {'ARC', 'CIRCLE'}:
+        try:
+            radius = float(entity.dxf.radius)
+            center = entity.dxf.center
+            if isfinite(radius) and radius > 0.0 and isfinite(center.x) and isfinite(center.y):
+                primitive['radius'] = _round_meta(radius)
+                primitive['center'] = {
+                    'x': _round_meta(center.x),
+                    'y': _round_meta(-center.y),
+                }
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return [primitive]
 
 
-def _bounds(primitives: list[dict]) -> list[float]:
-    points = [point for item in primitives for point in (item['points'] if item['kind'] == 'polyline' else [item['position']])]
+def _bounds(primitives: list[dict[str, Any]]) -> list[float]:
+    points = [
+        point
+        for item in primitives
+        for point in (item['points'] if item['kind'] == 'polyline' else [item['position']])
+    ]
     if not points:
         return [0, 0, 1, 1]
     xs, ys = zip(*points)
-    return [min(xs), min(ys), max(xs) if max(xs) > min(xs) else min(xs)+1, max(ys) if max(ys) > min(ys) else min(ys)+1]
-
+    return [
+        min(xs),
+        min(ys),
+        max(xs) if max(xs) > min(xs) else min(xs) + 1,
+        max(ys) if max(ys) > min(ys) else min(ys) + 1,
+    ]
 
 
 def _dimension_geometry_points(entity: Any) -> list[tuple[float, float]]:
@@ -121,7 +357,7 @@ def _dimension_geometry_points(entity: Any) -> list[tuple[float, float]]:
     Radius/diameter defpoint is the circle centre and may lie in another view;
     defpoint4 is the actual arrow endpoint on the measured circular surface.
     """
-    dimtype = entity.dxf.dimtype & 15
+    dimtype = int(entity.dxf.get('dimtype', 0)) & 15
     names = ('defpoint4',) if dimtype in {3, 4} else ('defpoint2', 'defpoint3', 'defpoint4', 'defpoint5')
     points = []
     for name in names:
@@ -134,29 +370,149 @@ def _dimension_geometry_points(entity: Any) -> list[tuple[float, float]]:
 def _dimension_attaches_in(entity: Any, region: tuple[float, float, float, float]) -> bool:
     left, right, bottom, top = region
     points = _dimension_geometry_points(entity)
-    return bool(points) and all(left-5 <= x <= right+5 and bottom-5 <= y <= top+5 for x, y in points)
+    return bool(points) and all(left - 5 <= x <= right + 5 and bottom - 5 <= y <= top + 5 for x, y in points)
 
-def scene_from_dxf(filename: Path, machine: Any, *, source: str) -> dict[str, Any]:
+
+def _cluster_by_y(
+    entries: list[tuple[Any, list[dict[str, Any]]]],
+    gap_threshold: float = 35.0,
+) -> list[list[dict[str, Any]]]:
+    """Group primitives into Y-separated view clusters (sorted top-to-bottom in DXF)."""
+    boxes: list[tuple[float, float, list[dict[str, Any]]]] = []
+    for _, values in entries:
+        b = _bounds(values)
+        dxf_bottom, dxf_top = -b[3], -b[1]
+        boxes.append((dxf_top, dxf_bottom, values))
+    if not boxes:
+        return []
+    boxes.sort(key=lambda item: item[0], reverse=True)
+    clusters: list[tuple[float, list[dict[str, Any]]]] = []
+    for dxf_top, dxf_bottom, values in boxes:
+        if not clusters or (clusters[-1][0] - dxf_top) > gap_threshold:
+            clusters.append((dxf_bottom, list(values)))
+        else:
+            prev_bottom, prev_values = clusters[-1]
+            prev_values.extend(values)
+            clusters[-1] = (min(prev_bottom, dxf_bottom), prev_values)
+    return [values for _, values in clusters]
+
+
+def _resolve_machine(machine: Any, machine_type: str | None) -> Any:
+    if machine is not None:
+        return machine
+    if machine_type:
+        from .machine_config import load_machine_config
+
+        return load_machine_config(machine_type)
+    return None
+
+
+def _build_dual_regions_from_items(
+    items: list[tuple[Any, list[dict[str, Any]]]],
+) -> list[tuple[str, str, tuple[float, float, float, float], bool]]:
+    regions: list[tuple[str, str, tuple[float, float, float, float], bool]] = []
+    cavity_entries = [(e, v) for e, v in items if e.dxf.get('layer', '') == 'PARAM_SLOT']
+    section_clusters = _cluster_by_y(cavity_entries)
+    for index, cluster in enumerate(section_clusters[:2], 1):
+        b = _bounds(cluster)
+        center_x = (b[0] + b[2]) / 2.0
+        dxf_top = -b[1]
+        dxf_bottom = min(-b[3], dxf_top - DEFAULT_SECTION_OUTER_HEIGHT)
+        half_w = DEFAULT_SECTION_OUTER_WIDTH / 2.0
+        regions.append(
+            (
+                f'section_{index}',
+                f'第 {index} 节截面',
+                (center_x - half_w - 12.0, center_x + half_w + 12.0, dxf_bottom - 10.0, dxf_top + 12.0),
+                False,
+            )
+        )
+    side_entries = [
+        (e, v)
+        for e, v in items
+        if e.dxf.get('layer', '') in {'SIDE_TEMPLATE', 'SIDE_CAVITY', 'SIDE_DERIVED', 'SIDE_DERIVED_RELEASE'}
+    ]
+    side_clusters = _cluster_by_y(side_entries)
+    for index, cluster in enumerate(side_clusters, 1):
+        b = _bounds(cluster)
+        dxf_bounds = (b[0], b[2], -b[3], -b[1])
+        if len(side_clusters) >= 3 and index == len(side_clusters):
+            regions.append(('assembly', '总装侧视', dxf_bounds, True))
+        else:
+            regions.append((f'side_{index}', f'第 {index} 节侧视', dxf_bounds, True))
+    return regions
+
+
+def scene_from_dxf(
+    filename: str | Path,
+    machine: Any = None,
+    *,
+    source: str = 'dxf',
+    machine_type: str | None = None,
+    section_count: int | None = None,
+    audit_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     doc = ezdxf.readfile(filename)
-    return scene_from_document(doc, machine, source=source)
+    return scene_from_document(
+        doc,
+        machine,
+        source=source,
+        machine_type=machine_type,
+        section_count=section_count,
+        audit_by_handle=audit_by_handle,
+    )
 
 
-def scene_from_document(doc: Any, machine: Any, *, source: str) -> dict[str, Any]:
-    items = [(entity, _entities(entity)) for entity in doc.modelspace()]
+def scene_from_document(
+    doc: Any,
+    machine: Any = None,
+    *,
+    source: str = 'document',
+    machine_type: str | None = None,
+    section_count: int | None = None,
+    audit_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    resolved_machine = _resolve_machine(machine, machine_type)
+    items = [
+        (entity, _entities(entity, audit_by_handle=audit_by_handle))
+        for entity in doc.modelspace()
+    ]
     items = [(entity, values) for entity, values in items if values]
-    views = []
-    if machine.guide_sections == 2:
-        from .dual_guide_engine import DualGuideTemplateEngine
-        template = DualGuideTemplateEngine(machine).build_template()
-        regions = []
-        for index, section in enumerate((template.guide_section_1, template.guide_section_2), 1):
-            anchor = section.anchor
-            regions.append((f'section_{index}', f'第 {index} 节截面', (anchor.left-12, anchor.right+12, anchor.bottom-10, anchor.top+12), False))
-            regions.append((f'side_{index}', f'第 {index} 节侧视', section.side_bounds, True))
-        regions.append(('assembly', '总装侧视', template.assembly_side_bounds, True))
+    views: list[dict[str, Any]] = []
+
+    if section_count is not None:
+        guide_sections = int(section_count)
+    elif resolved_machine is not None:
+        guide_sections = int(resolved_machine.guide_sections)
+    else:
+        cavity_entries = [(e, v) for e, v in items if e.dxf.get('layer', '') == 'PARAM_SLOT']
+        guide_sections = 2 if len(_cluster_by_y(cavity_entries)) >= 2 else 1
+
+    if guide_sections == 2:
+        if resolved_machine is not None and resolved_machine.guide_sections == 2:
+            from .dual_guide_engine import DualGuideTemplateEngine
+
+            template = DualGuideTemplateEngine(resolved_machine).build_template()
+            regions: list[tuple[str, str, tuple[float, float, float, float], bool]] = []
+            for index, section in enumerate((template.guide_section_1, template.guide_section_2), 1):
+                anchor = section.anchor
+                regions.append(
+                    (
+                        f'section_{index}',
+                        f'第 {index} 节截面',
+                        (anchor.left - 12, anchor.right + 12, anchor.bottom - 10, anchor.top + 12),
+                        False,
+                    )
+                )
+                regions.append((f'side_{index}', f'第 {index} 节侧视', section.side_bounds, True))
+            regions.append(('assembly', '总装侧视', template.assembly_side_bounds, True))
+        else:
+            regions = _build_dual_regions_from_items(items)
+
+        assigned_dim_handles: set[str] = set()
         for identity, label, (left, right, bottom, top), side in regions:
             padding = 15 if side else 0
-            selected = []
+            selected: list[dict[str, Any]] = []
             for entity, values in items:
                 layer = entity.dxf.get('layer', '')
                 if side and not (layer.startswith('SIDE') or entity.dxftype() == 'DIMENSION'):
@@ -164,51 +520,252 @@ def scene_from_document(doc: Any, machine: Any, *, source: str) -> dict[str, Any
                 if not side and layer.startswith('SIDE'):
                     continue
                 if entity.dxftype() == 'DIMENSION':
+                    handle = _safe_handle(entity)
+                    if handle and handle in assigned_dim_handles:
+                        continue
                     if _dimension_attaches_in(entity, (left, right, bottom, top)):
                         selected.extend(values)
+                        if handle:
+                            assigned_dim_handles.add(handle)
                     continue
                 bounds = _bounds(values)
-                if bounds[0] >= left-padding and bounds[2] <= right+padding and bounds[1] >= -top-padding and bounds[3] <= -bottom+padding:
+                if (
+                    bounds[0] >= left - padding
+                    and bounds[2] <= right + padding
+                    and bounds[1] >= -top - padding
+                    and bounds[3] <= -bottom + padding
+                ):
                     selected.extend(values)
             if selected:
                 views.append({'id': identity, 'label': label, 'bounds': _bounds(selected), 'primitives': selected})
     else:
-        cavity = [value for entity, values in items if entity.dxf.get('layer', '') == 'PARAM_SLOT' for value in values]
-        cavity_bounds = _bounds(cavity)
-        center_x = (cavity_bounds[0] + cavity_bounds[2]) / 2
-        section_region = (center_x-machine.section_outer_width/2-22, cavity_bounds[1]-22, center_x+machine.section_outer_width/2+22, cavity_bounds[3]+22)
-        layout = machine.side_layout
-        side_region = (layout.left_x-35, -layout.upper_y-35, layout.right_x+35, -layout.lower_y+35)
-        for identity, label, side, region in [('section_1', '导轨截面', False, section_region), ('side_1', '导轨侧视', True, side_region)]:
+        cavity = [
+            value
+            for entity, values in items
+            if entity.dxf.get('layer', '') == 'PARAM_SLOT'
+            for value in values
+        ]
+        section_outer_width = (
+            float(resolved_machine.section_outer_width)
+            if resolved_machine is not None
+            else DEFAULT_SECTION_OUTER_WIDTH
+        )
+        fixed = [
+            value
+            for entity, values in items
+            if entity.dxf.get('layer', '') == 'FIXED_TEMPLATE'
+            for value in values
+        ]
+        has_structured_section = bool(cavity or fixed)
+        if cavity:
+            cavity_bounds = _bounds(cavity)
+            center_x = (cavity_bounds[0] + cavity_bounds[2]) / 2.0
+            dxf_top = -cavity_bounds[1]
+            dxf_bottom = min(-cavity_bounds[3], dxf_top - DEFAULT_SECTION_OUTER_HEIGHT)
+        elif fixed:
+            fixed_bounds = _bounds(fixed)
+            center_x = (fixed_bounds[0] + fixed_bounds[2]) / 2.0
+            dxf_top = -fixed_bounds[1]
+            dxf_bottom = -fixed_bounds[3]
+        else:
+            raw_arcs = [
+                value
+                for entity, values in items
+                if entity.dxftype() == 'ARC'
+                and not entity.dxf.get('layer', '').startswith('SIDE')
+                for value in values
+            ]
+            if raw_arcs:
+                arc_bounds = _bounds(raw_arcs)
+                arc_cx = (arc_bounds[0] + arc_bounds[2]) / 2.0
+                arc_cy = (arc_bounds[1] + arc_bounds[3]) / 2.0
+                nearby = [
+                    value
+                    for entity, values in items
+                    if not entity.dxf.get('layer', '').startswith('SIDE')
+                    and entity.dxftype() in {'LINE', 'ARC', 'LWPOLYLINE', 'POLYLINE'}
+                    for value in values
+                    if (
+                        _bounds([value])[0] >= arc_cx - section_outer_width
+                        and _bounds([value])[2] <= arc_cx + section_outer_width
+                        and _bounds([value])[1] >= arc_cy - DEFAULT_SECTION_OUTER_HEIGHT * 1.5
+                        and _bounds([value])[3] <= arc_cy + DEFAULT_SECTION_OUTER_HEIGHT * 1.5
+                    )
+                ]
+                raw_bounds = _bounds(nearby or raw_arcs)
+                center_x = (raw_bounds[0] + raw_bounds[2]) / 2.0
+                dxf_top = -raw_bounds[1]
+                dxf_bottom = min(-raw_bounds[3], dxf_top - DEFAULT_SECTION_OUTER_HEIGHT)
+            else:
+                raw_section_geom = [
+                    value
+                    for entity, values in items
+                    if not entity.dxf.get('layer', '').startswith('SIDE')
+                    and entity.dxftype() not in {'DIMENSION', 'TEXT', 'MTEXT'}
+                    for value in values
+                ]
+                if raw_section_geom:
+                    raw_bounds = _bounds(raw_section_geom)
+                    center_x = (raw_bounds[0] + raw_bounds[2]) / 2.0
+                    dxf_top = -raw_bounds[1]
+                    dxf_bottom = -raw_bounds[3]
+                else:
+                    center_x = 0.0
+                    dxf_top = DEFAULT_SECTION_OUTER_HEIGHT
+                    dxf_bottom = 0.0
+
+        section_dxf_region = (
+            center_x - section_outer_width / 2.0 - 12.0,
+            center_x + section_outer_width / 2.0 + 12.0,
+            dxf_bottom - 10.0,
+            dxf_top + 12.0,
+        )
+        section_svg_region = (
+            center_x - section_outer_width / 2.0 - 22.0,
+            -dxf_top - 22.0,
+            center_x + section_outer_width / 2.0 + 22.0,
+            -dxf_bottom + 22.0,
+        )
+
+        if resolved_machine is not None:
+            layout = resolved_machine.side_layout
+            side_dxf_region = (
+                layout.left_x - 15.0,
+                layout.right_x + 15.0,
+                layout.lower_y - 15.0,
+                layout.upper_y + 15.0,
+            )
+            side_svg_region = (
+                layout.left_x - 35.0,
+                -layout.upper_y - 35.0,
+                layout.right_x + 35.0,
+                -layout.lower_y + 35.0,
+            )
+        else:
+            side_geom = [
+                value
+                for entity, values in items
+                if entity.dxf.get('layer', '') in {'SIDE_TEMPLATE', 'SIDE_DERIVED', 'SIDE_CAVITY'}
+                for value in values
+            ]
+            if side_geom:
+                sb = _bounds(side_geom)
+                side_dxf_region = (sb[0] - 15.0, sb[2] + 15.0, -sb[3] - 15.0, -sb[1] + 15.0)
+                side_svg_region = (sb[0] - 35.0, sb[1] - 35.0, sb[2] + 35.0, sb[3] + 35.0)
+            else:
+                side_dxf_region = (1e9, 1e9, 1e9, 1e9)
+                side_svg_region = (1e9, 1e9, 1e9, 1e9)
+
+        assigned_dim_handles = set()
+        for identity, label, side, svg_region, dxf_region in (
+            ('section_1', '导轨截面', False, section_svg_region, section_dxf_region),
+            ('side_1', '导轨侧视', True, side_svg_region, side_dxf_region),
+        ):
             selected = []
             for entity, values in items:
                 layer = entity.dxf.get('layer', '')
-                if layer.startswith('SIDE') != side:
-                    continue
-                if not side and layer not in {'FIXED_TEMPLATE', 'PARAM_SLOT', 'SECTION_CENTER', 'DIMENSION'}:
-                    continue
-                if entity.dxftype() == 'DIMENSION':
-                    selected.extend(values)
+                is_dim = entity.dxftype() == 'DIMENSION'
+                if side:
+                    if not (layer.startswith('SIDE') or is_dim):
+                        continue
+                else:
+                    if layer.startswith('SIDE'):
+                        continue
+                    if has_structured_section and layer not in {'FIXED_TEMPLATE', 'PARAM_SLOT', 'SECTION_CENTER', 'DIMENSION'}:
+                        continue
+                if is_dim:
+                    handle = _safe_handle(entity)
+                    if handle and handle in assigned_dim_handles:
+                        continue
+                    if _dimension_attaches_in(entity, dxf_region):
+                        selected.extend(values)
+                        if handle:
+                            assigned_dim_handles.add(handle)
                     continue
                 bounds = _bounds(values)
-                if bounds[0] >= region[0] and bounds[1] >= region[1] and bounds[2] <= region[2] and bounds[3] <= region[3]:
+                if (
+                    bounds[0] >= svg_region[0]
+                    and bounds[1] >= svg_region[1]
+                    and bounds[2] <= svg_region[2]
+                    and bounds[3] <= svg_region[3]
+                ):
                     selected.extend(values)
             if selected:
                 views.append({'id': identity, 'label': label, 'bounds': _bounds(selected), 'primitives': selected})
+
     return {'source': source, 'units': 'mm', 'coordinate_system': 'svg_y_down', 'views': views}
 
 
-def preview_scene(profile: Any, machine: Any) -> dict[str, Any]:
+def preview_scene(
+    profile: Any,
+    machine: Any,
+    *,
+    audit_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Disposable actual writer output, never a retained formal artifact."""
+    if machine.guide_sections == 2:
+        from .dual_guide_engine import DualGuideTemplateEngine
+
+        engine = DualGuideTemplateEngine(machine)
+        build_doc = getattr(engine, 'build_dxf_document', None)
+        if callable(build_doc):
+            try:
+                built = build_doc(profile, output_mode='debug')
+                doc = built[0] if isinstance(built, tuple) else built
+                if hasattr(doc, 'modelspace'):
+                    return scene_from_document(
+                        doc,
+                        machine,
+                        source='parametric_preview',
+                        audit_by_handle=audit_by_handle,
+                    )
+            except TypeError:
+                pass
+    else:
+        from . import dxf_writer
+
+        build_doc = getattr(dxf_writer, 'build_dxf_document', None)
+        if callable(build_doc):
+            try:
+                built = build_doc(
+                    profile,
+                    output_mode='debug',
+                    machine_id=machine.machine_id,
+                    machine_config_override=machine,
+                )
+                doc = built[0] if isinstance(built, tuple) else built
+                if hasattr(doc, 'modelspace'):
+                    return scene_from_document(
+                        doc,
+                        machine,
+                        source='parametric_preview',
+                        audit_by_handle=audit_by_handle,
+                    )
+            except TypeError:
+                pass
+
     with TemporaryDirectory(prefix='cad-scene-') as directory:
         path = Path(directory) / 'preview.dxf'
         if machine.guide_sections == 2:
             from .dual_guide_engine import DualGuideTemplateEngine
+
             DualGuideTemplateEngine(machine).write_dxf(profile, path, output_mode='debug')
         else:
             from .dxf_writer import write_dxf
-            write_dxf(profile, path, output_mode='debug', machine_id=machine.machine_id, machine_config_override=machine)
-        return scene_from_dxf(path, machine, source='parametric_preview')
+
+            write_dxf(
+                profile,
+                path,
+                output_mode='debug',
+                machine_id=machine.machine_id,
+                machine_config_override=machine,
+            )
+        return scene_from_dxf(
+            path,
+            machine,
+            source='parametric_preview',
+            audit_by_handle=audit_by_handle,
+        )
 
 
 def parsed_values(value: Any) -> dict[str, Any]:
