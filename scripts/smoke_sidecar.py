@@ -104,7 +104,11 @@ def main() -> int:
                 assert report["process_parameters"]["slot_width"]["slot_width"] == slot_width
                 assert report["process_parameters"]["guide_thickness"]["result"] == 1.05
                 assert report["fixed_template_dimensions"]["section"]["center_opening"] == 0.90
-                assert Path(report["paths"]["release_dxf"]).is_file()
+                if result.get("storage_compacted"):
+                    assert (report.get("dwg_export") or {}).get("generated") is True
+                    assert Path(report["paths"]["release_dwg"]).is_file()
+                else:
+                    assert Path(report["paths"]["release_dxf"]).is_file()
                 generation_checks.append({
                     "machine_id": machine_id,
                     "release_allowed": True,
