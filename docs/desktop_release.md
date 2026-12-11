@@ -169,6 +169,31 @@ until the user explicitly deletes that task. The UI “另存为” action opens
 native save dialog, writes only to the user-selected destination, and displays
 the completed path. Canceling the dialog leaves the task copy unchanged.
 
+### Post-delivery storage compaction
+
+Desktop builds default `storage_mode` to `compact` (configurable in Settings
+under **存储与自动清理** or via `CAD_STORAGE_MODE=compact|full`; source/dev and
+pytest default to `full`). Every generation still runs the full 13-step CAD
+workflow and validation gate before any storage compaction runs:
+
+- On `passed` tasks after scene extraction, completion persistence, and DWG
+  export finish (and automatically once per sidecar startup in `_application_lifespan`
+  when `storage_mode=compact`, including immediately after upgrading an older
+  client), disposable debug DXF files are removed, and the formal `release.dxf`
+  is removed **only when** a verified non-empty `.dwg` exists for that task
+  (`dwg_export.generated` / `succeeded`, or a legacy matching-stem `.dwg`
+  `>= 4096` bytes).
+- If AutoCAD is unavailable or DWG export fails, `release.dxf` is preserved
+  untouched.
+- Running, failed, and interrupted tasks are never compacted so failed tasks
+  always keep `debug.dxf` for diagnosis. `release.dwg`, `preview.png`,
+  `*_report.json`, `*_dimension_definition_point_audit.json`, `input.json`,
+  `task_status.json`, and `generation_progress.json` are always retained.
+- Locked files (`PermissionError` on Windows) are skipped safely without
+  failing startup or generation. Users can inspect live disk usage and trigger
+  on-demand cleanup via Settings (**立即清理历史 DXF 与调试图** /
+  `POST /api/settings/cleanup-storage`).
+
 ## AutoCAD detection and AC1021 conversion
 
 Windows detection order is:

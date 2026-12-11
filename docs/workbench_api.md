@@ -49,3 +49,16 @@ candidate 阶段继续使用原正式候选文件。尺寸定义点、几何、�
 进度连接中断与生成失败分开显示。恢复连接只读取原任务，拿到服务响应后才恢复在线状态；完成耗时由持久化事件时间计算，页面导航和断线等待不会重置或增加实际生成耗时。生成快的任务直接显示最终结果，不延长等待来播放动画。
 
 画布按真实 DXF 等比例显示。支持截面、侧视及双导轨总装切换、拖动、滚轮和键盘缩放、适应画布。型腔细节按钮按已有圆弧点范围放大并暂时隐藏尺寸，尺寸图例可恢复显示；不重算几何。正式文件操作仅在任务通过且 release_allowed 为真时显示。
+
+## 存储精简与自动清理
+
+核心 13 步生成与门禁流程保持不变：每次生成仍完整产出并校验 `debug.dxf`、`release.dxf`、`preview.png`、`*_report.json` 与 `*_dimension_definition_point_audit.json`，并在释放正式图纸后完成场景提取和 AutoCAD 2007 DWG 导出。存储精简仅作为交付后的生命周期策略执行：
+
+- `GET /api/settings` 返回 `storage_mode`（`compact` 或 `full`）与实时 `storage_stats`：`{storage_mode, task_count, total_bytes, dxf_bytes, dwg_bytes, other_bytes, reclaimable_bytes, reclaimable_file_count}`；`GET /api/settings/storage` 单独返回同一 `storage_stats`。
+- `PUT /api/settings` 支持局部更新 `autocad_core_console` 与 `storage_mode`，未传入的字段保持原值不变。桌面模式（`CAD_DESKTOP_MODE=1` 或冻结运行）或显式 `CAD_STORAGE_MODE=compact` 默认 `compact`；纯 Web/开发与测试默认 `full`。
+- `POST /api/settings/cleanup-storage` 在任意模式下按需扫描并清理可释放的历史 DXF 与调试图，返回 `{tasks_scanned, tasks_compacted, files_removed, bytes_freed, storage_stats}`。
+- 安全护栏：
+  1. 仅处理 `status == "passed"` 且 `release_allowed == true` 的已完成任务；运行中、失败或中断任务永不清理，失败任务始终保留 `debug.dxf` 用于诊断。
+  2. 对已通过任务清理调试 DXF；正式 `release.dxf` 仅在同任务已存在有效非空 `.dwg`（报告/进度确认 `dwg_export.generated` 或 `succeeded` 为真，或历史升级前任务存在同名且 `size >= 4096` 字节的 `.dwg`）时才移除，无有效 DWG 时原样保留 `release.dxf`。
+  3. 始终保留 `release.dwg`、`preview.png`、`*_report.json`、`*_dimension_definition_point_audit.json`、`input.json`、`task_status.json`、`generation_progress.json`；遇到 Windows 文件占用（`PermissionError`）跳过锁定文件，不中断启动或生成。
+- 在 `compact` 模式下，新任务完成交付（`scene_from_dxf`、`emit("complete")`、DWG 导出与 `passed` 状态落盘之后）及服务启动 `_application_lifespan` 时均自动执行幂等精简。DXF 被释放后，文件列表不再返回失效链接，任务详情与结果暴露 `storage_compacted: true` 并以 `release_dwg` 作为主图纸展示。

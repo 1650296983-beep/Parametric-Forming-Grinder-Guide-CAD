@@ -1319,16 +1319,25 @@ export function Workbench({
   const isRunning =
     job.step === 3 && (job.starting || progress?.status === "running");
   const inputError = job.step === 1 && Boolean(job.error);
-  const files = Object.entries(progress?.result?.files ?? {});
-  const formalFiles = files.filter(
-    ([key]) => key === "release_dxf" || key === "release_dwg",
+  const files = Object.entries(progress?.result?.files ?? {}).filter(
+    (entry): entry is [string, GeneratedFile] => Boolean(entry[1]),
   );
+  const formalFiles = files
+    .filter(([key]) => key === "release_dxf" || key === "release_dwg")
+    .sort(([a], [b]) =>
+      a === "release_dwg" ? -1 : b === "release_dwg" ? 1 : 0,
+    );
   const otherFiles = files.filter(
     ([key]) => key !== "release_dxf" && key !== "release_dwg",
   );
   const diagnosticFiles = files.filter(
     ([key]) => key === "debug_dxf" || key === "report_json",
   );
+  const hasReleaseDwg = Boolean(progress?.result?.files?.release_dwg);
+  const hasReleaseDxf = Boolean(progress?.result?.files?.release_dxf);
+  const isStorageCompacted =
+    hasReleaseDwg &&
+    (Boolean(progress?.result?.storage_compacted) || !hasReleaseDxf);
 
   const finishedPreview = useMemo(
     () =>
@@ -1717,6 +1726,11 @@ export function Workbench({
                       {artifactActions(file)}
                     </div>
                   ))}
+                  {isStorageCompacted && (
+                    <p className="compacted-storage-hint">
+                      已按精简模式释放 DXF，保留正式 DWG
+                    </p>
+                  )}
                   {validation && (
                     <CalculationRows
                       validation={validation}

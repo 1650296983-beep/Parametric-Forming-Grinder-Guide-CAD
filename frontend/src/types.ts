@@ -140,9 +140,37 @@ export interface AutoCadInstallation {
   source: string;
 }
 
+export type StorageMode = "compact" | "full";
+
+export interface StorageStats {
+  storage_mode: StorageMode;
+  task_count: number;
+  total_bytes: number;
+  dxf_bytes: number;
+  dwg_bytes: number;
+  other_bytes: number;
+  reclaimable_bytes: number;
+  reclaimable_file_count: number;
+}
+
+export interface StorageCleanupResult {
+  tasks_scanned: number;
+  tasks_compacted: number;
+  files_removed: number;
+  bytes_freed: number;
+  storage_stats: StorageStats;
+}
+
+export interface DesktopSettingsUpdate {
+  autocad_core_console?: string | null;
+  storage_mode?: StorageMode;
+}
+
 export interface DesktopSettings {
   autocad_core_console: string | null;
   app_data_root: string;
+  storage_mode: StorageMode;
+  storage_stats: StorageStats;
   autocad: {
     available: boolean;
     path: string | null;
@@ -157,6 +185,7 @@ export interface GenerationResult {
   ok: boolean;
   stderr: string;
   release_allowed?: boolean;
+  storage_compacted?: boolean;
   preview?: GeneratedFile | null;
   files?: Record<string, GeneratedFile>;
   audit_summary?: AuditSummary | null;
@@ -194,6 +223,7 @@ export interface TaskSummary {
   finished_shape: DesignInput["product_shape_after"];
   pre_grinding_shape: DesignInput["product_shape_before"];
   release_allowed: boolean;
+  storage_compacted?: boolean;
   derived: TaskDerivedSummary;
   preview?: GeneratedFile | null;
   files: Record<string, GeneratedFile>;

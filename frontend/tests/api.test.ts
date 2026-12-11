@@ -200,3 +200,82 @@ test("Tauri cold-start rejection does not poison apiBaseUrl cache", async () => 
     resetApiBaseUrl();
   }
 });
+
+test("api.updateSettings supports partial storage_mode updates and api.cleanupStorage posts cleanly", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: Array<{ url: string; method: string; body: string | undefined }> = [];
+  resetApiBaseUrl();
+
+  try {
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method ?? "GET",
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (String(input) === "/api/settings") {
+        return new Response(
+          JSON.stringify({
+            autocad_core_console: "/opt/AcCoreConsole",
+            app_data_root: "/tmp/data",
+            storage_mode: "compact",
+            storage_stats: {
+              storage_mode: "compact",
+              task_count: 2,
+              total_bytes: 2048,
+              dxf_bytes: 1024,
+              dwg_bytes: 512,
+              other_bytes: 512,
+              reclaimable_bytes: 1024,
+              reclaimable_file_count: 1,
+            },
+            autocad: {
+              available: true,
+              path: "/opt/AcCoreConsole",
+              version: "2024",
+              source: "configured",
+              detected: [],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          tasks_scanned: 2,
+          tasks_compacted: 1,
+          files_removed: 1,
+          bytes_freed: 1024,
+          storage_stats: {
+            storage_mode: "compact",
+            task_count: 2,
+            total_bytes: 1024,
+            dxf_bytes: 0,
+            dwg_bytes: 512,
+            other_bytes: 512,
+            reclaimable_bytes: 0,
+            reclaimable_file_count: 0,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }) as typeof fetch;
+
+    const updated = await api.updateSettings({ storage_mode: "compact" });
+    assert.equal(updated.storage_mode, "compact");
+    assert.equal(calls[0].url, "/api/settings");
+    assert.equal(calls[0].method, "PUT");
+    assert.deepEqual(JSON.parse(calls[0].body ?? "{}"), {
+      storage_mode: "compact",
+    });
+
+    const cleaned = await api.cleanupStorage();
+    assert.equal(cleaned.bytes_freed, 1024);
+    assert.equal(cleaned.storage_stats.reclaimable_bytes, 0);
+    assert.equal(calls[1].url, "/api/settings/cleanup-storage");
+    assert.equal(calls[1].method, "POST");
+  } finally {
+    globalThis.fetch = originalFetch;
+    resetApiBaseUrl();
+  }
+});

@@ -56,6 +56,7 @@ import type {
   DesktopSettings,
   GeneratedFile,
   Machine,
+  StorageMode,
   TaskDetail,
   TaskHistoryResult,
   TaskStatus,
@@ -780,6 +781,7 @@ export default function App() {
                 onThemeMode={setThemeMode}
                 startupUpdate={startupUpdate}
                 onUpdateChange={setStartupUpdate}
+                onStorageCleaned={() => void refresh(true)}
               />
             )}
           </div>
@@ -1698,7 +1700,15 @@ function TaskDetailContent({
 }) {
   const toast = useToast();
   const [previewZoomed, setPreviewZoomed] = useState(false);
-  const files = Object.entries(detail.files);
+  const files = Object.entries(detail.files)
+    .filter((entry): entry is [string, GeneratedFile] => Boolean(entry[1]))
+    .sort(([a], [b]) =>
+      a === "release_dwg" ? -1 : b === "release_dwg" ? 1 : 0,
+    );
+  const hasReleaseDwg = Boolean(detail.files.release_dwg);
+  const hasReleaseDxf = Boolean(detail.files.release_dxf);
+  const isStorageCompacted =
+    hasReleaseDwg && (Boolean(detail.storage_compacted) || !hasReleaseDxf);
 
   const handleCanvasNotify = useCallback(
     (
@@ -1849,12 +1859,20 @@ function TaskDetailContent({
         ) : (
           <>
             {files.map(([key, file]) => (
-              <div className="task-file-row" key={key}>
+              <div
+                className={`task-file-row ${key === "release_dwg" ? "is-primary" : ""}`}
+                key={key}
+              >
                 <span>{file.label}</span>
                 <small>{file.name}</small>
                 <ArtifactActions file={file} />
               </div>
             ))}
+            {isStorageCompacted && (
+              <p className="task-files-compacted-hint">
+                已按精简模式释放 DXF，保留正式 DWG
+              </p>
+            )}
           </>
         )}
       </div>
@@ -2057,22 +2075,40 @@ function Rules() {
   );
 }
 
+function formatMegabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0.0 MB";
+  const mb = bytes / (1024 * 1024);
+  if (mb < 0.1) return "<0.1 MB";
+  return `${mb.toFixed(1)} MB`;
+}
+
+const STORAGE_MODE_OPTIONS: ReadonlyArray<[StorageMode, string]> = [
+  ["compact", "精简模式（仅保留 DWG，推荐）"],
+  ["full", "完整归档（保留 DXF + DWG）"],
+];
+
 function DesktopSettingsPage({
   onEngineState,
   themeMode,
   onThemeMode,
   startupUpdate,
   onUpdateChange,
+  onStorageCleaned,
 }: {
   onEngineState: (online: boolean) => void;
   themeMode: ThemeMode;
   onThemeMode: (mode: ThemeMode) => void;
   startupUpdate: Update | null;
   onUpdateChange: (update: Update | null) => void;
+  onStorageCleaned?: () => void;
 }) {
   const toast = useToast();
   const [settings, setSettings] = useState<DesktopSettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [savingStorageMode, setSavingStorageMode] = useState(false);
+  const [cleaningStorage, setCleaningStorage] = useState(false);
+  const [cleanupConfirmOpen, setCleanupConfirmOpen] = useState(false);
   const [version, setVersion] = useState(FALLBACK_APP_VERSION);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(
     startupUpdate,
@@ -2096,6 +2132,7 @@ function DesktopSettingsPage({
 
   const loadSettings = async () => {
     setSettingsError(null);
+    setStorageError(null);
     try {
       setSettings(await api.settings());
     } catch (error) {
@@ -2107,7 +2144,7 @@ function DesktopSettingsPage({
 
   const resetAutoCad = async () => {
     try {
-      setSettings(await api.updateSettings(null));
+      setSettings(await api.updateSettings({ autocad_core_console: null }));
       setSettingsError(null);
       toast.success("已恢复 AutoCAD 自动检测");
     } catch (error) {
@@ -2115,6 +2152,68 @@ function DesktopSettingsPage({
         error instanceof Error ? error.message : "恢复自动检测失败。";
       setSettingsError(message);
       toast.error(message);
+    }
+  };
+
+  const selectStorageMode = async (mode: StorageMode) => {
+    if (!settings || settings.storage_mode === mode || savingStorageMode) return;
+    setSavingStorageMode(true);
+    setStorageError(null);
+    try {
+      const updated = await api.updateSettings({ storage_mode: mode });
+      setSettings(updated);
+      if (mode === "compact") {
+        toast.success(
+          "已切换为精简模式",
+          updated.storage_stats.reclaimable_bytes > 0
+            ? `可释放 ${formatMegabytes(updated.storage_stats.reclaimable_bytes)} 历史 DXF`
+            : undefined,
+        );
+      } else {
+        toast.success("已切换为完整归档");
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "存储模式保存失败。";
+      setStorageError(message);
+      toast.error(message);
+    } finally {
+      setSavingStorageMode(false);
+    }
+  };
+
+  const runStorageCleanup = async () => {
+    if (cleaningStorage) return;
+    setCleaningStorage(true);
+    setStorageError(null);
+    try {
+      const result = await api.cleanupStorage();
+      setSettings((previous) =>
+        previous
+          ? {
+              ...previous,
+              storage_mode: result.storage_stats.storage_mode,
+              storage_stats: result.storage_stats,
+            }
+          : previous,
+      );
+      onStorageCleaned?.();
+      if (result.bytes_freed > 0) {
+        toast.success(
+          `已释放 ${formatMegabytes(result.bytes_freed)}，DWG 与报告已保留`,
+        );
+      } else if (result.files_removed > 0) {
+        toast.success("已清理历史 DXF，DWG 与报告已保留");
+      } else {
+        toast.info("暂无可释放的历史文件");
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "历史存储清理失败。";
+      setStorageError(message);
+      toast.error(message);
+    } finally {
+      setCleaningStorage(false);
     }
   };
 
@@ -2160,7 +2259,7 @@ function DesktopSettingsPage({
     });
     if (typeof selected !== "string") return;
     try {
-      setSettings(await api.updateSettings(selected));
+      setSettings(await api.updateSettings({ autocad_core_console: selected }));
       setSettingsError(null);
       toast.success("AutoCAD 路径已保存");
     } catch (error) {
@@ -2336,6 +2435,62 @@ function DesktopSettingsPage({
         </div>
       </section>
       <section className="panel page-panel">
+        <PanelTitle number="存储" title="存储与自动清理" />
+        {storageError && <div className="alert error">{storageError}</div>}
+        <p className="storage-summary">
+          {settings?.storage_stats
+            ? `当前占用 ${formatMegabytes(settings.storage_stats.total_bytes)} · ${settings.storage_stats.task_count} 条任务 · 可释放 ${formatMegabytes(settings.storage_stats.reclaimable_bytes)}`
+            : "正在统计本地存储…"}
+        </p>
+        <div
+          className="storage-mode-options"
+          role="group"
+          aria-label="存储模式"
+        >
+          {STORAGE_MODE_OPTIONS.map(([mode, label]) => {
+            const active = settings?.storage_mode === mode;
+            return (
+              <button
+                key={mode}
+                type="button"
+                className={`theme-option ${active ? "active" : ""}`}
+                aria-pressed={active}
+                disabled={!settings || savingStorageMode || cleaningStorage}
+                onClick={() => void selectStorageMode(mode)}
+              >
+                <span>{label}</span>
+                <span
+                  className={`theme-check icon-swap-layer ${active ? "is-shown" : "is-hidden"}`}
+                  aria-hidden="true"
+                >
+                  <Check size={15} />
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="settings-actions">
+          <button
+            type="button"
+            className="button secondary with-icon"
+            disabled={
+              cleaningStorage ||
+              savingStorageMode ||
+              !settings?.storage_stats ||
+              settings.storage_stats.reclaimable_bytes === 0
+            }
+            onClick={() => setCleanupConfirmOpen(true)}
+          >
+            {cleaningStorage ? (
+              <Loader2 className="spin" size={14} aria-hidden="true" />
+            ) : (
+              <Trash2 size={14} aria-hidden="true" />
+            )}
+            {cleaningStorage ? "清理中…" : "立即清理历史 DXF 与调试图"}
+          </button>
+        </div>
+      </section>
+      <section className="panel page-panel">
         <PanelTitle
           number="更新"
           title={`Forming Grinder CAD ${version}`}
@@ -2372,6 +2527,32 @@ function DesktopSettingsPage({
           </button>
         </div>
       </section>
+      <ConfirmDialog
+        open={cleanupConfirmOpen}
+        title="清理历史 DXF 与调试图？"
+        description={
+          <>
+            将释放约{" "}
+            <strong>
+              {formatMegabytes(settings?.storage_stats.reclaimable_bytes ?? 0)}
+            </strong>{" "}
+            空间，保留全部正式 DWG、预览图与校验报告；失败及运行中任务不受影响。
+          </>
+        }
+        confirmLabel="立即清理"
+        tone="primary"
+        busy={cleaningStorage}
+        onClose={() => {
+          if (!cleaningStorage) setCleanupConfirmOpen(false);
+        }}
+        onConfirm={async () => {
+          try {
+            await runStorageCleanup();
+          } finally {
+            setCleanupConfirmOpen(false);
+          }
+        }}
+      />
     </section>
   );
 }

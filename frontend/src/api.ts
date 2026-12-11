@@ -4,10 +4,13 @@ import type {
   CancelTaskResult,
   DesignInput,
   DesktopSettings,
+  DesktopSettingsUpdate,
   EngineStatus,
   GenerationProgress,
   GenerationResult,
   Machine,
+  StorageCleanupResult,
+  StorageStats,
   TaskDetail,
   TaskHistoryResult,
   UserSession,
@@ -81,6 +84,7 @@ const FIELD_LABELS: Record<string, string> = {
   relief: "侧部避空",
   wheel_radius: "砂轮半径",
   autocad_core_console: "AutoCAD 路径",
+  storage_mode: "存储模式",
   task_ids: "任务列表",
   relative_path: "文件路径",
 };
@@ -261,10 +265,19 @@ export const api = {
   me: () => request<UserSession>("/api/auth/me"),
   machines: () => request<Machine[]>("/api/machines"),
   settings: () => request<DesktopSettings>("/api/settings"),
-  updateSettings: (autocadCoreConsole: string | null) =>
+  updateSettings: (patch: DesktopSettingsUpdate | string | null) =>
     request<DesktopSettings>("/api/settings", {
       method: "PUT",
-      body: JSON.stringify({ autocad_core_console: autocadCoreConsole }),
+      body: JSON.stringify(
+        typeof patch === "string" || patch === null
+          ? { autocad_core_console: patch }
+          : patch,
+      ),
+    }),
+  storageStats: () => request<StorageStats>("/api/settings/storage"),
+  cleanupStorage: () =>
+    request<StorageCleanupResult>("/api/settings/cleanup-storage", {
+      method: "POST",
     }),
   tasks: (limit = 100, signal?: AbortSignal) =>
     request<TaskHistoryResult>(`/api/tasks?limit=${limit}`, { signal }).then(

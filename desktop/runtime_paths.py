@@ -10,7 +10,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 
@@ -18,6 +18,9 @@ APP_DIRECTORY_NAME = "FormingGrinderCAD"
 DESKTOP_MODE_ENV = "CAD_DESKTOP_MODE"
 APP_DATA_ROOT_ENV = "CAD_APP_DATA_ROOT"
 RESOURCE_ROOT_ENV = "CAD_RESOURCE_ROOT"
+STORAGE_MODE_ENV = "CAD_STORAGE_MODE"
+StorageMode = Literal["compact", "full"]
+VALID_STORAGE_MODES: tuple[StorageMode, ...] = ("compact", "full")
 DEFAULT_LOG_MAX_BYTES = 1_048_576
 _ATOMIC_REPLACE_ATTEMPTS = 8
 _ATOMIC_READ_ATTEMPTS = 6
@@ -271,13 +274,36 @@ def _rebase_path_value(
     return None
 
 
+def default_storage_mode() -> StorageMode:
+    """Resolve the default post-delivery storage mode when not saved in settings."""
+    configured = os.getenv(STORAGE_MODE_ENV, "").strip().lower()
+    if configured in VALID_STORAGE_MODES:
+        return configured  # type: ignore[return-value]
+    return "compact" if is_desktop_mode() else "full"
+
+
 def read_settings(paths: RuntimePaths | None = None) -> dict[str, object]:
-    target = (paths or get_runtime_paths()).settings
+    target = (paths or get_runtime_paths(create=False, migrate=False)).settings
     try:
         payload = json.loads(read_text_with_retry(target))
     except (FileNotFoundError, OSError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def get_storage_mode(
+    paths: RuntimePaths | None = None,
+    *,
+    settings: dict[str, object] | None = None,
+) -> StorageMode:
+    """Return the effective storage mode from settings.json or runtime defaults."""
+    payload = settings if settings is not None else read_settings(paths)
+    raw = payload.get("storage_mode")
+    if isinstance(raw, str):
+        normalized = raw.strip().lower()
+        if normalized in VALID_STORAGE_MODES:
+            return normalized  # type: ignore[return-value]
+    return default_storage_mode()
 
 
 def write_settings(payload: dict[str, object], paths: RuntimePaths | None = None) -> None:

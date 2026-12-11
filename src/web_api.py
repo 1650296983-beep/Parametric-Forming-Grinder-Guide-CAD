@@ -7,7 +7,7 @@ the existing Python domain modules.
 
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -30,8 +30,10 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from desktop.runtime_paths import (
+    StorageMode,
     atomic_write_text,
     get_runtime_paths,
+    get_storage_mode,
     is_desktop_mode,
     read_settings,
     read_text_with_retry,
@@ -82,7 +84,15 @@ from .preview import write_block_png_preview, write_png_preview
 from .spec_parser import parse_company_bread_spec, parse_company_tile_spec
 from . import validation_report as _validation_report
 from .validation_report import WORKFLOW_STEPS, validation_failure_message
-from .web_task_repository import StoredWebTask, WebTaskRepository
+from .web_task_repository import (
+    StoredWebTask,
+    WebTaskRepository,
+    compact_existing_tasks,
+    compact_task_artifacts,
+    compute_storage_stats,
+    find_task_release_dwg,
+    resolve_task_artifact_path,
+)
 
 
 PROJECT_ROOT = resource_root()
@@ -195,6 +205,7 @@ class OpenTaskFileRequest(BaseModel):
 
 class DesktopSettingsUpdate(BaseModel):
     autocad_core_console: str | None = Field(default=None, max_length=4096)
+    storage_mode: StorageMode | None = None
 
 
 def _web_output_root(*, create: bool = False) -> Path:
@@ -229,10 +240,46 @@ def _shutdown_generation_worker() -> None:
             worker.shutdown(wait=False)
 
 
+def _active_task_ids_for_root(output_root: Path) -> set[str]:
+    resolved_root = str(output_root.resolve())
+    with _JOBS_LOCK:
+        return {task_id for root_key, task_id in _ACTIVE_JOBS if root_key == resolved_root}
+
+
+def _is_storage_compacted(
+    release_permitted: bool,
+    files: dict[str, dict[str, Any]],
+) -> bool:
+    return bool(release_permitted and "release_dwg" in files and "release_dxf" not in files)
+
+
+def _persist_progress_result(task_dir: Path, result: dict[str, Any]) -> None:
+    payload = read_progress(task_dir)
+    if not isinstance(payload, dict):
+        return
+    updated = {**payload, "result": result}
+    try:
+        atomic_write_text(
+            task_dir / PROGRESS_FILENAME,
+            json.dumps(updated, ensure_ascii=False, indent=2),
+        )
+    except OSError:
+        pass
+
+
 @asynccontextmanager
 async def _application_lifespan(_application: FastAPI):
     _ensure_generation_worker()
     recover_interrupted_jobs()
+    if get_storage_mode() == "compact":
+        try:
+            output_root = _web_output_root(create=True)
+            compact_existing_tasks(
+                output_root,
+                exclude_task_ids=_active_task_ids_for_root(output_root),
+            )
+        except OSError:
+            pass
     try:
         yield
     finally:
@@ -278,7 +325,7 @@ def recover_interrupted_jobs() -> None:
             release_candidate = _resolve_report_artifact_path(
                 report.get("paths", {}).get("release_dxf"),
                 record.task_dir.resolve(),
-            )
+            ) or find_task_release_dwg(record.task_dir, report)
             if bool(report.get("release_allowed")) and release_candidate is not None:
                 repository.finish(record.task_dir, status="passed")
                 continue
@@ -330,33 +377,78 @@ def list_machines() -> list[dict[str, Any]]:
 @app.get("/api/settings", dependencies=[Depends(require_user)])
 def get_desktop_settings() -> dict[str, Any]:
     settings = read_settings()
+    storage_mode = get_storage_mode(settings=settings)
+    output_root = _web_output_root(create=False)
+    storage_stats = compute_storage_stats(
+        output_root,
+        storage_mode=storage_mode,
+        exclude_task_ids=_active_task_ids_for_root(output_root),
+    ).as_dict()
     return {
         "autocad_core_console": settings.get("autocad_core_console"),
         "autocad": autocad_detection_payload(),
-        "app_data_root": str(get_runtime_paths().app_data_root),
+        "app_data_root": str(get_runtime_paths(create=False, migrate=False).app_data_root),
+        "storage_mode": storage_mode,
+        "storage_stats": storage_stats,
     }
+
+
+@app.get("/api/settings/storage", dependencies=[Depends(require_user)])
+def get_storage_settings() -> dict[str, Any]:
+    storage_mode = get_storage_mode()
+    output_root = _web_output_root(create=False)
+    return compute_storage_stats(
+        output_root,
+        storage_mode=storage_mode,
+        exclude_task_ids=_active_task_ids_for_root(output_root),
+    ).as_dict()
 
 
 @app.put("/api/settings", dependencies=[Depends(require_user)])
 def update_desktop_settings(update: DesktopSettingsUpdate) -> dict[str, Any]:
-    value = update.autocad_core_console.strip() if update.autocad_core_console else None
-    if value:
-        candidate = Path(value).expanduser()
-        expected_name = "AcCoreConsole.exe" if sys.platform == "win32" else "AcCoreConsole"
-        is_executable = sys.platform == "win32" or os.access(candidate, os.X_OK)
-        if (
-            not candidate.is_file()
-            or candidate.name.lower() != expected_name.lower()
-            or not is_executable
-        ):
-            raise HTTPException(status_code=422, detail="请选择有效的 AcCoreConsole 可执行文件。")
     settings = read_settings()
-    if value:
-        settings["autocad_core_console"] = value
-    else:
-        settings.pop("autocad_core_console", None)
+    if "autocad_core_console" in update.model_fields_set:
+        value = update.autocad_core_console.strip() if update.autocad_core_console else None
+        if value:
+            candidate = Path(value).expanduser()
+            expected_name = "AcCoreConsole.exe" if sys.platform == "win32" else "AcCoreConsole"
+            is_executable = sys.platform == "win32" or os.access(candidate, os.X_OK)
+            if (
+                not candidate.is_file()
+                or candidate.name.lower() != expected_name.lower()
+                or not is_executable
+            ):
+                raise HTTPException(status_code=422, detail="请选择有效的 AcCoreConsole 可执行文件。")
+            settings["autocad_core_console"] = value
+        else:
+            settings.pop("autocad_core_console", None)
+    if "storage_mode" in update.model_fields_set:
+        if update.storage_mode is None:
+            settings.pop("storage_mode", None)
+        else:
+            settings["storage_mode"] = update.storage_mode
     write_settings(settings)
     return get_desktop_settings()
+
+
+@app.post("/api/settings/cleanup-storage", dependencies=[Depends(require_user)])
+def cleanup_storage() -> dict[str, Any]:
+    output_root = _web_output_root(create=False)
+    active_ids = _active_task_ids_for_root(output_root)
+    summary = compact_existing_tasks(output_root, exclude_task_ids=active_ids)
+    storage_mode = get_storage_mode()
+    stats = compute_storage_stats(
+        output_root,
+        storage_mode=storage_mode,
+        exclude_task_ids=active_ids,
+    ).as_dict()
+    return {
+        "tasks_scanned": summary.tasks_scanned,
+        "tasks_compacted": summary.tasks_compacted,
+        "files_removed": summary.files_removed,
+        "bytes_freed": summary.bytes_freed,
+        "storage_stats": stats,
+    }
 
 
 @app.post("/api/designs/validate", dependencies=[Depends(require_user)])
@@ -511,10 +603,34 @@ def _run_generation_job(
                     )
                     result.setdefault("audit_summary", _build_audit_summary(report))
                     result.setdefault("dwg_export", report.get("dwg_export"))
+                    result.setdefault(
+                        "storage_compacted",
+                        _is_storage_compacted(True, result.get("files") or {}),
+                    )
                     emit("complete", scene=scene, result=result, complete=True)
                     # Only mark the task passed (can_delete=True) AFTER scene extraction
                     # and progress persistence are fully finished.
                     WebTaskRepository(task_dir.parent).finish(task_dir, status="passed")
+                    if get_storage_mode() == "compact":
+                        compaction = compact_task_artifacts(task_dir)
+                        refreshed_files = _task_file_payload(
+                            task_id,
+                            task_dir,
+                            report,
+                            user=user,
+                            allow_release=True,
+                        )
+                        storage_compacted = _is_storage_compacted(True, refreshed_files)
+                        if (
+                            compaction.files_removed > 0
+                            or storage_compacted != bool(result.get("storage_compacted"))
+                        ):
+                            result = {
+                                **result,
+                                "files": refreshed_files,
+                                "storage_compacted": storage_compacted,
+                            }
+                            _persist_progress_result(task_dir, result)
                 else:
                     message = result.get("stderr") or "生成校验未通过。"
                     result = {**result, "ok": False, "release_allowed": False, "stderr": message}
@@ -662,12 +778,54 @@ def get_generation_progress(
     key = (str(record.task_dir.parent.resolve()), task_id)
     with _JOBS_LOCK:
         active = key in _ACTIVE_JOBS
+        future = _JOB_FUTURES.get(key)
+    if payload.get("status") == "passed" and active and future is not None:
+        wait_futures([future], timeout=2.0)
+        payload = read_progress(record.task_dir) or payload
+        record = repository.get(task_id) or record
+        with _JOBS_LOCK:
+            active = key in _ACTIVE_JOBS
     if payload.get("status") == "running" and not active:
         message = "生成服务已重启，任务已中断；输入已保留，可重新生成。"
         with progress_context(record.task_dir):
             fail(message)
         repository.finish(record.task_dir, status="failed", error=message)
         payload = read_progress(record.task_dir) or payload
+    if (
+        payload.get("status") == "passed"
+        and record.status == "passed"
+        and isinstance(payload.get("result"), dict)
+    ):
+        result_payload = dict(payload["result"])
+        report_for_files = record.report or result_payload.get("report")
+        if isinstance(report_for_files, dict) and report_for_files:
+            release_permitted = bool(report_for_files.get("release_allowed"))
+            refreshed_files = _task_file_payload(
+                task_id,
+                record.task_dir,
+                report_for_files,
+                user=user,
+                allow_release=release_permitted,
+            )
+            result_payload["files"] = refreshed_files
+            result_payload["storage_compacted"] = _is_storage_compacted(
+                release_permitted,
+                refreshed_files,
+            )
+        else:
+            existing_files = (
+                result_payload.get("files")
+                if isinstance(result_payload.get("files"), dict)
+                else {}
+            )
+            result_payload.setdefault(
+                "storage_compacted",
+                _is_storage_compacted(
+                    bool(result_payload.get("release_allowed")),
+                    existing_files,
+                ),
+            )
+        payload = {**payload, "result": result_payload}
     return payload
 
 
@@ -926,6 +1084,15 @@ def generate_design(
                 status="passed" if release_allowed else "failed",
                 error=error_message,
             )
+            if release_allowed and get_storage_mode() == "compact":
+                compact_task_artifacts(task_dir)
+        files = _task_file_payload(
+            task_id,
+            task_dir,
+            report,
+            user=user,
+            allow_release=release_allowed,
+        )
         return {
             **result,
             "ok": release_allowed,
@@ -935,13 +1102,8 @@ def generate_design(
             "audit_summary": _build_audit_summary(report),
             "dwg_export": report.get("dwg_export"),
             "preview": _task_preview_payload(task_id, task_dir, report),
-            "files": _task_file_payload(
-                task_id,
-                task_dir,
-                report,
-                user=user,
-                allow_release=release_allowed,
-            ),
+            "files": files,
+            "storage_compacted": _is_storage_compacted(release_allowed, files),
         }
     except Exception as error:
         message = f"任务输出整理失败：{error}"
@@ -1406,6 +1568,13 @@ def _generate_dual_guide_design(
             status="passed" if release_allowed else "failed",
             error=None if release_allowed else failure_message,
         )
+        if release_allowed and get_storage_mode() == "compact":
+            compact_task_artifacts(task_dir)
+    files = (
+        _task_file_payload(task_id, task_dir, report, user=user, allow_release=True)
+        if release_allowed
+        else _diagnostic_failure_files(task_id, task_dir, report, user=user)
+    )
     return {
         "task_id": task_id,
         "task_directory": str(task_dir),
@@ -1417,11 +1586,8 @@ def _generate_dual_guide_design(
         "audit_summary": _build_audit_summary(report),
         "dwg_export": report.get("dwg_export"),
         "preview": _task_preview_payload(task_id, task_dir, report),
-        "files": (
-            _task_file_payload(task_id, task_dir, report, user=user, allow_release=True)
-            if release_allowed
-            else _diagnostic_failure_files(task_id, task_dir, report, user=user)
-        ),
+        "files": files,
+        "storage_compacted": _is_storage_compacted(release_allowed, files),
     }
 
 
@@ -1755,6 +1921,14 @@ def _task_summary_payload(
         or _machine_name(machine_id)
     )
     release_allowed = bool(report.get("release_allowed"))
+    release_permitted = record.status == "passed" and release_allowed
+    files = _task_file_payload(
+        record.task_id,
+        record.task_dir,
+        report,
+        user=user,
+        allow_release=release_permitted,
+    )
     return {
         "task_id": record.task_id,
         "task_name": str(design.get("finished_spec", record.task_id)),
@@ -1771,15 +1945,10 @@ def _task_summary_payload(
         "finished_shape": str(design.get("product_shape_after", "")),
         "pre_grinding_shape": str(design.get("product_shape_before", "")),
         "release_allowed": release_allowed,
+        "storage_compacted": _is_storage_compacted(release_permitted, files),
         "derived": _task_derived_payload(report),
         "preview": _task_preview_payload(record.task_id, record.task_dir, report),
-        "files": _task_file_payload(
-            record.task_id,
-            record.task_dir,
-            report,
-            user=user,
-            allow_release=record.status == "passed" and release_allowed,
-        ),
+        "files": files,
     }
 
 
@@ -1824,39 +1993,7 @@ def _task_metrics(records: list[StoredWebTask]) -> dict[str, int]:
 
 def _resolve_report_artifact_path(raw_path: Any, resolved_task_dir: Path) -> Path | None:
     """Resolve an artifact path within task_dir, with relative/basename fallback for migrated tasks."""
-    if not raw_path:
-        return None
-    raw_text = str(raw_path).strip()
-    if not raw_text:
-        return None
-    try:
-        candidate = Path(raw_text).resolve()
-        if candidate.is_file() and candidate.is_relative_to(resolved_task_dir):
-            return candidate
-    except OSError:
-        pass
-
-    normalized = raw_text.replace("\\", "/")
-    task_marker = f"/{resolved_task_dir.name}/"
-    for marker, prefix in ((task_marker, ""), ("/artifacts/", "artifacts/")):
-        index = normalized.rfind(marker)
-        if index != -1:
-            suffix = normalized[index + len(marker):].lstrip("/")
-            if suffix:
-                fallback = (resolved_task_dir / f"{prefix}{suffix}").resolve(strict=False)
-                if fallback.is_file() and fallback.is_relative_to(resolved_task_dir):
-                    return fallback
-
-    basename = Path(normalized).name
-    if basename:
-        matches = [
-            item.resolve()
-            for item in resolved_task_dir.rglob("*")
-            if item.is_file() and not item.is_symlink() and item.name == basename
-        ]
-        if len(matches) == 1 and matches[0].is_relative_to(resolved_task_dir):
-            return matches[0]
-    return None
+    return resolve_task_artifact_path(raw_path, resolved_task_dir)
 
 
 def _build_task_file_url(task_id: str, relative_path: str) -> str:
@@ -1903,6 +2040,13 @@ def _task_file_payload(
             continue
         raw_path = paths_map.get(report_key) or report.get(report_key)
         candidate = _resolve_report_artifact_path(raw_path, resolved_task_dir)
+        if candidate is None and report_key == "release_dwg":
+            dwg_export = report.get("dwg_export")
+            dwg_allowed = not isinstance(dwg_export, dict) or bool(
+                dwg_export.get("generated") or dwg_export.get("succeeded")
+            )
+            if dwg_allowed:
+                candidate = find_task_release_dwg(task_dir, report)
         if candidate is not None:
             files[report_key] = _file_entry(task_id, resolved_task_dir, candidate, label)
 
