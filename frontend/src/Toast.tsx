@@ -10,7 +10,12 @@ import {
 } from "react";
 import { AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
 
-export type ToastTone = "success" | "error" | "info";
+export type ToastTone = "success" | "error" | "warning" | "info";
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
 
 export interface ToastInput {
   title: string;
@@ -18,6 +23,7 @@ export interface ToastInput {
   tone?: ToastTone;
   /** Milliseconds before auto-dismiss. Use 0 to keep it open. */
   duration?: number;
+  action?: ToastAction;
 }
 
 interface ToastItem extends ToastInput {
@@ -26,41 +32,62 @@ interface ToastItem extends ToastInput {
   closing?: boolean;
 }
 
+interface TimerRecord {
+  timer: ReturnType<typeof setTimeout> | null;
+  remaining: number;
+  startedAt: number | null;
+  paused: boolean;
+}
+
 const TOAST_EXIT_MS = 150;
+const MAX_VISIBLE_TOASTS = 4;
 
 interface ToastApi {
   push: (toast: ToastInput) => number;
   dismiss: (id: number) => void;
   success: (title: string, description?: string) => number;
   error: (title: string, description?: string) => number;
+  warning: (title: string, description?: string) => number;
   info: (title: string, description?: string) => number;
 }
 
 const ToastContext = createContext<ToastApi | null>(null);
-const ICONS = {
+const ICONS: Record<ToastTone, typeof Info> = {
   success: CheckCircle2,
   error: AlertTriangle,
+  warning: AlertTriangle,
   info: Info,
 };
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
   const nextId = useRef(1);
-  const timers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
+  const timers = useRef(new Map<number, TimerRecord>());
   const exitTimers = useRef(new Map<number, ReturnType<typeof setTimeout>>());
 
-  const removeNow = useCallback((id: number) => {
+  const clearTimersFor = useCallback((id: number) => {
+    const record = timers.current.get(id);
+    if (record?.timer) clearTimeout(record.timer);
+    timers.current.delete(id);
     const exitTimer = exitTimers.current.get(id);
     if (exitTimer) clearTimeout(exitTimer);
     exitTimers.current.delete(id);
-    setItems((current) => current.filter((item) => item.id !== id));
   }, []);
+
+  const removeNow = useCallback(
+    (id: number) => {
+      clearTimersFor(id);
+      setItems((current) => current.filter((item) => item.id !== id));
+    },
+    [clearTimersFor],
+  );
 
   const dismiss = useCallback(
     (id: number) => {
-      const timer = timers.current.get(id);
-      if (timer) clearTimeout(timer);
+      const record = timers.current.get(id);
+      if (record?.timer) clearTimeout(record.timer);
       timers.current.delete(id);
+
       const reducedMotion =
         typeof window !== "undefined" &&
         window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
@@ -82,9 +109,49 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [removeNow],
   );
 
+  const scheduleTimer = useCallback(
+    (id: number, delayMs: number) => {
+      const existing = timers.current.get(id);
+      if (existing?.timer) clearTimeout(existing.timer);
+      const timer = setTimeout(() => dismiss(id), delayMs);
+      timers.current.set(id, {
+        timer,
+        remaining: delayMs,
+        startedAt: Date.now(),
+        paused: false,
+      });
+    },
+    [dismiss],
+  );
+
+  const pauseTimer = useCallback((id: number) => {
+    const record = timers.current.get(id);
+    if (!record || record.paused || !record.timer) return;
+    clearTimeout(record.timer);
+    const elapsed =
+      record.startedAt != null ? Math.max(0, Date.now() - record.startedAt) : 0;
+    timers.current.set(id, {
+      timer: null,
+      remaining: Math.max(600, record.remaining - elapsed),
+      startedAt: null,
+      paused: true,
+    });
+  }, []);
+
+  const resumeTimer = useCallback(
+    (id: number) => {
+      const record = timers.current.get(id);
+      if (!record || !record.paused || exitTimers.current.has(id)) return;
+      scheduleTimer(id, record.remaining);
+    },
+    [scheduleTimer],
+  );
+
   useEffect(() => {
     return () => {
-      timers.current.forEach((timer) => clearTimeout(timer));
+      timers.current.forEach((record) => {
+        if (record.timer) clearTimeout(record.timer);
+      });
       timers.current.clear();
       exitTimers.current.forEach((timer) => clearTimeout(timer));
       exitTimers.current.clear();
@@ -96,17 +163,26 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const id = nextId.current++;
       const tone = toast.tone ?? "info";
       const item: ToastItem = { ...toast, id, tone };
-      setItems((current) => [...current.slice(-3), item]);
-      const duration = toast.duration ?? (tone === "error" ? 7000 : 4200);
+      setItems((current) => {
+        const next = [...current, item];
+        if (next.length > MAX_VISIBLE_TOASTS) {
+          const evicted = next.slice(0, next.length - MAX_VISIBLE_TOASTS);
+          for (const old of evicted) {
+            clearTimersFor(old.id);
+          }
+          return next.slice(-MAX_VISIBLE_TOASTS);
+        }
+        return next;
+      });
+      const defaultDuration =
+        tone === "error" ? 7000 : toast.action ? 6000 : 4200;
+      const duration = toast.duration ?? defaultDuration;
       if (duration > 0) {
-        timers.current.set(
-          id,
-          setTimeout(() => dismiss(id), duration),
-        );
+        scheduleTimer(id, duration);
       }
       return id;
     },
-    [dismiss],
+    [clearTimersFor, scheduleTimer],
   );
 
   const api = useMemo(
@@ -117,6 +193,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         push({ title, description, tone: "success" }),
       error: (title: string, description?: string) =>
         push({ title, description, tone: "error" }),
+      warning: (title: string, description?: string) =>
+        push({ title, description, tone: "warning" }),
       info: (title: string, description?: string) =>
         push({ title, description, tone: "info" }),
     }),
@@ -135,13 +213,34 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               data-closing={item.closing ? "true" : undefined}
               key={item.id}
               role={item.tone === "error" ? "alert" : "status"}
+              onMouseEnter={() => pauseTimer(item.id)}
+              onMouseLeave={() => resumeTimer(item.id)}
+              onFocus={() => pauseTimer(item.id)}
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+                  resumeTimer(item.id);
+                }
+              }}
             >
               <Icon className="toast-icon" aria-hidden="true" />
               <div className="toast-copy">
                 <strong>{item.title}</strong>
                 {item.description && <p>{item.description}</p>}
               </div>
+              {item.action && (
+                <button
+                  type="button"
+                  className="toast-action"
+                  onClick={() => {
+                    item.action?.onClick();
+                    dismiss(item.id);
+                  }}
+                >
+                  {item.action.label}
+                </button>
+              )}
               <button
+                type="button"
                 className="toast-close"
                 aria-label="关闭通知"
                 onClick={() => dismiss(item.id)}
