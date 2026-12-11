@@ -50,9 +50,9 @@ const LABELS: Record<string, string[]> = {
 
 const EXAMPLES: Record<string, string> = {
   "finished:bread_shape": "R9.6*42.6*8.6*2.1",
-  "finished:tile_shape": "R30*R28*17.4*23.5*3.95",
+  "finished:tile_shape": "R30*R28*8.6*42.6*2.0",
   "preform:rectangular_block": "42.6*8.6(-0.07/-0.09)*2.1(+0.01/-0.01)",
-  "preform:same_r_tile": "R30*R30*17.4(+0.02/-0.02)*23.5*3.95(+0.01/-0.01)",
+  "preform:same_r_tile": "R30*R30*8.6(-0.07/-0.09)*42.6*2.1(+0.01/-0.01)",
 };
 
 const HINTS: Record<string, string> = {
@@ -124,7 +124,11 @@ export function specHint(kind: SpecKind, shape: SpecShape): string {
   return HINTS[key(kind, shape)] ?? "";
 }
 
-export function exampleSpec(kind: SpecKind, shape: SpecShape): string {
+export function exampleSpec(
+  kind: SpecKind,
+  shape: SpecShape,
+  _pairedShape?: SpecShape,
+): string {
   return EXAMPLES[key(kind, shape)] ?? "";
 }
 

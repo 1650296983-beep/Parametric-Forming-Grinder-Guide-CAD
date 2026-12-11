@@ -1427,6 +1427,7 @@ details[open] > :not(summary) {
 }
 .cad-toolbar {
   min-height: 48px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1438,7 +1439,7 @@ details[open] > :not(summary) {
 .view-tabs {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: thin;
@@ -1447,7 +1448,7 @@ details[open] > :not(summary) {
 .view-tabs > span {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  padding: 7px 11px;
+  padding: 6px 9px;
   white-space: nowrap;
   color: var(--muted-strong);
   background: var(--surface-muted);
@@ -1467,7 +1468,7 @@ details[open] > :not(summary) {
 .zoom-controls {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
   flex-shrink: 0;
 }
 .zoom-controls button {
@@ -1504,23 +1505,25 @@ details[open] > :not(summary) {
 }
 .zoom-controls output {
   font-size: 12px;
-  min-width: 44px;
+  min-width: 38px;
   text-align: center;
   font-variant-numeric: tabular-nums;
   color: var(--muted-strong);
 }
 .zoom-controls .fit-button {
-  display: flex;
+  display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  margin-left: 4px;
-  padding: 0 8px 0 6px;
+  margin-left: 0;
+  padding: 0 6px;
 }
 .zoom-controls .fit-button::after {
   width: 100%;
   min-width: 40px;
 }
 .fit-button span {
+  display: none;
   font-size: 12px;
 }
 .cad-surface {
@@ -2083,9 +2086,11 @@ details[open] > :not(summary) {
   padding: 16px;
 }
 .history-list-panel {
+  position: relative;
   overflow: hidden;
 }
 .history-table-scroll {
+  position: relative;
   overflow-x: auto;
   width: 100%;
 }
@@ -2201,11 +2206,16 @@ details[open] > :not(summary) {
   text-align: center;
 }
 .task-status-cell {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 100%;
   height: 24px;
+}
+.task-status-cell .sr-only {
+  left: 0;
+  top: 0;
 }
 .status-dot {
   width: 8px;
@@ -2622,6 +2632,7 @@ details[open] > :not(summary) {
   white-space: nowrap;
 }
 .template-table {
+  position: relative;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -2852,6 +2863,12 @@ details[open] > :not(summary) {
   .cad-toolbar {
     min-height: 56px;
   }
+  .zoom-controls .fit-button {
+    padding: 0 8px 0 6px;
+  }
+  .zoom-controls .fit-button span {
+    display: inline;
+  }
   .calculation-rows > div {
     padding: 18px 0;
   }
@@ -3052,9 +3069,34 @@ details[open] > :not(summary) {
   }
   .cad-toolbar {
     flex-wrap: wrap;
+    gap: 6px;
+    padding: 7px 8px;
+  }
+  .view-tabs {
+    max-width: 100%;
   }
   .zoom-controls {
     margin-left: auto;
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 5px;
+    padding: 2px 0;
+  }
+  .zoom-controls button {
+    min-width: 36px;
+    height: 36px;
+    flex-shrink: 0;
+  }
+  .zoom-controls output {
+    min-width: 38px;
+  }
+  .zoom-controls .fit-button {
+    margin-left: 0;
+    padding: 0 6px;
+  }
+  .zoom-controls .fit-button span {
+    display: none;
   }
   .cad-legend {
     flex-wrap: wrap;
@@ -3102,12 +3144,15 @@ details[open] > :not(summary) {
   }
   .cad-panel {
     position: static;
-    height: 460px;
+    height: auto;
+    min-height: 0;
     max-height: none;
     flex-shrink: 0;
   }
   .cad-surface {
-    min-height: 320px;
+    flex: 0 0 auto;
+    height: 320px;
+    min-height: 280px;
   }
   .workbench-steps {
     padding: 0 12px;
@@ -3336,7 +3381,12 @@ details[open] > :not(summary) {
     padding: 18px;
   }
   .cad-panel {
-    height: 410px;
+    height: auto;
+    min-height: 0;
+  }
+  .cad-surface {
+    height: 300px;
+    min-height: 260px;
   }
   .cad-toolbar {
     padding: 7px;
