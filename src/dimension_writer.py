@@ -380,7 +380,9 @@ def add_section_template_dimensions(
     path = Path(template_path)
     if not path.exists():
         raise FileNotFoundError(f"Section dimension template not found: {path}")
-    source_doc = ezdxf.readfile(path)
+    from .dxf_writer import load_cached_template_readonly
+
+    source_doc = load_cached_template_readonly(path)
     source_dimensions = list(source_doc.modelspace().query("DIMENSION"))
     from .section_dimension_spec import infer_section_frame
     source_frame = infer_section_frame(source_dimensions)
@@ -469,7 +471,9 @@ def add_bed_618_r_form_dimensions(
     except ImportError as exc:
         raise RuntimeError("ezdxf is required for native section dimensions.") from exc
 
-    source_doc = ezdxf.readfile(template_path)
+    from .dxf_writer import load_cached_template_readonly
+
+    source_doc = load_cached_template_readonly(template_path)
     source_radius_dimensions = [
         entity
         for entity in source_doc.modelspace().query("DIMENSION")

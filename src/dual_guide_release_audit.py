@@ -41,11 +41,14 @@ def write_dimension_definition_point_audit(
     profile: TileSection | BlockGuideSection,
     machine: MachineConfig,
     output_path: str | Path,
+    *,
+    doc: Any | None = None,
 ) -> dict[str, Any]:
     payload = build_dimension_definition_point_audit(
         dxf_path,
         profile,
         machine,
+        doc=doc,
     )
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -60,10 +63,28 @@ def build_dimension_definition_point_audit(
     dxf_path: str | Path,
     profile: TileSection | BlockGuideSection,
     machine: MachineConfig,
+    *,
+    doc: Any | None = None,
 ) -> dict[str, Any]:
-    import ezdxf
+    if doc is None:
+        import ezdxf
 
-    doc = ezdxf.readfile(dxf_path)
+        doc = ezdxf.readfile(dxf_path)
+    return build_dimension_definition_point_audit_from_doc(
+        doc,
+        profile,
+        machine,
+        dxf_path=str(dxf_path),
+    )
+
+
+def build_dimension_definition_point_audit_from_doc(
+    doc: Any,
+    profile: TileSection | BlockGuideSection,
+    machine: MachineConfig,
+    *,
+    dxf_path: str | Path = "",
+) -> dict[str, Any]:
     modelspace = doc.modelspace()
     geometry = [
         entity
@@ -71,6 +92,7 @@ def build_dimension_definition_point_audit(
         if entity.dxftype() in {"LINE", "ARC", "CIRCLE"}
         and entity.dxf.layer in FORMAL_GEOMETRY_LAYERS
     ]
+    slot_envelopes = _extract_slot_envelopes(geometry, profile)
     entries = []
     for dimension in modelspace.query("DIMENSION"):
         measurement = _measurement(dimension)
@@ -108,22 +130,6 @@ def build_dimension_definition_point_audit(
                 expected_1 = defpoint2
                 expected_2 = defpoint3
                 binding_mode = "narrowest_arc_apex_to_plane_envelope"
-            elif _rounded_slot_virtual_datum_is_valid(
-                point_1,
-                point_2,
-                nearest_1,
-                nearest_2,
-                measurement,
-                role,
-                profile,
-            ):
-                # Rounded reliefs remove the sharp envelope corner. The dimension
-                # remains bound to the exact intersection of the two tangent
-                # extensions that define slot width/thickness.
-                point_error = 0.0
-                expected_1 = defpoint2
-                expected_2 = defpoint3
-                binding_mode = "rounded_slot_tangent_envelope"
             elif _fixed_slot_base_datum_is_valid(
                 point_1,
                 point_2,
@@ -143,15 +149,36 @@ def build_dimension_definition_point_audit(
                 expected_1 = defpoint2
                 expected_2 = defpoint3
                 binding_mode = "fixed_machine_slot_base_datum"
-            elif _rounded_corner_virtual_datum_is_valid(
-                nearest_1,
-                nearest_2,
-                profile,
-            ):
-                point_error = 0.0
-                expected_1 = defpoint2
-                expected_2 = defpoint3
-                binding_mode = "rounded_corner_tangent_envelope"
+            elif point_error > POINT_TOLERANCE:
+                if _rounded_slot_virtual_datum_is_valid(
+                    point_1,
+                    point_2,
+                    nearest_1,
+                    nearest_2,
+                    measurement,
+                    role,
+                    profile,
+                    slot_envelopes=slot_envelopes,
+                ):
+                    # Rounded reliefs remove the sharp envelope corner. The dimension
+                    # remains bound to the exact intersection of the two tangent
+                    # extensions that define slot width/thickness.
+                    point_error = 0.0
+                    expected_1 = defpoint2
+                    expected_2 = defpoint3
+                    binding_mode = "rounded_slot_tangent_envelope"
+                elif (
+                    role not in {"slot_width", "guide_thickness"}
+                    and _rounded_corner_virtual_datum_is_valid(
+                        nearest_1,
+                        nearest_2,
+                        profile,
+                    )
+                ):
+                    point_error = 0.0
+                    expected_1 = defpoint2
+                    expected_2 = defpoint3
+                    binding_mode = "rounded_corner_tangent_envelope"
         elif dimension.dxf.hasattr("defpoint") and dimension.dxf.hasattr(
             "defpoint4"
         ):
@@ -203,7 +230,7 @@ def build_dimension_definition_point_audit(
         annotation_block_bound = None
         if (
             machine.guide_sections == 2
-            and role == "relief"
+            and role in {"relief", "R_form"}
             and dimension.dxf.hasattr("defpoint4")
         ):
             annotation_block_bound = _dimension_block_references_point(
@@ -263,10 +290,19 @@ def build_dimension_definition_point_audit(
     }
 
 
-def build_release_line_type_audit(dxf_path: str | Path) -> dict[str, Any]:
-    import ezdxf
+def build_release_line_type_audit(
+    dxf_path: str | Path,
+    *,
+    doc: Any | None = None,
+) -> dict[str, Any]:
+    if doc is None:
+        import ezdxf
 
-    doc = ezdxf.readfile(dxf_path)
+        doc = ezdxf.readfile(dxf_path)
+    return build_release_line_type_audit_from_doc(doc)
+
+
+def build_release_line_type_audit_from_doc(doc: Any) -> dict[str, Any]:
     modelspace = doc.modelspace()
     cavity_lines = [
         entity
@@ -525,11 +561,18 @@ def _required_role_audit(
         "fixed_span_180": (180.0, 2),
         "fixed_span_131": (131.0, 2),
         })
-    if (
-        isinstance(profile, TileSection)
-        and machine.machine_id == "triple_double_down_up_up"
-    ):
-        requirements["R_form"] = (profile.forming_spec.R_form, 2)
+    exact_count_roles: set[str] = set()
+    if isinstance(profile, TileSection) and machine.guide_sections == 2:
+        per_section_r_count = (
+            1
+            if profile.process_type in {"block_to_tile", "block_to_bread"}
+            else 2
+        )
+        requirements["R_form"] = (
+            profile.forming_spec.R_form,
+            per_section_r_count * machine.guide_sections,
+        )
+        exact_count_roles.add("R_form")
     payload = {}
     for role, (expected, minimum_count) in requirements.items():
         matched = [entry for entry in entries if entry["dimension_role"] == role]
@@ -539,9 +582,14 @@ def _required_role_audit(
             for entry in matched
         )
         bound = all(entry["bound_to_geometry"] for entry in matched)
+        count_ok = (
+            len(matched) == minimum_count
+            if role in exact_count_roles
+            else len(matched) >= minimum_count
+        )
         status = (
             "PASS"
-            if len(matched) >= minimum_count and values_ok and bound
+            if count_ok and values_ok and bound
             else "FAIL"
         )
         payload[role] = {
@@ -815,6 +863,52 @@ def _orphan_parametric_dimensions(
     return orphans
 
 
+def _extract_slot_envelopes(
+    geometry: list[Any],
+    profile: TileSection | BlockGuideSection,
+) -> list[tuple[float, float, float, float]]:
+    """Derive each section's (left_x, right_x, base_y, top_y) from PARAM_SLOT reliefs."""
+    relief_radius = profile.guide_spec.relief.relief_size / 2.0
+    slot_width = profile.guide_spec.guide_slot_width
+    relief_arcs = [
+        entity
+        for entity in geometry
+        if entity.dxftype() == "ARC"
+        and entity.dxf.layer == "PARAM_SLOT"
+        and abs(float(entity.dxf.radius) - relief_radius) <= 0.01
+    ]
+    if not relief_arcs:
+        return []
+    # Cluster arcs by section Y band (sections in dual-guide are separated by > 40 mm).
+    clusters: list[list[Any]] = []
+    for arc in sorted(relief_arcs, key=lambda item: float(item.dxf.center.y)):
+        cy = float(arc.dxf.center.y)
+        if clusters and abs(cy - float(clusters[-1][0].dxf.center.y)) <= max(
+            profile.guide_spec.outer_height, 30.0
+        ):
+            clusters[-1].append(arc)
+        else:
+            clusters.append([arc])
+    envelopes: list[tuple[float, float, float, float]] = []
+    for cluster in clusters:
+        xs = [float(arc.dxf.center.x) for arc in cluster]
+        left_x = min(xs)
+        right_x = max(xs)
+        if abs((right_x - left_x) - slot_width) > 0.05:
+            continue
+        side_arcs = [
+            arc
+            for arc in cluster
+            if abs(float(arc.dxf.center.x) - left_x) <= POINT_TOLERANCE
+            or abs(float(arc.dxf.center.x) - right_x) <= POINT_TOLERANCE
+        ]
+        if len(side_arcs) < 2:
+            continue
+        ys = [float(arc.dxf.center.y) for arc in side_arcs]
+        envelopes.append((left_x, right_x, min(ys), max(ys)))
+    return envelopes
+
+
 def _rounded_slot_virtual_datum_is_valid(
     point_1: Any,
     point_2: Any,
@@ -823,6 +917,8 @@ def _rounded_slot_virtual_datum_is_valid(
     measurement: float | None,
     role: str,
     profile: TileSection | BlockGuideSection,
+    *,
+    slot_envelopes: list[tuple[float, float, float, float]] | None = None,
 ) -> bool:
     if role not in {"slot_width", "guide_thickness"}:
         return False
@@ -839,11 +935,45 @@ def _rounded_slot_virtual_datum_is_valid(
     distances = (nearest_1["distance"], nearest_2["distance"])
     if any(distance > relief_radius + POINT_TOLERANCE for distance in distances):
         return False
-    dx = abs(float(point_2.x) - float(point_1.x))
-    dy = abs(float(point_2.y) - float(point_1.y))
+    x1, y1 = float(point_1.x), float(point_1.y)
+    x2, y2 = float(point_2.x), float(point_2.y)
+    dx = abs(x2 - x1)
+    dy = abs(y2 - y1)
     if role == "slot_width":
-        return dy <= POINT_TOLERANCE and abs(dx - expected) <= POINT_TOLERANCE
-    return dx <= POINT_TOLERANCE and abs(dy - expected) <= POINT_TOLERANCE
+        if not (dy <= POINT_TOLERANCE and abs(dx - expected) <= POINT_TOLERANCE):
+            return False
+        if slot_envelopes:
+            p_left, p_right = sorted((x1, x2))
+            py = (y1 + y2) / 2.0
+            return any(
+                abs(p_left - left_x) <= POINT_TOLERANCE
+                and abs(p_right - right_x) <= POINT_TOLERANCE
+                and base_y - POINT_TOLERANCE <= py <= top_y + POINT_TOLERANCE
+                for left_x, right_x, base_y, top_y in slot_envelopes
+            )
+        return True
+    if not (dx <= POINT_TOLERANCE and abs(dy - expected) <= POINT_TOLERANCE):
+        return False
+    if slot_envelopes:
+        px = (x1 + x2) / 2.0
+        p_low, p_high = sorted((y1, y2))
+        return any(
+            left_x - POINT_TOLERANCE <= px <= right_x + POINT_TOLERANCE
+            and (
+                (
+                    (abs(px - left_x) <= POINT_TOLERANCE or abs(px - right_x) <= POINT_TOLERANCE)
+                    and abs(p_low - base_y) <= POINT_TOLERANCE
+                    and abs(p_high - top_y) <= POINT_TOLERANCE
+                )
+                or (
+                    isinstance(profile, BlockGuideSection)
+                    and abs(p_low - base_y) <= POINT_TOLERANCE
+                    and abs(p_high - top_y) <= POINT_TOLERANCE
+                )
+            )
+            for left_x, right_x, base_y, top_y in slot_envelopes
+        )
+    return True
 
 
 def _narrowest_gap_virtual_datum_is_valid(

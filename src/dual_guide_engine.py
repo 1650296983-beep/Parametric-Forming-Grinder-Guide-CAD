@@ -21,7 +21,7 @@ from .dimension_writer import (
     apply_linear_outside_extension,
     sync_aligned_radius_block,
 )
-from .dimension_roles import SECTION_CENTER_OPENING
+from .dimension_roles import SECTION_CENTER_OPENING, SECTION_R_FORM, set_dimension_role
 from .dimension_layout import place_center_opening_dimensions_outside, resolve_dimension_text_overlaps
 from .dimension_precision import (
     build_dimension_precision_audit,
@@ -55,6 +55,7 @@ from .dxf_writer import (
     _update_block_thickness_dimension,
     _update_block_top_gap_dimension,
     _update_down_up_flat_arc_r_dimension,
+    load_cached_template_writable,
 )
 from .geometry import TileSection
 from .global_rules import (
@@ -67,11 +68,16 @@ from .release_entity_audit import (
     build_modelspace_parametric_duplicate_audit,
 )
 from .relief_arc_audit import build_four_outer_relief_arc_audit
-from .section_contour_audit import build_section_contour_closure_audit
+from .section_contour_audit import (
+    build_modelspace_section_contour_closure_audit,
+    build_section_contour_closure_audit,
+)
 from .dual_guide_release_audit import (
     build_release_line_type_audit,
+    build_release_line_type_audit_from_doc,
     write_dimension_definition_point_audit,
 )
+from .validation_report import validation_failure_message
 from .side_view_writer import (
     SIDE_CAVITY_LAYER,
     SIDE_CENTER_LAYER,
@@ -240,10 +246,18 @@ class DualGuideTemplateEngine:
         dimension_audit_path = output_dir / filenames["dimension_audit_json"]
         release_path.unlink(missing_ok=True)
         release_candidate_path.unlink(missing_ok=True)
-        debug_result = self.write_dxf(profile, debug_path, output_mode="debug")
+        debug_doc, debug_result = self._build_dxf_document_with_metadata(
+            profile,
+            output_mode="debug",
+        )
+        debug_doc.saveas(debug_path)
         geometry_ready(debug_path, self.machine)
         emit("candidate")
-        release_result = self.write_dxf(profile, release_candidate_path, output_mode="release")
+        release_doc, release_result = self._build_dxf_document_with_metadata(
+            profile,
+            output_mode="release",
+        )
+        release_doc.saveas(release_candidate_path)
         if preview_callback is not None:
             emit("preview")
             preview_callback()
@@ -253,12 +267,11 @@ class DualGuideTemplateEngine:
             profile,
             self.machine,
             dimension_audit_path,
+            doc=release_doc,
         )
-        line_type_audit = build_release_line_type_audit(
-            release_candidate_path
-        )
-        section_contour_audit = build_section_contour_closure_audit(
-            release_candidate_path,
+        line_type_audit = build_release_line_type_audit_from_doc(release_doc)
+        section_contour_audit = build_modelspace_section_contour_closure_audit(
+            release_doc.modelspace(),
             expected_sections=self.machine.guide_sections,
         )
         input_rule_payload = input_rule or self._legacy_input_rule(
@@ -274,6 +287,7 @@ class DualGuideTemplateEngine:
             and self._lower_wheel_release_allowed(profile)
             and self._upper_wheel_release_allowed(profile)
             and release_result["wheel_notch_geometry_audit"]["release_allowed"]
+            and release_result["main_arc_sweeps_audit"]["release_allowed"]
             and release_result["synchronized"]
         )
         if release_gate:
@@ -296,9 +310,7 @@ class DualGuideTemplateEngine:
         )
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         if not release_gate:
-            raise ValueError(
-                "Dual-guide release gate failed; formal release.dxf was not written."
-            )
+            raise ValueError(validation_failure_message(report))
         return {
             "debug_dxf": debug_path,
             "release_dxf": release_path,
@@ -307,9 +319,25 @@ class DualGuideTemplateEngine:
             "report": report,
         }
 
-    def write_dxf(self, profile: DualGuideProfile, output_path: Path, output_mode: str) -> dict[str, Any]:
-        import ezdxf
+    def build_dxf_document(
+        self,
+        profile: DualGuideProfile,
+        output_mode: str = "release",
+    ) -> Any:
+        """Build and return an in-memory ezdxf.Document without writing to disk."""
+        doc, _ = self._build_dxf_document_with_metadata(profile, output_mode)
+        return doc
 
+    def write_dxf(self, profile: DualGuideProfile, output_path: Path, output_mode: str) -> dict[str, Any]:
+        doc, result = self._build_dxf_document_with_metadata(profile, output_mode)
+        doc.saveas(output_path)
+        return result
+
+    def _build_dxf_document_with_metadata(
+        self,
+        profile: DualGuideProfile,
+        output_mode: str,
+    ) -> tuple[Any, dict[str, Any]]:
         profile = self._with_machine_center_opening(profile)
         if output_mode not in {"debug", "release"}:
             raise ValueError("output_mode must be debug or release.")
@@ -319,7 +347,10 @@ class DualGuideTemplateEngine:
                 f"{self.machine.machine_id} does not support section profile {required_profile}."
             )
         template = self.build_template()
-        doc = ezdxf.readfile(self.machine.section_template_path)
+        doc = load_cached_template_writable(
+            self.machine.section_template_path,
+            strip_acdsdata=output_mode != "release",
+        )
         modelspace = doc.modelspace()
         self._prepare_layers(doc, output_mode)
         self._classify_existing_entities(modelspace)
@@ -355,7 +386,13 @@ class DualGuideTemplateEngine:
         cleanup_summary = {}
         if output_mode == "release":
             cleanup_summary = self._remove_unexplained_release_side_dimensions(doc, modelspace)
+            _simplify_release_layers(doc)
+            self._strip_nonrelease_text_layers(modelspace)
         normalize_dimension_display_precision(doc, modelspace)
+        place_center_opening_dimensions_outside(doc)
+        resolve_dimension_text_overlaps(doc)
+        normalize_dimension_display_precision(doc, modelspace)
+        wheel_notch_geometry_audit = self._audit_wheel_notch_geometry(modelspace, profile)
         dimension_precision_audit = build_dimension_precision_audit(
             modelspace
         )
@@ -384,6 +421,11 @@ class DualGuideTemplateEngine:
                     top_y=geometry.top_y,
                 )
             )
+        main_arc_sweeps_audit = _audit_dual_main_arc_sweeps(
+            modelspace,
+            profile,
+            expected_sections=self.machine.guide_sections,
+        )
         if output_mode == "release" and not (
             all(item["is_bound_to_wheel_crown"] for item in side_view_dimension_audit)
             and bool(r80_radius_dimension_audit)
@@ -401,17 +443,10 @@ class DualGuideTemplateEngine:
             and duplicate_entity_audit["release_allowed"]
             and dimension_precision_audit["release_allowed"]
             and all(item["release_allowed"] for item in outer_relief_arc_audit)
+            and main_arc_sweeps_audit["release_allowed"]
         ):
             raise ValueError("Wheel side-view dimensions or notch safety checks failed; release not written.")
-        if output_mode == "release":
-            _simplify_release_layers(doc)
-            self._strip_nonrelease_text_layers(modelspace)
-        normalize_dimension_display_precision(doc, modelspace)
-        place_center_opening_dimensions_outside(doc)
-        resolve_dimension_text_overlaps(doc)
-        normalize_dimension_display_precision(doc, modelspace)
-        doc.saveas(output_path)
-        return {
+        return doc, {
             "machine_template": _machine_template_payload(template),
             "section_results": section_results,
             "side_view_dimension_audit": side_view_dimension_audit,
@@ -422,6 +457,7 @@ class DualGuideTemplateEngine:
             "parametric_duplicate_audit": duplicate_entity_audit,
             "dimension_precision_audit": dimension_precision_audit,
             "outer_relief_arc_audit": outer_relief_arc_audit,
+            "main_arc_sweeps_audit": main_arc_sweeps_audit,
             "release_cleanup": cleanup_summary,
             "release_side_dimensions_match_report": release_side_dimensions_match_report,
             "synchronized": True,
@@ -654,14 +690,30 @@ class DualGuideTemplateEngine:
         if relief_radius_dim is not None:
             _clear_dimension_block_texts(doc, relief_radius_dim)
             modelspace.delete_entity(relief_radius_dim)
-        if isinstance(profile, TileSection) and radius_dim is not None:
-            _update_down_up_flat_arc_r_dimension(
-                doc,
-                radius_dim,
-                profile.forming_spec.R_form,
-                geometry,
-                upper_arc=profile.arc_side == "upper",
+        if isinstance(profile, TileSection):
+            required_upper_flags = (
+                (profile.arc_side == "upper",)
+                if profile.process_type in {"block_to_tile", "block_to_bread"}
+                else (False, True)
             )
+            for idx, is_upper in enumerate(required_upper_flags):
+                if idx == 0 and radius_dim is not None:
+                    _update_dual_section_r_form_dimension(
+                        doc,
+                        modelspace,
+                        radius_dim,
+                        profile.forming_spec.R_form,
+                        geometry,
+                        upper_arc=is_upper,
+                    )
+                else:
+                    _add_dual_section_r_form_dimension(
+                        doc,
+                        modelspace,
+                        profile.forming_spec.R_form,
+                        geometry,
+                        upper_arc=is_upper,
+                    )
         if opening_dim is not None:
             _update_down_up_flat_arc_opening_dimension(
                 doc,
@@ -969,7 +1021,26 @@ class DualGuideTemplateEngine:
                     if abs(float(arc.dxf.center.x) - center_x) <= 0.001
                     and (float(arc.dxf.center.y) > top_y if upper else float(arc.dxf.center.y) < bottom_y)
                 ]
-                arc = min(arcs, key=lambda item: abs(float(item.dxf.center.y) - datum_y)) if arcs else None
+                arc = (
+                    min(
+                        arcs,
+                        key=lambda item: (
+                            abs(
+                                (
+                                    float(item.dxf.center.y)
+                                    + (-float(item.dxf.radius) if upper else float(item.dxf.radius))
+                                )
+                                - datum_y
+                            ),
+                            max(
+                                abs(float(item.start_point.y) - (top_y if upper else bottom_y)),
+                                abs(float(item.end_point.y) - (top_y if upper else bottom_y)),
+                            ),
+                        ),
+                    )
+                    if arcs
+                    else None
+                )
                 measured_depth = measured_opening = None
                 endpoints_connected = False
                 if arc is not None:
@@ -1509,11 +1580,12 @@ class DualGuideTemplateEngine:
             ):
                 continue
             old_center = dimension.dxf.defpoint
+            old_target = dimension.dxf.defpoint4
             arc = min(
                 arcs,
                 key=lambda entity: hypot(
-                    float(entity.dxf.center.x) - float(old_center.x),
-                    float(entity.dxf.center.y) - float(old_center.y),
+                    float(entity.dxf.center.x) - float(old_target.x),
+                    _r80_expected_crown_y(entity) - float(old_target.y),
                 ),
             )
             center = arc.dxf.center
@@ -1530,6 +1602,7 @@ class DualGuideTemplateEngine:
             )
             dimension.dxf.text = f"R{radius:.2f}"
             _set_dimension_actual_measurement(dimension, radius)
+            _clear_dimension_block_texts(modelspace.doc, dimension)
             try:
                 dimension.render()
             except Exception:
@@ -1560,7 +1633,7 @@ class DualGuideTemplateEngine:
             _set_dimension_block_text(modelspace.doc, dimension, dimension.dxf.text)
 
     def _bind_section_radius_dimensions(self, modelspace: Any) -> None:
-        """Bind R-form dimensions to an actual regenerated slot-arc endpoint."""
+        """Bind R-form dimensions to a retained slot arc and keep *D blocks synced."""
         arcs = [
             entity
             for entity in modelspace.query("ARC")
@@ -1584,21 +1657,43 @@ class DualGuideTemplateEngine:
             if not candidates:
                 continue
             old_center = dimension.dxf.defpoint
+            old_target = dimension.dxf.defpoint4
             arc = min(
                 candidates,
-                key=lambda entity: hypot(
-                    float(entity.dxf.center.x) - float(old_center.x),
-                    float(entity.dxf.center.y) - float(old_center.y),
+                key=lambda entity: (
+                    hypot(
+                        float(entity.dxf.center.x) - float(old_center.x),
+                        float(entity.dxf.center.y) - float(old_center.y),
+                    ),
+                    hypot(
+                        float(entity.start_point.x) - float(old_target.x),
+                        float(entity.start_point.y) - float(old_target.y),
+                    ),
                 ),
             )
-            endpoint = arc.start_point
+            center = arc.dxf.center
+            center_err = hypot(
+                float(center.x) - float(old_center.x),
+                float(center.y) - float(old_center.y),
+            )
+            target_on_arc = _point_on_arc_within_tolerance(
+                float(old_target.x),
+                float(old_target.y),
+                arc,
+                tolerance=1e-4,
+            )
+            if center_err <= 1e-4 and target_on_arc:
+                _set_dimension_actual_measurement(dimension, float(arc.dxf.radius))
+                continue
+            target_pt = _retained_arc_point(arc, fraction=0.5)
             dimension.dxf.defpoint = (
-                float(arc.dxf.center.x),
-                float(arc.dxf.center.y),
+                float(center.x),
+                float(center.y),
                 old_center.z,
             )
-            dimension.dxf.defpoint4 = (float(endpoint.x), float(endpoint.y), endpoint.z)
-            _set_dimension_actual_measurement(dimension, measurement)
+            dimension.dxf.defpoint4 = (target_pt[0], target_pt[1], old_center.z)
+            _set_dimension_actual_measurement(dimension, float(arc.dxf.radius))
+            _resync_radius_block_to_target(dimension, target_pt)
 
     def _remove_unexplained_release_side_dimensions(self, doc: Any, modelspace: Any) -> dict[str, Any]:
         removed = []
@@ -1814,6 +1909,19 @@ class DualGuideTemplateEngine:
             "removed_side_cavity_duplicates": release_result[
                 "removed_side_cavity_duplicates"
             ],
+            "outer_relief_arc_audit": release_result.get("outer_relief_arc_audit", []),
+            "main_arc_sweeps_audit": release_result.get(
+                "main_arc_sweeps_audit",
+                {"applicable": False, "release_allowed": True},
+            ),
+            "parametric_duplicate_audit": release_result.get(
+                "parametric_duplicate_audit",
+                {"release_allowed": True},
+            ),
+            "dimension_precision_audit": release_result.get(
+                "dimension_precision_audit",
+                {"release_allowed": True},
+            ),
             "release_cleanup": release_cleanup,
             "dimension_definition_point_audit": dimension_audit,
             "release_line_type_audit": line_type_audit,
@@ -1898,6 +2006,10 @@ class DualGuideTemplateEngine:
                 "all_required_dimension_roles_pass": dimension_audit[
                     "all_required_roles_pass"
                 ],
+                "main_arc_sweeps_valid": release_result.get(
+                    "main_arc_sweeps_audit",
+                    {"release_allowed": True},
+                )["release_allowed"],
             },
             "release_allowed": release_gate,
         }
@@ -2192,9 +2304,36 @@ def _guide_thickness_geometry_points(
             return (x, geometry.guide_thickness_base_y), (x, geometry.top_y)
         radius = profile.forming_spec.R_form
         opening_half = profile.guide_spec.center_opening / 2.0
-        x = geometry.center_x + opening_half + 1.0
-        x_offset = x - geometry.center_x
-        arc_y_offset = sqrt(radius * radius - x_offset * x_offset)
+        half_slot = profile.guide_spec.guide_slot_width / 2.0
+        relief_radius = geometry.relief_radius
+        center_transition_radius = geometry.center_transition_radius
+        min_safe_offset = (
+            (opening_half + center_transition_radius)
+            * radius
+            / (radius + center_transition_radius)
+        )
+        # Upper-right outer relief trims the main arc at its right intersection;
+        # compute the exact retained X limit so defpoints never leave the slot.
+        dx_r = half_slot
+        dy_r = geometry.top_y - geometry.upper_radius_center[1]
+        dist_r = hypot(dx_r, dy_r)
+        if dist_r > 1e-12:
+            a_r = (radius * radius - relief_radius * relief_radius + dist_r * dist_r) / (
+                2.0 * dist_r
+            )
+            h_r = sqrt(max(0.0, radius * radius - a_r * a_r))
+            x2_r = a_r * dx_r / dist_r
+            rx_r = -dy_r / dist_r
+            max_safe_offset = min(x2_r + h_r * rx_r, x2_r - h_r * rx_r)
+        else:
+            max_safe_offset = max(half_slot - relief_radius, 0.0)
+        preferred_offset = opening_half + 1.0
+        if min_safe_offset + 0.01 < preferred_offset < max_safe_offset - 0.01:
+            x_offset = preferred_offset
+        else:
+            x_offset = (min_safe_offset + max_safe_offset) / 2.0
+        x = geometry.center_x + x_offset
+        arc_y_offset = sqrt(max(0.0, radius * radius - x_offset * x_offset))
         lower_y = geometry.lower_radius_center[1] + arc_y_offset
         upper_y = geometry.upper_radius_center[1] + arc_y_offset
         return (x, lower_y), (x, upper_y)
@@ -2301,6 +2440,7 @@ def _bind_relief_dimension(
     )
     # Re-render the native block after moving the definition points. Updating
     # only DIMENSION attributes leaves the archived leader and arrow in place.
+    _clear_dimension_block_texts(doc, dimension)
     dimension.render()
     sync_aligned_radius_block(
         dimension,
@@ -2310,6 +2450,297 @@ def _bind_relief_dimension(
         relief_angle_deg,
     )
     _set_dimension_block_text(doc, dimension, dimension.dxf.text)
+
+
+def _select_dual_section_main_arc(
+    modelspace: Any,
+    radius: float,
+    geometry: Any,
+    *,
+    upper_arc: bool,
+):
+    expected_center = (
+        geometry.upper_radius_center if upper_arc else geometry.lower_radius_center
+    )
+    candidates = [
+        arc
+        for arc in modelspace.query('ARC[layer=="PARAM_SLOT"]')
+        if abs(float(arc.dxf.radius) - radius) <= 0.01
+        and abs(float(arc.dxf.center.x) - expected_center[0]) <= 0.05
+        and abs(float(arc.dxf.center.y) - expected_center[1]) <= 0.05
+    ]
+    if not candidates:
+        return None
+    if upper_arc:
+        # Upper R_form arcs are split by the center opening; choose the left arc
+        # so the leader extends cleanly into the upper-left clear zone.
+        return min(
+            candidates,
+            key=lambda arc: (
+                float(arc.start_point.x) + float(arc.end_point.x)
+            )
+            / 2.0,
+        )
+    return candidates[0]
+
+
+def _retained_arc_point(arc: Any, *, fraction: float = 0.5) -> tuple[float, float]:
+    start_angle = float(arc.dxf.start_angle) % 360.0
+    sweep = (float(arc.dxf.end_angle) - start_angle) % 360.0
+    angle = radians((start_angle + sweep * fraction) % 360.0)
+    center = arc.dxf.center
+    radius = float(arc.dxf.radius)
+    return (
+        float(center.x) + radius * cos(angle),
+        float(center.y) + radius * sin(angle),
+    )
+
+
+def _point_on_arc_within_tolerance(
+    px: float,
+    py: float,
+    arc: Any,
+    *,
+    tolerance: float = 1e-4,
+) -> bool:
+    center = arc.dxf.center
+    radius = float(arc.dxf.radius)
+    dist_err = abs(hypot(px - float(center.x), py - float(center.y)) - radius)
+    if dist_err > tolerance:
+        return False
+    angle = degrees(atan2(py - float(center.y), px - float(center.x))) % 360.0
+    start_angle = float(arc.dxf.start_angle) % 360.0
+    sweep = (float(arc.dxf.end_angle) - start_angle) % 360.0
+    rel = (angle - start_angle) % 360.0
+    return rel <= sweep + 0.05 or rel >= 360.0 - 0.05
+
+
+def _dual_section_r_form_layout(
+    arc: Any,
+    geometry: Any,
+    *,
+    upper_arc: bool,
+) -> tuple[tuple[float, float], tuple[float, float], tuple[float, float], float]:
+    if upper_arc:
+        target = _retained_arc_point(arc, fraction=0.5)
+        angle_deg = 128.0
+        text_rotation = -52.0
+        ux = cos(radians(angle_deg))
+        uy = sin(radians(angle_deg))
+        rise_past_top = max(6.5 * uy, (geometry.outer_top - target[1]) + 5.2)
+        text_dist = rise_past_top / max(uy, 1e-6)
+        leader_len = text_dist + 3.2
+    else:
+        target = _retained_arc_point(arc, fraction=0.32)
+        angle_deg = -128.0
+        text_rotation = 52.0
+        ux = cos(radians(angle_deg))
+        uy = sin(radians(angle_deg))
+        drop_past_bottom = max(6.5 * abs(uy), (target[1] - geometry.outer_bottom) + 5.2)
+        text_dist = drop_past_bottom / max(abs(uy), 1e-6)
+        leader_len = text_dist + 3.2
+    leader_end = (target[0] + ux * leader_len, target[1] + uy * leader_len)
+    rot_rad = radians(text_rotation)
+    text_midpoint = (
+        target[0] + ux * text_dist - sin(rot_rad) * 0.9,
+        target[1] + uy * text_dist + cos(rot_rad) * 0.9,
+    )
+    return target, leader_end, text_midpoint, text_rotation
+
+
+def _apply_dual_r_form_geometry(
+    doc: Any,
+    dimension: Any,
+    arc: Any,
+    radius: float,
+    geometry: Any,
+    *,
+    upper_arc: bool,
+) -> None:
+    target, leader_end, text_midpoint, text_rotation = _dual_section_r_form_layout(
+        arc,
+        geometry,
+        upper_arc=upper_arc,
+    )
+    center = arc.dxf.center
+    old_z = float(dimension.dxf.defpoint.z) if dimension.dxf.hasattr("defpoint") else 0.0
+    dimension.dxf.defpoint = (float(center.x), float(center.y), old_z)
+    dimension.dxf.defpoint4 = (target[0], target[1], old_z)
+    dimension.dxf.dimtype = (int(dimension.dxf.dimtype) & ~0x0F) | 4
+    label = f"R{radius:.2f}"
+    dimension.dxf.text = label
+    dimension.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], old_z)
+    _set_dimension_actual_measurement(dimension, radius)
+    set_dimension_role(dimension, SECTION_R_FORM)
+    _clear_dimension_block_texts(doc, dimension)
+    try:
+        dimension.render()
+    except Exception:
+        pass
+    sync_aligned_radius_block(
+        dimension,
+        target,
+        leader_end,
+        text_midpoint,
+        text_rotation,
+        arrow_len=1.5,
+    )
+    _set_dimension_block_text(doc, dimension, label)
+
+
+def _update_dual_section_r_form_dimension(
+    doc: Any,
+    modelspace: Any,
+    dimension: Any,
+    radius: float,
+    geometry: Any,
+    *,
+    upper_arc: bool,
+) -> None:
+    arc = _select_dual_section_main_arc(
+        modelspace,
+        radius,
+        geometry,
+        upper_arc=upper_arc,
+    )
+    if arc is None:
+        _update_down_up_flat_arc_r_dimension(
+            doc,
+            dimension,
+            radius,
+            geometry,
+            upper_arc=upper_arc,
+        )
+        set_dimension_role(dimension, SECTION_R_FORM)
+        return
+    _apply_dual_r_form_geometry(
+        doc,
+        dimension,
+        arc,
+        radius,
+        geometry,
+        upper_arc=upper_arc,
+    )
+
+
+def _add_dual_section_r_form_dimension(
+    doc: Any,
+    modelspace: Any,
+    radius: float,
+    geometry: Any,
+    *,
+    upper_arc: bool,
+):
+    arc = _select_dual_section_main_arc(
+        modelspace,
+        radius,
+        geometry,
+        upper_arc=upper_arc,
+    )
+    if arc is None:
+        return None
+    target, _, text_midpoint, _ = _dual_section_r_form_layout(
+        arc,
+        geometry,
+        upper_arc=upper_arc,
+    )
+    center = (float(arc.dxf.center.x), float(arc.dxf.center.y))
+    angle = degrees(atan2(target[1] - center[1], target[0] - center[0])) % 360.0
+    label = f"R{radius:.2f}"
+    dim = modelspace.add_radius_dim(
+        center=center,
+        radius=radius,
+        angle=angle,
+        location=text_midpoint,
+        text=label,
+        dimstyle=TEMPLATE_DIMENSION_STYLE,
+        override={"dimtxt": TEMPLATE_DIMENSION_TEXT_HEIGHT},
+        dxfattribs={"layer": DIMENSION_LAYER},
+    )
+    dim.render()
+    dimension = dim.dimension
+    _apply_dual_r_form_geometry(
+        doc,
+        dimension,
+        arc,
+        radius,
+        geometry,
+        upper_arc=upper_arc,
+    )
+    return dimension
+
+
+def _resync_radius_block_to_target(
+    dimension: Any,
+    target: tuple[float, float],
+) -> None:
+    doc = getattr(dimension, "doc", None)
+    if (
+        doc is None
+        or not dimension.dxf.hasattr("geometry")
+        or dimension.dxf.geometry not in doc.blocks
+    ):
+        return
+    midpoint = (
+        (float(dimension.dxf.text_midpoint.x), float(dimension.dxf.text_midpoint.y))
+        if dimension.dxf.hasattr("text_midpoint")
+        else (target[0] + 6.0, target[1] + 6.0)
+    )
+    dx = midpoint[0] - target[0]
+    dy = midpoint[1] - target[1]
+    dist = hypot(dx, dy)
+    if dist <= 1e-6:
+        ux, uy = 0.70710678, 0.70710678
+        dist = 6.0
+    else:
+        ux, uy = dx / dist, dy / dist
+    leader_end = (target[0] + ux * (dist + 2.5), target[1] + uy * (dist + 2.5))
+    line_deg = degrees(atan2(uy, ux))
+    text_rotation = ((line_deg + 90.0) % 180.0) - 90.0
+    sync_aligned_radius_block(
+        dimension,
+        target,
+        leader_end,
+        midpoint,
+        text_rotation,
+        arrow_len=1.5,
+    )
+
+
+def _audit_dual_main_arc_sweeps(
+    modelspace: Any,
+    profile: DualGuideProfile,
+    *,
+    expected_sections: int,
+) -> dict[str, Any]:
+    if not isinstance(profile, TileSection):
+        return {"applicable": False, "release_allowed": True}
+    radius = float(profile.forming_spec.R_form)
+    sweeps = [
+        (float(entity.dxf.end_angle) - float(entity.dxf.start_angle)) % 360.0
+        for entity in modelspace.query('ARC[layer=="PARAM_SLOT"]')
+        if abs(float(entity.dxf.radius) - radius) <= 0.001
+    ]
+    if profile.process_type == "tile":
+        per_section = 3
+    elif profile.arc_side == "upper" or profile.process_type == "block_to_bread":
+        per_section = 2
+    else:
+        per_section = 1
+    expected_count = per_section * expected_sections
+    valid = (
+        len(sweeps) == expected_count
+        and all(0.001 < sweep < 180.0 - 0.001 for sweep in sweeps)
+    )
+    return {
+        "applicable": True,
+        "process_type": profile.process_type,
+        "radius": round(radius, 6),
+        "expected_arc_count": expected_count,
+        "actual_arc_count": len(sweeps),
+        "sweeps_deg": [round(sweep, 6) for sweep in sweeps],
+        "release_allowed": valid,
+    }
 
 
 def _add_center_opening_dimension(modelspace: Any, geometry: Any):
@@ -2421,7 +2852,16 @@ def _find_r80_arc_for_center(
     ]
     if not candidates:
         return None
-    return min(candidates, key=lambda entity: abs(float(entity.dxf.center.y) - top_y))
+    return min(
+        candidates,
+        key=lambda entity: (
+            max(
+                abs(float(entity.start_point.y) - top_y),
+                abs(float(entity.end_point.y) - top_y),
+            ),
+            abs((float(entity.dxf.center.y) - float(entity.dxf.radius)) - top_y),
+        ),
+    )
 
 
 def _nearest_r80_crown_for_dimension(
@@ -2805,7 +3245,16 @@ def _find_lower_r80_arc_for_center(
     ]
     if not candidates:
         return None
-    return min(candidates, key=lambda entity: abs(float(entity.dxf.center.y) - bottom_y))
+    return min(
+        candidates,
+        key=lambda entity: (
+            max(
+                abs(float(entity.start_point.y) - bottom_y),
+                abs(float(entity.end_point.y) - bottom_y),
+            ),
+            abs((float(entity.dxf.center.y) + float(entity.dxf.radius)) - bottom_y),
+        ),
+    )
 
 
 def _replace_lower_surface_connector(

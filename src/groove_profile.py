@@ -129,6 +129,7 @@ def determine_groove_profile(
             # remains max(outer R, inner R), exactly as for every block-to-tile
             # cavity.
             arc_center_side = "lower"
+        uses_apex_thickness_reference = large_inner_radius and arc_side == "lower"
         orientation_sources = {
             "arc_radius": arc_radius_source,
             "arc_center_orientation": (
@@ -138,7 +139,7 @@ def determine_groove_profile(
             ),
             "guide_thickness_reference": (
                 "narrowest_gap_between_arc_apex_and_opposing_plane"
-                if large_inner_radius
+                if uses_apex_thickness_reference
                 else "standard_cavity_base_datum"
             ),
         }

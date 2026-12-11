@@ -6,12 +6,12 @@ from typing import Any
 
 from .block_geometry import BlockGuideSection
 from .geometry import TileSection
-from .dimension_precision import build_dimension_precision_file_audit
-from .inspection import inspect_release_dxf
+from .dimension_precision import build_dimension_precision_audit
+from .inspection import inspect_release_doc
 from .machine_config import MachineConfig
 from .global_rules import WHEEL_CUT_IN_RATIO
 from .groove_profile import LARGE_INNER_RADIUS_DIFFERENCE_THRESHOLD
-from .release_entity_audit import build_parametric_duplicate_audit
+from .release_entity_audit import build_modelspace_parametric_duplicate_audit
 from .spec_parser import BlockSpec, FinishedSpec
 from .side_view import build_side_view_geometry
 from .side_view_config import SideViewTemplateConfig
@@ -34,26 +34,310 @@ WORKFLOW_STEPS = (
 )
 
 
+_ROLE_LABELS_ZH = {
+    "slot_width": "槽宽",
+    "guide_thickness": "导轨厚度",
+    "R_form": "主弧 R_form",
+    "section_center_opening": "截面上口",
+    "relief": "避空标注",
+    "lower_wheel_crown_depth": "下砂轮关键高度",
+    "upper_wheel_related": "上砂轮关键高度",
+    "lower_cavity_notch_opening": "下砂轮缺口开口",
+    "lower_wheel_notch_opening": "下砂轮缺口开口",
+    "lower_wheel_key_process_height": "下砂轮关键高度",
+    "upper_wheel_key_process_height": "上砂轮关键高度",
+    "upper_wheel_local_cut_in_depth": "上砂轮局部吃刀深度",
+    "fixed_guide_length_590": "导轨总长 590",
+    "fixed_slot_base_12": "固定槽底高度 12",
+}
+
+_SINGLE_CHECK_LABELS_ZH = {
+    "dxf_audit": "DXF 实体完整性审计未通过",
+    "machine_config": "机台配置参数或模板路径校验失败",
+    "release_layers": "正式图图层包含禁止的调试/异常图层",
+    "section_display_styles": "截面图层颜色或线型不符合规范（PARAM_SLOT 须白色，SECTION_CENTER 须红色 CENTER）",
+    "formula_text_absent": "正式图中残留公式或调试说明文字",
+    "old_parametric_geometry_absent": "固定模板层残留旧规格参数化槽口图元",
+    "block_to_tile_main_arc_sweeps": "主圆弧扫角异常（须为 0°~180° 有效短弧）",
+    "relief_topology": "截面避空 4-* + 2-R0.50 六圆弧拓扑校验失败",
+    "four_relief_arcs_are_outer": "四处侧部避空圆弧未全部保持外补弧（扫角须 > 180°）",
+    "section_contour_closure": "截面型腔轮廓未严格闭合或存在断口",
+    "side_wheel_arc_outer_connectivity": "侧视砂轮圆弧与外轮廓连接线存在断口",
+    "slot_width_dimension": "槽宽尺寸文字、定义点与实测几何不一致",
+    "guide_thickness_dimension": "导轨厚度尺寸文字、定义点与实测几何不一致",
+    "R_form_dimension": "主弧 R_form 尺寸数量、文字或实测半径不一致",
+    "side_cavity_projection_from_pre_grinding_shape": "侧视型腔投影线数量与成型磨前形状规则不符",
+    "side_clearance_height_dimension": "侧视上砂轮关键高度尺寸与实测几何不一致",
+    "lower_wheel_notch_safety": "下砂轮缺口开口超限或与报告不一致",
+    "upper_wheel_notch_safety": "上砂轮缺口开口超限或真实投影交点校验未通过",
+    "side_r80_dimensions_bound_to_arcs": "侧视砂轮半径标注未绑定真实砂轮圆弧",
+    "required_dimension_roles": "必备工艺尺寸角色缺失、重复或未绑定几何",
+    "upper_wheel_cut_in": "上砂轮局部吃入深度与目标值不一致",
+    "stale_section_center_opening_absent": "正式图中残留旧 4.00 mm 截面上口尺寸",
+    "block_bread_side_geometry": "方块磨面包型侧视几何与机台固定基准不一致",
+    "release_candidate_exists": "正式候选 DXF 文件不存在",
+}
+
+_DUAL_CHECK_LABELS_ZH = {
+    "debug_generated": "调试 DXF 未成功生成",
+    "release_generated": "正式 DXF 未成功生成",
+    "both_sections_updated": "双导轨两节截面未全部更新",
+    "synchronized_parameters": "双导轨两节参数不同步",
+    "section_1.slot_width == section_2.slot_width": "双导轨两节槽宽不一致",
+    "section_1.guide_thickness == section_2.guide_thickness": "双导轨两节导轨厚度不一致",
+    "section_1.relief == section_2.relief": "双导轨两节避空参数不一致",
+    "section_1.slot_depth == section_2.slot_depth": "双导轨两节槽底高度不一致",
+    "section_1.profile_type == section_2.profile_type": "双导轨两节型腔类型不一致",
+    "section_1_profile == section_2_profile": "双导轨两节型腔轮廓不一致",
+    "side_view_dimensions_bound_to_r80_wheel_crowns": "侧视关键高度尺寸未绑定砂轮弧顶",
+    "r80_radius_dimensions_bound_to_wheel_crowns": "侧视砂轮半径标注未绑定砂轮弧顶",
+    "side_cavity_projection_matches_pre_grinding_shape": "侧视型腔投影线数量与磨前形状不符",
+    "no_legacy_4p29_dimension": "正式图残留历史 4.29 尺寸",
+    "no_unexplained_1p80_dimension": "正式图残留异常 1.80 尺寸",
+    "release_side_dimensions_match_report": "侧视标注测量值与报告不一致",
+    "wheel_notches_match_actual_cavity_geometry": "侧视砂轮真实切入与型腔投影开口校验未通过",
+    "lower_wheel_notch_opening <= product_length * 0.6": "下砂轮缺口开口超过 product_length × 0.6 限制",
+    "lower_cavity_notch_opening_less_than_product_length": "下砂轮缺口开口不小于产品长度",
+    "upper_wheel_notch_opening <= product_length * 0.6": "上砂轮缺口开口超过 product_length × 0.6 限制",
+    "upper_cavity_notch_opening_less_than_product_length": "上砂轮缺口开口不小于产品长度",
+    "input_rule_valid": "显式双规格输入规则校验未通过",
+    "SIDE_DERIVED_release_lines_are_continuous": "双导轨图层颜色/线型或 SIDE_CAVITY 规范校验未通过",
+    "section_contours_are_closed": "双导轨截面型腔轮廓未严格闭合",
+    "all_release_dimensions_bound_to_geometry": "存在未绑定几何的正式尺寸定义点",
+    "all_required_dimension_roles_pass": "必备尺寸角色审计未通过",
+    "main_arc_sweeps_valid": "双导轨主圆弧扫角异常（须为 0°~180° 短弧）",
+}
+
+
+def _describe_single_inspection_check(check: dict[str, Any]) -> str:
+    name = str(check.get("name", "unknown_check"))
+    details = check.get("details") or {}
+    base = _SINGLE_CHECK_LABELS_ZH.get(name, f"校验项 {name} 未通过")
+    if name == "dxf_audit" and "error_count" in details:
+        return f"{base}（错误数：{details['error_count']}）"
+    if name == "release_layers":
+        bad = [*(details.get("debug_layers") or []), *(details.get("unexpected_layers") or [])]
+        if bad:
+            return f"{base}（{', '.join(map(str, bad))}）"
+    if name == "old_parametric_geometry_absent" and details.get("residue_count"):
+        return f"{base}（残留 {details['residue_count']} 处）"
+    if name == "block_to_tile_main_arc_sweeps":
+        return f"{base}（实测扫角：{details.get('sweeps_deg')}）"
+    if name == "side_wheel_arc_outer_connectivity":
+        return (
+            f"{base}（实测圆弧 {details.get('actual_wheel_arc_count')}/"
+            f"{details.get('expected_wheel_arc_count')}，最大断口 {details.get('max_endpoint_gap')} mm）"
+        )
+    if name == "section_contour_closure":
+        return (
+            f"{base}（实测节数 {details.get('actual_section_count')}/"
+            f"{details.get('expected_section_count')}）"
+        )
+    if name in {"slot_width_dimension", "guide_thickness_dimension", "R_form_dimension"}:
+        return (
+            f"{base}（期望 {details.get('expected')}，几何实测 {details.get('geometry_measured')}，"
+            f"标注数 {details.get('dimension_count')}/{details.get('expected_count')}）"
+        )
+    if name in {"lower_wheel_notch_safety", "upper_wheel_notch_safety"}:
+        return (
+            f"{base}（上限 {details.get('opening_limit')} mm，"
+            f"报告值 {details.get('opening_report_value')} mm）"
+        )
+    if name == "required_dimension_roles":
+        failed_roles = [
+            _ROLE_LABELS_ZH.get(role, role)
+            for role, item in (details.get("roles") or {}).items()
+            if isinstance(item, dict) and item.get("status") != "PASS"
+        ]
+        if failed_roles:
+            return f"{base}（未通过：{'、'.join(failed_roles)}）"
+        if details.get("error"):
+            return f"{base}（{details['error']}）"
+    return base
+
+
+def _collect_failure_reasons(report: dict[str, Any]) -> list[str]:
+    reasons: list[str] = []
+
+    def add_reason(text: str) -> None:
+        cleaned = str(text).strip()
+        if cleaned and cleaned not in reasons:
+            reasons.append(cleaned)
+
+    audit = report.get("dimension_definition_point_audit") or {}
+    tol = audit.get("point_tolerance", 0.01)
+    for dimension in audit.get("dimensions", []) or []:
+        if not dimension.get("bound_to_geometry", True):
+            label = dimension.get("display_text") or _ROLE_LABELS_ZH.get(
+                str(dimension.get("dimension_role", "")),
+                dimension.get("dimension_role"),
+            )
+            handle = dimension.get("dimension_handle")
+            handle_suffix = f"，句柄 {handle}" if handle else ""
+            add_reason(
+                f"尺寸 {label} 定义点未绑定几何（偏差 {dimension.get('point_error')} mm，"
+                f"允许 {tol} mm{handle_suffix}）"
+            )
+    for role, item in (audit.get("required_roles") or {}).items():
+        if isinstance(item, dict) and item.get("status") != "PASS":
+            role_label = _ROLE_LABELS_ZH.get(role, role)
+            add_reason(
+                f"必备尺寸角色「{role_label}」未通过（数量 {item.get('actual_count')}/"
+                f"{item.get('minimum_count')}，期望测量值 {item.get('expected_measurement')} mm）"
+            )
+    for mismatch in audit.get("text_measurement_mismatches") or []:
+        add_reason(
+            f"尺寸显示文字与几何实测不符：{mismatch.get('display_text')} "
+            f"vs {mismatch.get('native_measurement')} mm（句柄 {mismatch.get('dimension_handle')}）"
+        )
+    for orphan in audit.get("orphan_parametric_dimensions") or []:
+        add_reason(
+            f"参数槽区内残留未分类尺寸：{orphan.get('display_text') or orphan.get('measurement')} "
+            f"（句柄 {orphan.get('dimension_handle')}）"
+        )
+    for overlap in audit.get("dimension_text_overlaps") or []:
+        add_reason(
+            f"尺寸文字重叠：{overlap.get('first_text')}（{overlap.get('first_handle')}）"
+            f"与 {overlap.get('second_text')}（{overlap.get('second_handle')}）"
+        )
+
+    # Single-guide inspection and dual_spec_validation gates
+    inspection = report.get("inspection")
+    if isinstance(inspection, dict):
+        for check in inspection.get("checks") or []:
+            if check.get("ok") is False:
+                add_reason(_describe_single_inspection_check(check))
+    dual_spec = report.get("dual_spec_validation")
+    if isinstance(dual_spec, dict):
+        for check in dual_spec.get("checks") or []:
+            if check.get("ok") is False:
+                add_reason(f"双规格规则校验未通过：{check.get('name')}")
+
+    # Shared duplicate / precision audits
+    dup_audit = report.get("parametric_duplicate_audit")
+    if isinstance(dup_audit, dict) and dup_audit.get("release_allowed") is False:
+        groups = dup_audit.get("duplicate_groups") or []
+        add_reason(f"正式图存在重复参数化图元（{len(groups)} 组）")
+    prec_audit = report.get("dimension_precision_audit")
+    if isinstance(prec_audit, dict) and prec_audit.get("release_allowed") is False:
+        invalid = prec_audit.get("invalid_dimensions") or []
+        samples = "、".join(str(item.get("text")) for item in invalid[:5])
+        add_reason(
+            f"尺寸小数位数不符合两位小数规范（{len(invalid)} 处"
+            + (f"：{samples}" if samples else "")
+            + "）"
+        )
+
+    # Dual-guide detailed gates
+    wheel_audit = report.get("wheel_notch_geometry_audit")
+    if isinstance(wheel_audit, dict) and wheel_audit.get("release_allowed") is False:
+        for wheel in wheel_audit.get("wheels") or []:
+            if wheel.get("release_allowed") is False:
+                add_reason(
+                    f"侧视砂轮校验失败（视图 {wheel.get('view')} 第 {wheel.get('station')} 砂轮/"
+                    f"{wheel.get('wheel_position')}：实测吃入 {wheel.get('measured_cut_in_depth')} mm，"
+                    f"期望 {wheel.get('expected_cut_in_depth')} mm；实测开口 {wheel.get('measured_opening')} mm，"
+                    f"上限 {wheel.get('opening_limit')} mm；外轮廓连通={wheel.get('outer_endpoints_connected')}）"
+                )
+    line_type_audit = report.get("release_line_type_audit")
+    if isinstance(line_type_audit, dict) and line_type_audit.get("release_allowed") is False:
+        add_reason("双导轨图层/线型/颜色规范校验未通过（SIDE_CAVITY 须绿色 DASHED，PARAM_SLOT 须白色，中心线须红色 CENTER）")
+    contour_audit = report.get("section_contour_closure_audit")
+    if isinstance(contour_audit, dict) and contour_audit.get("release_allowed") is False:
+        add_reason(
+            f"截面型腔轮廓未严格闭合（实测节数 {contour_audit.get('actual_section_count')}/"
+            f"{contour_audit.get('expected_section_count')}）"
+        )
+    main_arc_audit = report.get("main_arc_sweeps_audit")
+    if isinstance(main_arc_audit, dict) and main_arc_audit.get("release_allowed") is False:
+        add_reason(
+            f"双导轨主圆弧扫角异常（实测 {main_arc_audit.get('actual_arc_count')}/"
+            f"{main_arc_audit.get('expected_arc_count')} 段，扫角 {main_arc_audit.get('sweeps_deg')}）"
+        )
+    dual_checks = report.get("checks")
+    if isinstance(dual_checks, dict):
+        skip_if_already_detailed = {
+            "all_release_dimensions_bound_to_geometry",
+            "all_required_dimension_roles_pass",
+            "section_contours_are_closed",
+            "SIDE_DERIVED_release_lines_are_continuous",
+            "wheel_notches_match_actual_cavity_geometry",
+            "main_arc_sweeps_valid",
+            "release_generated",
+        }
+        for key, passed in dual_checks.items():
+            if passed is False:
+                if key in skip_if_already_detailed and reasons:
+                    continue
+                add_reason(_DUAL_CHECK_LABELS_ZH.get(key, f"双导轨校验项 {key} 未通过"))
+
+    if audit.get("all_required_roles_pass") is False and not any("必备尺寸角色" in r for r in reasons):
+        add_reason("关键尺寸角色审计未通过")
+    return reasons
+
+
+def build_audit_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Build one compact, uniform audit summary for both single- and dual-guide reports."""
+    audit = report.get("dimension_definition_point_audit") or {}
+    dimensions = audit.get("dimensions") or []
+    dimension_total = int(audit.get("dimension_count", len(dimensions)))
+    dimension_failed = sum(
+        1 for entry in dimensions if not entry.get("bound_to_geometry", True)
+    )
+    point_errors = [
+        float(entry["point_error"])
+        for entry in dimensions
+        if entry.get("point_error") is not None
+    ]
+    max_point_error_mm = round(max(point_errors, default=0.0), 6)
+
+    inspection = report.get("inspection")
+    if isinstance(inspection, dict) and isinstance(inspection.get("checks"), list):
+        checks_by_name = {
+            str(check.get("name")): bool(check.get("ok"))
+            for check in inspection.get("checks", [])
+            if isinstance(check, dict)
+        }
+        contour_closed = checks_by_name.get("section_contour_closure", False)
+        layers_clean = (
+            checks_by_name.get("release_layers", False)
+            and checks_by_name.get("section_display_styles", True)
+            and checks_by_name.get("formula_text_absent", True)
+        )
+    else:
+        contour_audit = report.get("section_contour_closure_audit") or {}
+        line_type_audit = report.get("release_line_type_audit") or {}
+        dual_checks = report.get("checks") if isinstance(report.get("checks"), dict) else {}
+        contour_closed = bool(
+            contour_audit.get(
+                "release_allowed",
+                dual_checks.get("section_contours_are_closed", False),
+            )
+        )
+        layers_clean = bool(
+            line_type_audit.get(
+                "release_allowed",
+                dual_checks.get("SIDE_DERIVED_release_lines_are_continuous", False),
+            )
+        )
+
+    dimensions_bound = bool(audit.get("release_allowed", False)) if audit else False
+    failure_reasons = _collect_failure_reasons(report)
+    return {
+        "release_allowed": bool(report.get("release_allowed", False)),
+        "contour_closed": bool(contour_closed),
+        "layers_clean": bool(layers_clean),
+        "dimensions_bound": bool(dimensions_bound),
+        "dimension_total": dimension_total,
+        "dimension_failed": dimension_failed,
+        "max_point_error_mm": max_point_error_mm,
+        "failure_reasons": failure_reasons,
+    }
+
+
 def validation_failure_message(report: dict[str, Any]) -> str:
     """Describe failed release gates using the persisted validation evidence."""
-    reasons = []
-    audit = report.get("dimension_definition_point_audit") or {}
-    for dimension in audit.get("dimensions", []):
-        if not dimension.get("bound_to_geometry", True):
-            reasons.append(
-                f"尺寸 {dimension.get('display_text') or dimension.get('dimension_role')} "
-                f"定义点未绑定几何（偏差 {dimension.get('point_error')} mm，"
-                f"允许 {audit.get('point_tolerance', 0.01)} mm）"
-            )
-    for gate in ("inspection", "dual_spec_validation"):
-        for check in report.get(gate, {}).get("checks", []):
-            if check.get("ok") is False:
-                reasons.append(str(check["name"]))
-    for gate in ("parametric_duplicate_audit", "dimension_precision_audit"):
-        if report.get(gate, {}).get("release_allowed") is False:
-            reasons.append(gate)
-    if audit.get("all_required_roles_pass") is False:
-        reasons.append("关键尺寸角色审计未通过")
+    reasons = build_audit_summary(report)["failure_reasons"]
     message = "完整 DXF 校验未通过，正式图纸未输出。"
     return message + ("\n" + "\n".join(reasons) if reasons else "")
 
@@ -69,6 +353,8 @@ def write_validation_report_json(
     release_inspection_dxf: str | Path | None = None,
     input_rule: dict[str, Any] | None = None,
     dimension_definition_point_audit: dict[str, Any] | None = None,
+    *,
+    release_doc: Any | None = None,
 ) -> dict[str, Any]:
     report = build_validation_report_payload(
         profile,
@@ -80,6 +366,7 @@ def write_validation_report_json(
         release_inspection_dxf=release_inspection_dxf,
         input_rule=input_rule,
         dimension_definition_point_audit=dimension_definition_point_audit,
+        release_doc=release_doc,
     )
     path = Path(report_path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -97,6 +384,8 @@ def build_validation_report_payload(
     release_inspection_dxf: str | Path | None = None,
     input_rule: dict[str, Any] | None = None,
     dimension_definition_point_audit: dict[str, Any] | None = None,
+    *,
+    release_doc: Any | None = None,
 ) -> dict[str, Any]:
     guide = profile.guide_spec
     side = build_side_view_geometry(
@@ -105,13 +394,23 @@ def build_validation_report_payload(
         layout=machine.side_layout,
     )  # type: ignore[arg-type]
     inspection_path = Path(release_inspection_dxf or release_dxf)
-    if inspection_path.exists():
-        release_inspection = inspect_release_dxf(profile, machine, inspection_path)
-        duplicate_entity_audit = build_parametric_duplicate_audit(
-            inspection_path
+    doc_for_audit = release_doc
+    if doc_for_audit is None and inspection_path.exists():
+        import ezdxf
+
+        doc_for_audit = ezdxf.readfile(inspection_path)
+    if doc_for_audit is not None:
+        release_inspection = inspect_release_doc(
+            profile,
+            machine,
+            doc_for_audit,
+            dxf_path=inspection_path,
         )
-        dimension_precision_audit = build_dimension_precision_file_audit(
-            inspection_path
+        duplicate_entity_audit = build_modelspace_parametric_duplicate_audit(
+            doc_for_audit.modelspace()
+        )
+        dimension_precision_audit = build_dimension_precision_audit(
+            doc_for_audit.modelspace()
         )
     else:
         release_inspection = {
@@ -561,6 +860,7 @@ def _r_form_payload(profile: TileSection | BlockGuideSection) -> dict[str, Any] 
         "guide_thickness_reference": (
             "narrowest_gap_between_arc_apex_and_opposing_plane"
             if block_to_tile
+            and profile.arc_side == "lower"
             and profile.arc_center_side == "lower"
             and spec.R_inner_finished - spec.R_outer_finished
             > LARGE_INNER_RADIUS_DIFFERENCE_THRESHOLD

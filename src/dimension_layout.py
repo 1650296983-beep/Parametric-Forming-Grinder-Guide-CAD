@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan2, degrees, ceil
+from math import atan2, degrees, ceil, hypot
 from typing import Any
 
 from ezdxf.math import Vec3
@@ -111,28 +111,60 @@ def _movement_axis(dimension: Any) -> str | None:
     return "x" if 45.0 < angle < 135.0 else "y"
 
 
+def _collect_dimension_text(doc: Any, dimension: Any) -> DimensionText | None:
+    bounds = _text_bounds(doc, dimension)
+    if bounds is None:
+        return None
+    try:
+        measurement = float(dimension.get_measurement())
+    except Exception:
+        measurement = None
+    axis = _movement_axis(dimension)
+    return DimensionText(
+        handle=str(dimension.dxf.handle),
+        measurement=measurement,
+        text=_dimension_text(doc, dimension),
+        bounds=bounds,
+        axis=axis,
+        movable=axis is not None,
+    )
+
+
 def collect_dimension_texts(doc: Any) -> list[DimensionText]:
     items = []
     for dimension in doc.modelspace().query("DIMENSION"):
-        bounds = _text_bounds(doc, dimension)
-        if bounds is None:
-            continue
-        try:
-            measurement = float(dimension.get_measurement())
-        except Exception:
-            measurement = None
-        axis = _movement_axis(dimension)
-        items.append(
-            DimensionText(
-                handle=str(dimension.dxf.handle),
-                measurement=measurement,
-                text=_dimension_text(doc, dimension),
-                bounds=bounds,
-                axis=axis,
-                movable=axis is not None,
-            )
-        )
+        item = _collect_dimension_text(doc, dimension)
+        if item is not None:
+            items.append(item)
     return items
+
+
+def _overlap_pairs(
+    items: list[DimensionText],
+    margin: float,
+) -> list[tuple[DimensionText, DimensionText]]:
+    pairs: list[tuple[DimensionText, DimensionText]] = []
+    for index, first in enumerate(items):
+        for second in items[index + 1 :]:
+            if _overlaps(first.bounds, second.bounds, margin):
+                pairs.append((first, second))
+    return pairs
+
+
+def _format_overlaps(
+    pairs: list[tuple[DimensionText, DimensionText]],
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "first_handle": first.handle,
+            "first_text": first.text,
+            "first_measurement": first.measurement,
+            "second_handle": second.handle,
+            "second_text": second.text,
+            "second_measurement": second.measurement,
+        }
+        for first, second in pairs
+    ]
 
 
 def _overlaps(
@@ -154,22 +186,7 @@ def find_dimension_text_overlaps(
     margin: float = TEXT_OVERLAP_MARGIN,
 ) -> list[dict[str, Any]]:
     items = collect_dimension_texts(doc)
-    overlaps = []
-    for index, first in enumerate(items):
-        for second in items[index + 1 :]:
-            if not _overlaps(first.bounds, second.bounds, margin):
-                continue
-            overlaps.append(
-                {
-                    "first_handle": first.handle,
-                    "first_text": first.text,
-                    "first_measurement": first.measurement,
-                    "second_handle": second.handle,
-                    "second_text": second.text,
-                    "second_measurement": second.measurement,
-                }
-            )
-    return overlaps
+    return _format_overlaps(_overlap_pairs(items, margin))
 
 
 def _shift_toward(
@@ -268,11 +285,19 @@ def _restore_texts(doc: Any, dimension: Any, payload: list[tuple[str, str]]) -> 
             entity.text = text
 
 
-def _translate_dimension(doc: Any, handle: str, delta: float, axis: str) -> bool:
-    dimension = doc.modelspace().query(f'DIMENSION[handle=="{handle}"]')
-    if not dimension:
-        return False
-    dimension = dimension[0]
+def _translate_dimension(
+    doc: Any,
+    handle: str,
+    delta: float,
+    axis: str,
+    *,
+    dimension: Any | None = None,
+) -> bool:
+    if dimension is None:
+        matched = doc.modelspace().query(f'DIMENSION[handle=="{handle}"]')
+        if not matched:
+            return False
+        dimension = matched[0]
     if axis == "radial_y":
         return _translate_radial_dimension_text(doc, dimension, delta)
     if not dimension.dxf.hasattr("defpoint"):
@@ -305,24 +330,97 @@ def _translate_dimension(doc: Any, handle: str, delta: float, axis: str) -> bool
     return True
 
 
+def _point_near(point: Any, anchors: list[tuple[float, float]], tol: float = 0.02) -> bool:
+    px, py = float(point.x), float(point.y)
+    return any(hypot(px - ax, py - ay) <= tol for ax, ay in anchors)
+
+
 def _translate_radial_dimension_text(
     doc: Any,
     dimension: Any,
     delta: float,
 ) -> bool:
+    """Shift radial/diameter text and realign external leader end without moving defpoints."""
     if not dimension.dxf.hasattr("text_midpoint"):
         return False
     name = dimension.dxf.get("geometry")
     if not name or name not in doc.blocks:
         return False
+    center_anchor: tuple[float, float] | None = None
+    target_anchor: tuple[float, float] | None = None
+    if dimension.dxf.hasattr("defpoint"):
+        pt = dimension.dxf.defpoint
+        center_anchor = (float(pt.x), float(pt.y))
+    if dimension.dxf.hasattr("defpoint4"):
+        pt = dimension.dxf.defpoint4
+        target_anchor = (float(pt.x), float(pt.y))
+    center_anchors = [center_anchor] if center_anchor is not None else []
+    target_anchors = [target_anchor] if target_anchor is not None else []
     midpoint = dimension.dxf.text_midpoint
     dimension.dxf.text_midpoint = Vec3(midpoint.x, midpoint.y + delta, midpoint.z)
     moved = False
-    for entity in doc.blocks[name]:
+    block = doc.blocks[name]
+    leader_target: tuple[float, float] | None = None
+    leader_free_end: tuple[float, float] | None = None
+    for entity in block:
         if entity.dxftype() in {"TEXT", "MTEXT"} and entity.dxf.hasattr("insert"):
             insert = entity.dxf.insert
             entity.dxf.insert = Vec3(insert.x, insert.y + delta, insert.z)
             moved = True
+        elif entity.dxftype() == "LINE":
+            start = entity.dxf.start
+            end = entity.dxf.end
+            start_at_center = _point_near(start, center_anchors)
+            end_at_center = _point_near(end, center_anchors)
+            if start_at_center or end_at_center:
+                # Internal radius bar from arc center toward arrow base: leave pinned
+                # to avoid detaching it from the arrowhead on defpoint4.
+                continue
+            start_at_target = _point_near(start, target_anchors, tol=0.05)
+            end_at_target = _point_near(end, target_anchors, tol=0.05)
+            if start_at_target and not end_at_target:
+                new_end = Vec3(end.x, end.y + delta, end.z)
+                entity.dxf.end = new_end
+                leader_target = (float(start.x), float(start.y))
+                leader_free_end = (float(new_end.x), float(new_end.y))
+            elif end_at_target and not start_at_target:
+                new_start = Vec3(start.x, start.y + delta, start.z)
+                entity.dxf.start = new_start
+                leader_target = (float(end.x), float(end.y))
+                leader_free_end = (float(new_start.x), float(new_start.y))
+            elif not start_at_target and not end_at_target:
+                # Free text-landing shelf line: translate with the text.
+                entity.dxf.start = Vec3(start.x, start.y + delta, start.z)
+                entity.dxf.end = Vec3(end.x, end.y + delta, end.z)
+    if leader_target is not None and leader_free_end is not None:
+        dx = leader_free_end[0] - leader_target[0]
+        dy = leader_free_end[1] - leader_target[1]
+        length = hypot(dx, dy)
+        if length > 1e-9:
+            ux = dx / length
+            uy = dy / length
+            for entity in block:
+                if entity.dxftype() != "SOLID":
+                    continue
+                vtx0 = entity.dxf.vtx0
+                if hypot(float(vtx0.x) - leader_target[0], float(vtx0.y) - leader_target[1]) > 0.05:
+                    continue
+                vtx1 = entity.dxf.vtx1
+                vtx2 = entity.dxf.vtx2
+                arrow_len = max(
+                    hypot(float(vtx1.x) - leader_target[0], float(vtx1.y) - leader_target[1]),
+                    hypot(float(vtx2.x) - leader_target[0], float(vtx2.y) - leader_target[1]),
+                    1.0,
+                )
+                half_w = arrow_len / 6.0
+                base_x = leader_target[0] + ux * arrow_len
+                base_y = leader_target[1] + uy * arrow_len
+                px = -uy * half_w
+                py = ux * half_w
+                entity.dxf.vtx0 = (leader_target[0], leader_target[1], float(vtx0.z))
+                entity.dxf.vtx1 = (base_x + px, base_y + py, float(vtx1.z))
+                entity.dxf.vtx2 = (base_x - px, base_y - py, float(vtx2.z))
+                entity.dxf.vtx3 = (base_x - px, base_y - py, float(vtx2.z))
     return moved
 
 
@@ -353,26 +451,53 @@ def resolve_dimension_text_overlaps(
     own direction.  Their extension points are left untouched, so measurements
     and definition-point binding stay valid; only the annotation offset moves.
     """
-    initial = find_dimension_text_overlaps(doc, margin)
-    initial_count = len(initial)
+    dim_by_handle: dict[str, Any] = {}
+    items: list[DimensionText] = []
+    index_by_handle: dict[str, int] = {}
+    for dimension in doc.modelspace().query("DIMENSION"):
+        handle = str(dimension.dxf.handle)
+        dim_by_handle[handle] = dimension
+        item = _collect_dimension_text(doc, dimension)
+        if item is not None:
+            index_by_handle[handle] = len(items)
+            items.append(item)
+
+    overlaps = _overlap_pairs(items, margin)
+    initial_count = len(overlaps)
+    if not overlaps:
+        return {
+            "margin": margin,
+            "initial_overlap_count": 0,
+            "moves": [],
+            "remaining_overlaps": [],
+            "release_allowed": True,
+        }
+
     moves = []
     for _ in range(max_moves):
-        items = collect_dimension_texts(doc)
-        by_handle = {item.handle: item for item in items}
-        overlaps = []
-        for index, first in enumerate(items):
-            for second in items[index + 1 :]:
-                if _overlaps(first.bounds, second.bounds, margin):
-                    overlaps.append((first, second))
         if not overlaps:
             break
         choice = _best_move(overlaps, items, margin)
         if choice is None:
             break
         item, delta = choice
-        if not _translate_dimension(doc, item.handle, delta, item.axis or "y"):
+        dimension = dim_by_handle.get(item.handle)
+        if not _translate_dimension(
+            doc,
+            item.handle,
+            delta,
+            item.axis or "y",
+            dimension=dimension,
+        ):
             break
-        updated = by_handle.get(item.handle)
+        refreshed = (
+            _collect_dimension_text(doc, dimension)
+            if dimension is not None
+            else None
+        )
+        idx = index_by_handle.get(item.handle)
+        if idx is not None and refreshed is not None:
+            items[idx] = refreshed
         moves.append(
             {
                 "handle": item.handle,
@@ -380,10 +505,11 @@ def resolve_dimension_text_overlaps(
                 "axis": item.axis,
                 "delta": round(delta, 6),
                 "before": list(item.bounds),
-                "after": list(updated.shifted(delta)) if updated else None,
+                "after": list(refreshed.bounds) if refreshed else list(item.shifted(delta)),
             }
         )
-    remaining = find_dimension_text_overlaps(doc, margin)
+        overlaps = _overlap_pairs(items, margin)
+    remaining = _format_overlaps(overlaps)
     return {
         "margin": margin,
         "initial_overlap_count": initial_count,

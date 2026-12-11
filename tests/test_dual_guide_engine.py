@@ -421,7 +421,7 @@ def test_dual_guide_engine_down_up_up_supports_same_r_tile(tmp_path):
     assert report["bottom_radius"] == pytest.approx(30.0)
     assert report["top_radius"] == pytest.approx(30.0)
     assert measurements["17.43±0.01"] == pytest.approx([17.43, 17.43])
-    assert measurements["R30.00"] == pytest.approx([30.0, 30.0])
+    assert measurements["R30.00"] == pytest.approx([30.0, 30.0, 30.0, 30.0])
     assert _param_slot_arc_count(release_doc, 30.0) == 6
     assert _param_slot_arc_count(release_doc, 23.57) == 0
     assert not _legacy_substrings_in_dimension_blocks(

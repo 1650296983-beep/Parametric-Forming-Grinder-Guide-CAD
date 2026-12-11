@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from .block_geometry import BlockGuideSection
 from .cavity_projection import derive_cavity_projection_profile, horizontal_arc_gap
 from .geometry import TileSection
+from .global_rules import DEFAULT_WHEEL_RADIUS
 from .machine_config import MachineConfig
 from .side_view import SideViewGeometry, build_side_view_geometry
 from .side_view_config import DEFAULT_SIDE_VIEW_TEMPLATE, SideViewTemplateConfig
@@ -163,10 +164,18 @@ def write_side_view_report(
     path: str | Path,
     dxf_path: str | Path | None = None,
     output_mode: str = "debug",
+    *,
+    wheel_radius: float | None = None,
 ) -> Path:
     report_path = Path(path)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    geometry = build_side_view_geometry(tile_section)
+    expected_wheel_radius = (
+        DEFAULT_WHEEL_RADIUS if wheel_radius is None else float(wheel_radius)
+    )
+    geometry = build_side_view_geometry(
+        tile_section,
+        template=SideViewTemplateConfig(wheel_radius=expected_wheel_radius),
+    )
     spec = tile_section.finished_spec
     guide = tile_section.guide_spec
     release_hides_debug = True
@@ -197,9 +206,10 @@ def write_side_view_report(
     if dxf_path is not None:
         try:
             import ezdxf
+            from .dxf_writer import load_cached_template_readonly
 
             doc = ezdxf.readfile(dxf_path)
-            template_doc = ezdxf.readfile(DEFAULT_SIDE_VIEW_TEMPLATE)
+            template_doc = load_cached_template_readonly(DEFAULT_SIDE_VIEW_TEMPLATE)
             layers = {entity.dxf.layer for entity in doc.modelspace()}
             release_hides_debug = output_mode != "release" or SIDE_DEBUG_LAYER not in layers
             release_hides_formula_text = output_mode != "release" or not _formula_texts_present(doc)
@@ -208,7 +218,10 @@ def write_side_view_report(
                 and SIDE_TEMPLATE_LAYER in layers
                 and SIDE_DIMENSION_LAYER in layers
             )
-            labels = _side_dimension_labels(doc)
+            labels = _side_dimension_labels(
+                doc,
+                wheel_radius=geometry.template.wheel_radius,
+            )
             dimension_texts_present = (
                 f"{geometry.derived.side_projected_slot_height:.2f}" in labels
                 and f"{geometry.derived.side_clearance_height:.2f}" in labels
@@ -219,8 +232,16 @@ def write_side_view_report(
                 target_counts.get(entity_type, 0) >= template_counts.get(entity_type, 0)
                 for entity_type in ("LINE", "ARC", "LWPOLYLINE")
             )
-            template_r80_count = _r80_arc_count(template_doc, template_layers=None)
-            target_r80_count = _r80_arc_count(doc, template_layers={SIDE_TEMPLATE_LAYER})
+            template_r80_count = _r80_arc_count(
+                template_doc,
+                template_layers=None,
+                radius=DEFAULT_WHEEL_RADIUS,
+            )
+            target_r80_count = _r80_arc_count(
+                doc,
+                template_layers={SIDE_TEMPLATE_LAYER},
+                radius=geometry.template.wheel_radius,
+            )
             r80_count_matches_template = target_r80_count == template_r80_count
             cavity_lines_avoid_wheel_arcs = not _has_cavity_line_crossing_wheel_arc(doc, geometry.template.wheel_radius)
             projected_consistency = measure_side_projected_slot_consistency(doc, geometry)
@@ -311,7 +332,7 @@ def write_side_view_report(
         "checks:",
         f"  projected_height_formula: {'PASS' if _projected_formula_ok(geometry) else 'FAIL'}",
         f"  clearance_height_formula: {'PASS' if _clearance_formula_ok(geometry) else 'FAIL'}",
-        f"  R80_unchanged: {'PASS' if geometry.template.wheel_radius == 80.0 else 'FAIL'}",
+        f"  R80_unchanged: {'PASS' if abs(geometry.template.wheel_radius - expected_wheel_radius) <= 1e-6 else 'FAIL'}",
         (
             "  R80_arc_count_matches_template: "
             f"{'PASS' if r80_count_matches_template else 'FAIL'} "
@@ -506,19 +527,26 @@ def _target_side_fixed_entity_counts(doc) -> dict[str, int]:
     return counts
 
 
-def _r80_arc_count(doc, template_layers: set[str] | None) -> int:
+def _r80_arc_count(
+    doc,
+    template_layers: set[str] | None,
+    radius: float = DEFAULT_WHEEL_RADIUS,
+) -> int:
     count = 0
     for entity in doc.modelspace():
         if entity.dxftype() != "ARC":
             continue
         if template_layers is not None and entity.dxf.layer not in template_layers:
             continue
-        if abs(entity.dxf.radius - 80.0) < 1e-6:
+        if abs(float(entity.dxf.radius) - radius) < 1e-6:
             count += 1
     return count
 
 
-def _side_dimension_labels(doc) -> set[str]:
+def _side_dimension_labels(
+    doc,
+    wheel_radius: float = DEFAULT_WHEEL_RADIUS,
+) -> set[str]:
     labels: set[str] = set()
     for entity in doc.modelspace():
         if entity.dxf.layer != SIDE_DIMENSION_LAYER:
@@ -533,8 +561,9 @@ def _side_dimension_labels(doc) -> set[str]:
             labels.add(f"{measurement:.0f}")
             labels.add(f"{measurement:.1f}")
             labels.add(f"{measurement:.2f}")
-            if abs(measurement - 80.0) < 1e-6:
-                labels.add("R80")
+            if abs(measurement - wheel_radius) < 1e-6:
+                labels.add(f"R{wheel_radius:g}")
+                labels.add(f"R{wheel_radius:.2f}")
         elif entity.dxftype() == "TEXT":
             labels.add(entity.dxf.text)
         elif entity.dxftype() == "MTEXT":

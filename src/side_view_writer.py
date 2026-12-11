@@ -268,9 +268,9 @@ def _copy_side_template_entities(
 ) -> None:
     if not template_path.exists():
         raise FileNotFoundError(f"Side view template not found: {template_path}")
-    import ezdxf
+    from .dxf_writer import load_cached_template_readonly
 
-    source_doc = ezdxf.readfile(template_path)
+    source_doc = load_cached_template_readonly(template_path)
     for entity in source_doc.modelspace():
         if not _is_copyable_side_template_entity(entity):
             continue
@@ -490,9 +490,12 @@ def _update_bed_618_r80_top_connectors(entity, geometry: SideViewGeometry) -> No
     layout = geometry.layout
     if abs(entity.dxf.start.y - layout.upper_y) > 1e-3:
         return
-    radius = geometry.template.wheel_radius
     old_center_y = _old_bed_618_r80_center_y(geometry)
-    old_half = _upper_left_r80_top_half_chord_from_center_y(radius, layout.upper_y, old_center_y)
+    old_half = _upper_left_r80_top_half_chord_from_center_y(
+        DEFAULT_WHEEL_RADIUS,
+        layout.upper_y,
+        old_center_y,
+    )
     new_half = _upper_left_r80_top_half_chord(geometry)
     replacements = (
         (layout.center_a_x - old_half, layout.center_a_x - new_half),
@@ -966,12 +969,12 @@ def _update_upper_left_r80_top_connectors(entity, geometry: SideViewGeometry) ->
     for center_x in (layout.center_a_x, layout.center_b_x):
         old_center_y = _old_r80_center_y_for_layout(geometry)
         old_left = center_x - _upper_left_r80_top_half_chord_from_center_y(
-            geometry.template.wheel_radius,
+            DEFAULT_WHEEL_RADIUS,
             layout.upper_y,
             old_center_y,
         )
         old_right = center_x + _upper_left_r80_top_half_chord_from_center_y(
-            geometry.template.wheel_radius,
+            DEFAULT_WHEEL_RADIUS,
             layout.upper_y,
             old_center_y,
         )
@@ -1026,7 +1029,10 @@ def _update_derived_dimension(entity, geometry: SideViewGeometry, side_style: st
         return _bind_double_head_up_down_wheel_dimension(entity, geometry)
     if (
         side_style == "triple_single_down_up"
-        and abs(measurement - geometry.template.wheel_radius) < 0.05
+        and (
+            abs(measurement - DEFAULT_WHEEL_RADIUS) < 0.05
+            or abs(measurement - geometry.template.wheel_radius) < 0.05
+        )
         and entity.dxf.hasattr("defpoint")
         and entity.dxf.hasattr("defpoint4")
     ):
@@ -1222,7 +1228,7 @@ def _old_r80_center_y_for_layout(geometry: SideViewGeometry) -> float:
 
 
 def _old_bed_618_r80_center_y(geometry: SideViewGeometry) -> float:
-    return geometry.layout.upper_y - 5.1 + geometry.template.wheel_radius
+    return geometry.layout.upper_y - 5.1 + DEFAULT_WHEEL_RADIUS
 
 
 def _upper_left_r80_top_half_chord(geometry: SideViewGeometry) -> float:
