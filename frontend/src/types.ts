@@ -1,5 +1,8 @@
 export type Shape = "tile" | "bread";
 export type PreformShape = "block" | "same_r_tile";
+export type FinishedShape = "tile_shape" | "bread_shape";
+export type PreGrindingShape = "rectangular_block" | "same_r_tile";
+export type ProductShape = FinishedShape | PreGrindingShape;
 
 export interface Machine {
   id: string;
@@ -26,8 +29,8 @@ export interface DesignInput {
   template_coordinate_system: string;
   finished_spec: string;
   pre_grinding_spec: string;
-  product_shape_after: "tile_shape" | "bread_shape";
-  product_shape_before: "rectangular_block" | "same_r_tile";
+  product_shape_after: FinishedShape;
+  product_shape_before: PreGrindingShape;
   /**
    * Compatibility-only metadata. The Web form intentionally does not send it:
    * the tolerances embedded in pre_grinding_spec are the single source of truth.
@@ -40,8 +43,26 @@ export interface DesignInput {
   wheel_radius: number;
 }
 
+export interface DerivedParameters {
+  slot_width: number;
+  slot_width_tolerance: number;
+  slot_width_raw: number;
+  guide_thickness: number;
+  thickness_clearance_mid: number;
+  center_opening: number;
+  relief_label: string;
+  relief_count?: number;
+  outer_width: number;
+  outer_height: number;
+  opening_max: number;
+  relief_diameter: number;
+  relief_radius: number;
+  center_transition_radius: number;
+  center_transition_count: number;
+}
+
 export interface ValidationResult {
-  scene: DrawingScene;
+  scene: DrawingScene | null;
   parsed?: Record<string, Record<string, unknown>>;
   machine: Machine;
   decision: {
@@ -60,22 +81,7 @@ export interface ValidationResult {
       wheel_radius: number;
     };
   };
-  derived: {
-    slot_width: number;
-    slot_width_tolerance: number;
-    slot_width_raw: number;
-    guide_thickness: number;
-    thickness_clearance_mid: number;
-    center_opening: number;
-    relief_label: string;
-    outer_width: number;
-    outer_height: number;
-    opening_max: number;
-    relief_diameter: number;
-    relief_radius: number;
-    center_transition_radius: number;
-    center_transition_count: number;
-  };
+  derived: DerivedParameters;
   message: string;
 }
 
@@ -86,6 +92,35 @@ export interface GeneratedFile {
   task_id?: string;
   relative_path?: string;
   can_open?: boolean;
+}
+
+export interface AuditSummary {
+  release_allowed: boolean;
+  contour_closed?: boolean | null;
+  layers_clean?: boolean | null;
+  dimensions_bound?: boolean | null;
+  dimension_total?: number | null;
+  dimension_failed?: number | null;
+  max_point_error_mm?: number | null;
+  failure_reasons?: string[];
+}
+
+export interface DwgExportStatus {
+  format?: string;
+  dwg_version?: string;
+  generated: boolean;
+  converter_available: boolean;
+  error: string | null;
+  source_modelspace_entity_count?: number;
+  dwg_modelspace_entity_count?: number;
+  modelspace_entity_count_matches?: boolean;
+  release_dxf_version?: string;
+  conversion_dxf_version?: string;
+  release_modelspace_entity_count?: number;
+  legacy_dxf_compatibility_mode?: boolean;
+  expanded_proxy_graphic_entity_count?: number;
+  autocad_version?: string | null;
+  core_console_path?: string | null;
 }
 
 export interface UserSession {
@@ -124,6 +159,15 @@ export interface GenerationResult {
   release_allowed?: boolean;
   preview?: GeneratedFile | null;
   files?: Record<string, GeneratedFile>;
+  audit_summary?: AuditSummary | null;
+  dwg_export?: DwgExportStatus | null;
+}
+
+export interface CancelTaskResult {
+  task_id: string;
+  status: string;
+  cancelled?: boolean;
+  message?: string;
 }
 
 export type TaskStatus = "running" | "passed" | "failed";
@@ -182,6 +226,37 @@ export interface TaskDetail extends TaskSummary {
     dimension_points_passed: boolean;
     workflow: string[];
   };
+  audit_summary?: AuditSummary | null;
+  dwg_export?: DwgExportStatus | null;
+  scene?: DrawingScene | null;
+}
+
+export interface DrawingPoint2D {
+  x: number;
+  y: number;
+}
+
+export type DrawingPrimitiveGroup =
+  | "outline"
+  | "cavity"
+  | "dimensions"
+  | "center";
+
+export interface DrawingPrimitiveMeta {
+  layer?: string;
+  entity_type?: string;
+  handle?: string;
+  dim_handle?: string;
+  role?: string | null;
+  measurement?: number | null;
+  display_text?: string | null;
+  defpoints?: DrawingPoint2D[];
+  audit_ok?: boolean | null;
+  point_error?: number | null;
+  radius?: number | null;
+  center?: DrawingPoint2D | null;
+  cx?: number | null;
+  cy?: number | null;
 }
 
 export interface DrawingScene {
@@ -190,29 +265,33 @@ export interface DrawingScene {
   coordinate_system: "svg_y_down";
   views: DrawingView[];
 }
+
 export interface DrawingView {
   id: string;
   label: string;
   bounds: [number, number, number, number];
   primitives: DrawingPrimitive[];
 }
+
 export type DrawingPrimitive = {
   id: string;
-  group: "outline" | "cavity" | "dimensions" | "center";
+  group: DrawingPrimitiveGroup;
   color: string;
   dash?: boolean;
-} & (
-  | { kind: "polyline"; points: [number, number][] }
-  | {
-      kind: "text";
-      position: [number, number];
-      text: string;
-      height: number;
-      rotation?: number;
-      anchor?: "start" | "middle" | "end";
-      baseline?: "alphabetic" | "central" | "hanging";
-    }
-);
+} & DrawingPrimitiveMeta &
+  (
+    | { kind: "polyline"; points: [number, number][] }
+    | {
+        kind: "text";
+        position: [number, number];
+        text: string;
+        height: number;
+        rotation?: number;
+        anchor?: "start" | "middle" | "end";
+        baseline?: "alphabetic" | "central" | "hanging";
+      }
+  );
+
 export type GenerationStage =
   | "queued"
   | "preparing"
@@ -223,13 +302,16 @@ export type GenerationStage =
   | "preview"
   | "validation"
   | "promotion"
+  | "dwg_export"
   | "complete";
+
 export interface ProgressEvent {
   stage: GenerationStage;
   status: "running" | "completed" | "failed";
   at: string;
   message: string;
 }
+
 export interface GenerationProgress {
   task_id: string;
   status: "running" | "passed" | "failed";

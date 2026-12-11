@@ -4,12 +4,22 @@ export type SpecShape =
   | "tile_shape"
   | "rectangular_block"
   | "same_r_tile";
+export type ProductShape = SpecShape;
+
+export interface ParsedTolerance {
+  upper: number;
+  lower: number;
+  symmetric: boolean;
+  formatted: string;
+  canonical: string;
+}
 
 export interface SpecToken {
   label: string;
   raw: string;
   value: number | null;
   tolerance: string | null;
+  toleranceBounds?: { upper: number; lower: number } | null;
   radius: boolean;
 }
 
@@ -17,29 +27,45 @@ export interface SpecPreview {
   normalized: string;
   tokens: SpecToken[];
   error: string | null;
+  errors: string[];
   warning: string | null;
+  warnings: string[];
+  suggestedShape?: ProductShape;
+  suggestedShapeLabel?: string;
 }
 
+const SHAPE_LABELS: Record<SpecShape, string> = {
+  bread_shape: "馒头型（单 R）",
+  tile_shape: "瓦型（双 R）",
+  rectangular_block: "方块",
+  same_r_tile: "同 R 瓦型",
+};
+
 const LABELS: Record<string, string[]> = {
-  "finished:bread_shape": ["R", "宽度", "长度", "厚度"],
+  "finished:bread_shape": ["R", "长度", "宽度", "厚度"],
   "finished:tile_shape": ["R 外", "R 内", "弦宽", "长度", "厚度"],
   "preform:rectangular_block": ["长度", "宽度", "厚度"],
   "preform:same_r_tile": ["R", "R", "弦宽", "长度", "厚度"],
 };
 
 const EXAMPLES: Record<string, string> = {
-  "finished:bread_shape": "R9.6*8.6*42.6*2.1",
+  "finished:bread_shape": "R9.6*42.6*8.6*2.1",
   "finished:tile_shape": "R30*R28*17.4*23.5*3.95",
   "preform:rectangular_block": "42.6*8.6(-0.07/-0.09)*2.1(+0.01/-0.01)",
   "preform:same_r_tile": "R30*R30*17.4(+0.02/-0.02)*23.5*3.95(+0.01/-0.01)",
 };
 
 const HINTS: Record<string, string> = {
-  "finished:bread_shape": "R * 宽度 * 长度 * 厚度",
+  "finished:bread_shape": "R * 长度 * 宽度 * 厚度",
   "finished:tile_shape": "R 外 * R 内 * 弦宽 * 长度 * 厚度",
   "preform:rectangular_block": "长度 * 宽度(上公差/下公差) * 厚度(上公差/下公差)",
   "preform:same_r_tile":
     "R * R * 弦宽(上公差/下公差) * 长度 * 厚度(上公差/下公差)",
+};
+
+const REQUIRED_TOLERANCE_INDEX: Record<string, number> = {
+  "preform:rectangular_block": 1,
+  "preform:same_r_tile": 2,
 };
 
 const FULLWIDTH_FROM = 0xff01;
@@ -51,6 +77,10 @@ const MULTIPLY = /[×✕✖✱∗＊]/g;
 const SPACES = /[\s 　]+/g;
 
 const key = (kind: SpecKind, shape: SpecShape) => `${kind}:${shape}`;
+
+export function shapeLabel(shape: SpecShape): string {
+  return SHAPE_LABELS[shape] ?? shape;
+}
 
 export function normalizeSpec(input: string): string {
   let value = "";
@@ -68,7 +98,19 @@ export function normalizeSpec(input: string): string {
     .replace(/[xX]/g, "*")
     .replace(/[rｒ]/g, "R")
     .replace(SPACES, "")
+    .replace(/\((?:\+-|-\+)(\d+(?:\.\d+)?)\)/g, "(±$1)")
     .replace(/±/g, "±");
+}
+
+/**
+ * Expand symmetric tolerance shorthand `(±t)` / `(+-t)` into explicit `(+t/-t)`
+ * so backend parsers and filename formatters receive canonical upper/lower pairs.
+ */
+export function expandSymmetricTolerances(input: string): string {
+  return normalizeSpec(input).replace(
+    /\((?:±|\+-|-\+)(\d+(?:\.\d+)?)\)/g,
+    "(+$1/-$1)",
+  );
 }
 
 export function expectedTokenLabels(
@@ -104,17 +146,105 @@ export function splitTopLevel(value: string): string[] {
   return parts;
 }
 
-function formatTolerance(raw: string): string | null {
-  const compact = raw.replace(/\s/g, "");
+export function parseTolerance(raw: string): ParsedTolerance | null {
+  const compact = normalizeSpec(raw);
   if (!compact) return null;
-  if (compact.startsWith("±")) {
-    return /^±\d+(?:\.\d+)?$/.test(compact) ? compact : null;
+
+  const symmetricMatch = compact.match(/^(?:±|\+-|-\+)(\d+(?:\.\d+)?)$/);
+  if (symmetricMatch) {
+    const magnitude = Number(symmetricMatch[1]);
+    if (!Number.isFinite(magnitude)) return null;
+    const rawMag = symmetricMatch[1];
+    return {
+      upper: magnitude,
+      lower: magnitude === 0 ? 0 : -magnitude,
+      symmetric: true,
+      formatted: `±${rawMag}`,
+      canonical: `+${rawMag}/-${rawMag}`,
+    };
   }
-  const match = compact.match(
+
+  const pairMatch = compact.match(
     /^([+-]?\d+(?:\.\d+)?)\/([+-]?\d+(?:\.\d+)?)$/,
   );
-  if (!match) return null;
-  return `${match[1]} / ${match[2]}`;
+  if (!pairMatch) return null;
+  const upper = Number(pairMatch[1]);
+  const lower = Number(pairMatch[2]);
+  if (!Number.isFinite(upper) || !Number.isFinite(lower)) return null;
+  return {
+    upper,
+    lower,
+    symmetric: false,
+    formatted: `${pairMatch[1]} / ${pairMatch[2]}`,
+    canonical: `${pairMatch[1]}/${pairMatch[2]}`,
+  };
+}
+
+export function validateToleranceBounds(
+  nominal: number,
+  tolerance: Pick<ParsedTolerance, "upper" | "lower">,
+  label: string,
+): string | null {
+  if (tolerance.upper < tolerance.lower) {
+    return `${label}的上公差（${tolerance.upper}）不能小于下公差（${tolerance.lower}）。`;
+  }
+  if (Number.isFinite(nominal) && nominal > 0 && nominal + tolerance.lower <= 0) {
+    return `${label}的下限尺寸必须大于 0。`;
+  }
+  return null;
+}
+
+function detectSuggestedShape(
+  kind: SpecKind,
+  shape: SpecShape,
+  parts: string[],
+): { shape: ProductShape; error: string } | null {
+  if (
+    kind === "finished" &&
+    shape === "bread_shape" &&
+    parts.length === 5 &&
+    parts.slice(0, 2).every((part) => /^R\d/i.test(part))
+  ) {
+    return {
+      shape: "tile_shape",
+      error: "双 R 规格请选择“瓦型（双 R）”。",
+    };
+  }
+  if (
+    kind === "finished" &&
+    shape === "tile_shape" &&
+    parts.length === 4 &&
+    /^R\d/i.test(parts[0] ?? "") &&
+    !/^R\d/i.test(parts[1] ?? "")
+  ) {
+    return {
+      shape: "bread_shape",
+      error: "单 R 四段规格请选择“馒头型（单 R）”。",
+    };
+  }
+  if (
+    kind === "preform" &&
+    shape === "rectangular_block" &&
+    parts.length === 5 &&
+    parts.slice(0, 2).every((part) => /^R\d/i.test(part))
+  ) {
+    return {
+      shape: "same_r_tile",
+      error: "双 R 磨前规格请选择“同 R 瓦型”。",
+    };
+  }
+  if (
+    kind === "preform" &&
+    shape === "same_r_tile" &&
+    parts.length === 3 &&
+    parts.every((part) => !/^R/i.test(part))
+  ) {
+    return {
+      shape: "rectangular_block",
+      error: "三段无 R 磨前规格请选择“方块”。",
+    };
+  }
+  return null;
 }
 
 export function parseSpec(
@@ -124,16 +254,26 @@ export function parseSpec(
 ): SpecPreview {
   const normalized = normalizeSpec(input);
   if (!normalized) {
-    return { normalized, tokens: [], error: null, warning: null };
+    return {
+      normalized,
+      tokens: [],
+      error: null,
+      errors: [],
+      warning: null,
+      warnings: [],
+    };
   }
 
   const invalid = normalized.match(/[^0-9R*().+\-/±]/);
   if (invalid) {
+    const error = `包含不支持的字符“${invalid[0]}”。`;
     return {
       normalized,
       tokens: [],
-      error: `包含不支持的字符“${invalid[0]}”。`,
+      error,
+      errors: [error],
       warning: null,
+      warnings: [],
     };
   }
 
@@ -144,78 +284,157 @@ export function parseSpec(
     if (depth < 0) break;
   }
   if (depth !== 0) {
+    const error = "括号没有成对闭合。";
     return {
       normalized,
       tokens: [],
-      error: "括号没有成对闭合。",
+      error,
+      errors: [error],
       warning: null,
+      warnings: [],
     };
   }
 
   const parts = splitTopLevel(normalized);
   const labels = expectedTokenLabels(kind, shape);
   if (labels.length && parts.length !== labels.length) {
-    const doubleRadiusFinished =
-      kind === "finished" &&
-      shape === "bread_shape" &&
-      parts.length === 5 &&
-      parts.slice(0, 2).every((part) => /^R\d/i.test(part));
+    const suggestion = detectSuggestedShape(kind, shape, parts);
+    const error =
+      suggestion?.error ??
+      `当前形态需要 ${labels.length} 段，实际 ${parts.length} 段。`;
     return {
       normalized,
       tokens: [],
-      error: doubleRadiusFinished
-        ? "双 R 规格请选择“瓦型（双 R）”。"
-        : `当前形态需要 ${labels.length} 段，实际 ${parts.length} 段。`,
+      error,
+      errors: [error],
       warning: null,
+      warnings: [],
+      ...(suggestion
+        ? {
+            suggestedShape: suggestion.shape,
+            suggestedShapeLabel: shapeLabel(suggestion.shape),
+          }
+        : {}),
     };
   }
 
   const tokens: SpecToken[] = [];
+  const errors: string[] = [];
   const warnings: string[] = [];
+  const requiredTolIndex = REQUIRED_TOLERANCE_INDEX[key(kind, shape)];
+
   parts.forEach((part, index) => {
     const label = labels[index] ?? `第 ${index + 1} 段`;
-    const match = part.match(
-      /^(R)?(\d+(?:\.\d+)?)(?:\(([^()]*)\))?$/i,
-    );
-    if (!match) {
-      warnings.push(`${label}“${part}”无法解析。`);
+    if (!part) {
+      errors.push(`${label}不能为空。`);
       tokens.push({
         label,
         raw: part,
         value: null,
         tolerance: null,
-        radius: part.startsWith("R"),
+        toleranceBounds: null,
+        radius: label.startsWith("R"),
       });
       return;
     }
+
+    const match = part.match(
+      /^(R)?([+-]?\d+(?:\.\d+)?)(?:\(([^()]*)\))?$/i,
+    );
+    if (!match) {
+      errors.push(`${label}“${part}”无法解析。`);
+      tokens.push({
+        label,
+        raw: part,
+        value: null,
+        tolerance: null,
+        toleranceBounds: null,
+        radius: part.startsWith("R") || label.startsWith("R"),
+      });
+      return;
+    }
+
     const value = Number(match[2]);
-    if (!Number.isFinite(value) || value <= 0) {
-      warnings.push(`${label}必须是大于 0 的数值。`);
+    const validPositive = Number.isFinite(value) && value > 0;
+    if (!validPositive) {
+      errors.push(`${label}必须是大于 0 的数值。`);
     }
-    const tolerance = match[3] ? formatTolerance(match[3]) : null;
-    if (match[3] && !tolerance) {
-      warnings.push(`${label}的公差“${match[3]}”格式建议写成 +0.01/-0.01。`);
+
+    const expectsRadius = label.startsWith("R");
+    const hasRadiusPrefix = Boolean(match[1]);
+    if (expectsRadius && !hasRadiusPrefix) {
+      errors.push(`${label}必须以 R 开头，例如 R30。`);
+    } else if (!expectsRadius && hasRadiusPrefix) {
+      errors.push(`${label}不应包含 R 前缀。`);
     }
-    const radius = Boolean(match[1]) || label.startsWith("R");
-    if (label.startsWith("R") && !match[1]) {
-      warnings.push(`${label}建议以 R 开头。`);
+
+    const rawTolerance = match[3];
+    let parsedTolerance: ParsedTolerance | null = null;
+    if (rawTolerance !== undefined) {
+      parsedTolerance = parseTolerance(rawTolerance);
+      if (!parsedTolerance) {
+        errors.push(
+          `${label}的公差“${rawTolerance}”格式无效，请写成 +0.01/-0.01 或 ±0.01。`,
+        );
+      } else {
+        const boundsError = validateToleranceBounds(
+          value,
+          parsedTolerance,
+          label,
+        );
+        if (boundsError) {
+          errors.push(boundsError);
+        }
+        if (kind === "finished" && shape === "bread_shape") {
+          warnings.push("馒头型成品规格通常不带公差，公差请写在成型磨前规格中。");
+        }
+      }
+    } else if (requiredTolIndex === index) {
+      errors.push(
+        `${label}必须带上下公差，例如 ${
+          shape === "same_r_tile"
+            ? "17.4(+0.02/-0.02) 或 17.4(±0.02)"
+            : "8.6(-0.07/-0.09) 或 8.6(±0.01)"
+        }。`,
+      );
     }
+
     tokens.push({
       label,
       raw: part,
       value: Number.isFinite(value) ? value : null,
-      tolerance,
-      radius,
+      tolerance: parsedTolerance?.formatted ?? null,
+      toleranceBounds: parsedTolerance
+        ? { upper: parsedTolerance.upper, lower: parsedTolerance.lower }
+        : null,
+      radius: hasRadiusPrefix || expectsRadius,
     });
   });
+
+  if (
+    kind === "preform" &&
+    shape === "same_r_tile" &&
+    tokens.length >= 2 &&
+    tokens[0].value != null &&
+    tokens[1].value != null &&
+    tokens[0].value > 0 &&
+    tokens[1].value > 0 &&
+    Math.abs(tokens[0].value - tokens[1].value) > 1e-9
+  ) {
+    errors.push("同 R 瓦型磨前规格的两个 R 值必须相等。");
+  }
 
   return {
     normalized,
     tokens,
-    error: null,
-    warning: warnings.length ? warnings[0] : null,
+    error: errors[0] ?? null,
+    errors,
+    warning: warnings[0] ?? null,
+    warnings,
   };
 }
+
+export const validateSpecInput = parseSpec;
 
 export interface ReliefPreview {
   count: number;

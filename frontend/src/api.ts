@@ -1,11 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   BulkDeleteResult,
+  CancelTaskResult,
   DesignInput,
   DesktopSettings,
   EngineStatus,
-  GenerationResult,
   GenerationProgress,
+  GenerationResult,
   Machine,
   TaskDetail,
   TaskHistoryResult,
@@ -15,17 +16,189 @@ import type {
 
 let apiBaseUrlPromise: Promise<string> | null = null;
 
-const isTauri = () => "__TAURI_INTERNALS__" in window;
+const isTauri = () =>
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export class ApiHttpError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+
+  constructor(message: string, status: number, detail: unknown) {
+    super(message);
+    this.name = "ApiHttpError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+export interface ValidateDesignOptions {
+  includeScene?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface LatestRequestGuard {
+  next: () => {
+    token: number;
+    signal: AbortSignal;
+    isCurrent: () => boolean;
+  };
+  invalidate: () => void;
+}
+
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let seq = 0;
+  let controller: AbortController | null = null;
+  return {
+    next() {
+      controller?.abort();
+      seq += 1;
+      const token = seq;
+      const currentController = new AbortController();
+      controller = currentController;
+      return {
+        token,
+        signal: currentController.signal,
+        isCurrent: () => token === seq && !currentController.signal.aborted,
+      };
+    },
+    invalidate() {
+      seq += 1;
+      controller?.abort();
+      controller = null;
+    },
+  };
+}
+
+const FIELD_LABELS: Record<string, string> = {
+  machine_type: "机台",
+  guide_rail_type: "导轨类型",
+  wheel_sequence: "砂轮顺序",
+  first_wheel_side: "第一砂轮位置",
+  finished_spec: "成品规格",
+  pre_grinding_spec: "成型磨前规格",
+  product_shape_after: "成品形态",
+  product_shape_before: "成型磨前形态",
+  relief: "侧部避空",
+  wheel_radius: "砂轮半径",
+  autocad_core_console: "AutoCAD 路径",
+  task_ids: "任务列表",
+  relative_path: "文件路径",
+};
+
+function translatePydanticMessage(raw: string): string {
+  const msg = raw.trim();
+  if (!msg) return "";
+  if (/^Field required$/i.test(msg)) return "为必填项";
+  if (/^Input should be greater than 0$/i.test(msg)) return "必须大于 0";
+  if (/^Input should be a valid number/i.test(msg)) return "必须是有效数字";
+  if (/^String should have at least 1 character/i.test(msg)) return "不能为空";
+  return msg.replace(/^Value error,\s*/i, "");
+}
+
+function formatLoc(loc: unknown): string {
+  if (!Array.isArray(loc)) return "";
+  const ignored = new Set(["body", "query", "path", "design"]);
+  const parts = loc
+    .map((segment) => String(segment))
+    .filter((segment) => !ignored.has(segment) && !/^\d+$/.test(segment));
+  const leaf = parts[parts.length - 1];
+  if (!leaf) return "";
+  return FIELD_LABELS[leaf] ?? leaf;
+}
+
+export function formatApiErrorDetail(detail: unknown, status?: number): string {
+  if (typeof detail === "string" && detail.trim()) {
+    return detail.trim();
+  }
+  if (Array.isArray(detail)) {
+    const messages: string[] = [];
+    const seen = new Set<string>();
+    for (const item of detail) {
+      if (typeof item === "string" && item.trim()) {
+        const text = item.trim();
+        if (!seen.has(text)) {
+          seen.add(text);
+          messages.push(text);
+        }
+        continue;
+      }
+      if (item && typeof item === "object") {
+        const record = item as { loc?: unknown; msg?: unknown };
+        const rawMsg =
+          typeof record.msg === "string"
+            ? translatePydanticMessage(record.msg)
+            : "";
+        if (!rawMsg) continue;
+        const field = formatLoc(record.loc);
+        const formatted = field ? `${field}：${rawMsg}` : rawMsg;
+        if (!seen.has(formatted)) {
+          seen.add(formatted);
+          messages.push(formatted);
+        }
+      }
+    }
+    if (messages.length > 0) {
+      return messages.join("；");
+    }
+  }
+  if (detail && typeof detail === "object") {
+    const record = detail as { message?: unknown; error?: unknown };
+    if (typeof record.message === "string" && record.message.trim()) {
+      return record.message.trim();
+    }
+    if (typeof record.error === "string" && record.error.trim()) {
+      return record.error.trim();
+    }
+  }
+  if (status === 422) return "请求参数校验失败，请检查输入规格与字段。";
+  if (status === 404) return "请求的资源不存在或已被删除。";
+  if (status === 503) return "本地 CAD 服务繁忙，请稍后重试。";
+  return "本地服务暂时不可用。";
+}
+
+function expandSymmetricSpecTolerances(spec: string): string {
+  if (!spec) return spec;
+  const fullwidthNormalized = spec
+    .replace(/（/g, "(")
+    .replace(/）/g, ")")
+    .replace(/[−–—―﹣－]/g, "-")
+    .replace(/[＋]/g, "+");
+  return fullwidthNormalized.replace(
+    /\(\s*(?:±|\+-|-\+)\s*(\d+(?:\.\d+)?)\s*\)/g,
+    "(+$1/-$1)",
+  );
+}
+
+export const canonicalDesignPayload = (
+  design: DesignInput,
+): Omit<DesignInput, "tolerance"> => {
+  const { tolerance: _legacyTolerance, ...payload } = design;
+  return {
+    ...payload,
+    finished_spec: expandSymmetricSpecTolerances(payload.finished_spec),
+    pre_grinding_spec: expandSymmetricSpecTolerances(payload.pre_grinding_spec),
+  };
+};
 
 const apiBaseUrl = async (): Promise<string> => {
   if (!apiBaseUrlPromise) {
-    apiBaseUrlPromise = isTauri()
-      ? invoke<EngineStatus>("engine_status").then((status) => {
-          if (!status.running || !status.apiBaseUrl)
+    if (!isTauri()) {
+      apiBaseUrlPromise = Promise.resolve("");
+    } else {
+      const pending = invoke<EngineStatus>("engine_status")
+        .then((status) => {
+          if (!status.running || !status.apiBaseUrl) {
+            if (apiBaseUrlPromise === pending) apiBaseUrlPromise = null;
             throw new Error(status.error ?? "本地 CAD 引擎未启动。");
+          }
           return status.apiBaseUrl;
         })
-      : Promise.resolve("");
+        .catch((error) => {
+          if (apiBaseUrlPromise === pending) apiBaseUrlPromise = null;
+          throw error;
+        });
+      apiBaseUrlPromise = pending;
+    }
   }
   return apiBaseUrlPromise;
 };
@@ -36,22 +209,28 @@ export const resetApiBaseUrl = () => {
 
 const request = async <T>(path: string, options?: RequestInit): Promise<T> => {
   const base = await apiBaseUrl();
-  const response = await fetch(`${base}${path}`, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${base}${path}`, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+    });
+  } catch (error) {
+    if (isTauri() && error instanceof TypeError) {
+      resetApiBaseUrl();
+    }
+    throw error;
+  }
   if (response.ok) return response.json() as Promise<T>;
-  const error = (await response.json().catch(() => null)) as {
-    detail?: string;
+  const errorBody = (await response.json().catch(() => null)) as {
+    detail?: unknown;
   } | null;
-  throw new Error(error?.detail ?? "本地服务暂时不可用。");
-};
-
-const canonicalDesignPayload = (
-  design: DesignInput,
-): Omit<DesignInput, "tolerance"> => {
-  const { tolerance: _legacyTolerance, ...payload } = design;
-  return payload;
+  const detail = errorBody?.detail ?? null;
+  throw new ApiHttpError(
+    formatApiErrorDetail(detail, response.status),
+    response.status,
+    detail,
+  );
 };
 
 const withAbsoluteFileUrls = async <T>(payload: T): Promise<T> => {
@@ -87,8 +266,8 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ autocad_core_console: autocadCoreConsole }),
     }),
-  tasks: (limit = 100) =>
-    request<TaskHistoryResult>(`/api/tasks?limit=${limit}`).then(
+  tasks: (limit = 100, signal?: AbortSignal) =>
+    request<TaskHistoryResult>(`/api/tasks?limit=${limit}`, { signal }).then(
       withAbsoluteFileUrls,
     ),
   task: (taskId: string, signal?: AbortSignal) =>
@@ -110,12 +289,29 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ task_ids: taskIds }),
     }),
-  validate: (design: DesignInput, signal?: AbortSignal) =>
-    request<ValidationResult>("/api/designs/validate", {
+  cancelTask: (taskId: string, signal?: AbortSignal) =>
+    request<CancelTaskResult>(
+      `/api/tasks/${encodeURIComponent(taskId)}/cancel`,
+      {
+        method: "POST",
+        signal,
+      },
+    ),
+  validate: (
+    design: DesignInput,
+    signalOrOptions?: AbortSignal | ValidateDesignOptions,
+  ) => {
+    const options: ValidateDesignOptions =
+      signalOrOptions && "aborted" in signalOrOptions
+        ? { signal: signalOrOptions }
+        : (signalOrOptions ?? {});
+    const query = options.includeScene === false ? "?include_scene=false" : "";
+    return request<ValidationResult>(`/api/designs/validate${query}`, {
       method: "POST",
       body: JSON.stringify(canonicalDesignPayload(design)),
-      signal,
-    }),
+      signal: options.signal,
+    });
+  },
   startJob: (design: DesignInput, signal?: AbortSignal) =>
     request<{ task_id: string }>("/api/designs/jobs", {
       method: "POST",
@@ -133,3 +329,6 @@ export const api = {
       body: JSON.stringify({ design: canonicalDesignPayload(design) }),
     }).then(withAbsoluteFileUrls),
 };
+
+export const validateDesign = api.validate;
+export const cancelTask = api.cancelTask;
