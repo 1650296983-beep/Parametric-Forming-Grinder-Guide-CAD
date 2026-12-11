@@ -31,7 +31,11 @@ def test_frozen_generator_exits_normally_for_expected_rejections(monkeypatch, ca
         assert "尺寸 12.00" in capsys.readouterr().err
 
 
-def test_frozen_generator_does_not_hide_unexpected_errors(monkeypatch, tmp_path):
+def test_frozen_generator_logs_and_returns_error_code_for_unexpected_errors(
+    monkeypatch,
+    capsys,
+    tmp_path,
+):
     import sys
     from desktop import sidecar_entry
     from src import generate_machine
@@ -43,9 +47,90 @@ def test_frozen_generator_does_not_hide_unexpected_errors(monkeypatch, tmp_path)
     monkeypatch.setattr(generate_machine, "main", broken_generation)
     monkeypatch.setenv("CAD_DESKTOP_MODE", "1")
     monkeypatch.setenv("CAD_APP_DATA_ROOT", str(tmp_path))
-    with pytest.raises(RuntimeError, match="unexpected engine error"):
-        sidecar_entry.main()
-    assert "RuntimeError: unexpected engine error" in (tmp_path / "logs" / "generator_error.log").read_text(encoding="utf-8")
+
+    assert sidecar_entry.main() == 1
+    captured_err = capsys.readouterr().err
+    assert "RuntimeError" in captured_err
+    assert "unexpected engine error" in captured_err
+    error_log = tmp_path / "logs" / "generator_error.log"
+    assert "RuntimeError: unexpected engine error" in error_log.read_text(encoding="utf-8")
+
+
+def test_bounded_log_rotates_once_threshold_is_exceeded(tmp_path: Path) -> None:
+    log_path = tmp_path / "logs" / "generator_error.log"
+    runtime_paths.append_bounded_log(log_path, "first entry\n", max_bytes=20)
+    runtime_paths.append_bounded_log(log_path, "second entry exceeding limit\n", max_bytes=20)
+    runtime_paths.append_bounded_log(log_path, "third entry after rotation\n", max_bytes=20)
+
+    rotated = tmp_path / "logs" / "generator_error.log.1"
+    assert rotated.is_file()
+    assert "third entry after rotation" in log_path.read_text(encoding="utf-8")
+
+
+def test_atomic_write_retries_permission_error_and_cleans_temp_on_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    target = tmp_path / "settings.json"
+    real_replace = runtime_paths.os.replace
+    attempts = {"count": 0}
+
+    def flaky_replace(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise PermissionError("file locked by reader")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(runtime_paths.os, "replace", flaky_replace)
+    monkeypatch.setattr(runtime_paths.time, "sleep", lambda _delay: None)
+    runtime_paths.atomic_write_text(target, '{"ok": true}')
+
+    assert attempts["count"] == 3
+    assert json.loads(target.read_text(encoding="utf-8")) == {"ok": True}
+    assert not list(tmp_path.glob("*.tmp"))
+
+    def always_locked(_src, _dst):
+        raise PermissionError("permanently locked")
+
+    monkeypatch.setattr(runtime_paths.os, "replace", always_locked)
+    with pytest.raises(PermissionError):
+        runtime_paths.atomic_write_text(target, '{"ok": false}', max_attempts=2)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_sidecar_serve_cleans_up_socket_status_file_and_temp_on_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from desktop import sidecar_entry
+    import uvicorn
+
+    monkeypatch.setenv("CAD_DESKTOP_MODE", "1")
+    monkeypatch.setenv("CAD_APP_DATA_ROOT", str(tmp_path))
+    runtime = runtime_paths.get_runtime_paths(migrate=False)
+    stale_temp = runtime.temp / "stale.tmp"
+    stale_temp.write_text("disposable", encoding="utf-8")
+    status_file = tmp_path / "status.json"
+    observed: dict[str, object] = {}
+
+    class ExplodingServer:
+        def __init__(self, _config):
+            self.should_exit = False
+
+        def run(self, sockets=None):
+            observed["sockets"] = sockets
+            observed["status_exists_during_run"] = status_file.is_file()
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(uvicorn, "Server", ExplodingServer)
+    with pytest.raises(RuntimeError, match="boom"):
+        sidecar_entry._serve(0, status_file)
+
+    assert not stale_temp.exists()
+    assert not status_file.exists()
+    sockets = observed["sockets"]
+    assert observed["status_exists_during_run"] is True
+    assert sockets and sockets[0].fileno() == -1
 
 
 def test_frozen_generator_captures_chinese_paths_on_english_windows(monkeypatch):
@@ -105,6 +190,55 @@ def test_legacy_migration_copies_without_deleting_or_overwriting(tmp_path: Path,
     marker = json.loads((data_root / ".legacy_tasks_migrated.json").read_text(encoding="utf-8"))
     assert marker["copied_tasks"] == 1
     assert runtime_paths.migrate_legacy_tasks(paths) == 0
+
+
+def test_legacy_migration_rebases_report_paths_into_migrated_task_dir(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    resources = tmp_path / "resources"
+    legacy = resources / "output" / "web_tasks" / "abc123def456"
+    dxf_dir = legacy / "artifacts" / "dxf"
+    preview_dir = legacy / "artifacts" / "preview"
+    report_dir = legacy / "artifacts" / "reports"
+    dxf_dir.mkdir(parents=True)
+    preview_dir.mkdir(parents=True)
+    report_dir.mkdir(parents=True)
+    old_release = dxf_dir / "guide.dxf"
+    old_preview = preview_dir / "guide.png"
+    old_release.write_bytes(b"release")
+    old_preview.write_bytes(b"preview")
+    (legacy / "input.json").write_text("{}", encoding="utf-8")
+    (report_dir / "guide_report.json").write_text(
+        json.dumps(
+            {
+                "release_allowed": True,
+                "paths": {
+                    "release_dxf": str(old_release),
+                    "preview_png": str(old_preview),
+                },
+                "inspection": {"release_allowed": True, "dxf_path": str(old_release)},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    data_root = tmp_path / "data"
+    monkeypatch.setenv("CAD_DESKTOP_MODE", "1")
+    monkeypatch.setenv("CAD_RESOURCE_ROOT", str(resources))
+    monkeypatch.setenv("CAD_APP_DATA_ROOT", str(data_root))
+
+    paths = runtime_paths.get_runtime_paths()
+    migrated_report = json.loads(
+        (paths.tasks / "abc123def456" / "artifacts" / "reports" / "guide_report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    expected_release = (paths.tasks / "abc123def456" / "artifacts" / "dxf" / "guide.dxf").resolve()
+    expected_preview = (paths.tasks / "abc123def456" / "artifacts" / "preview" / "guide.png").resolve()
+    assert Path(migrated_report["paths"]["release_dxf"]) == expected_release
+    assert Path(migrated_report["paths"]["preview_png"]) == expected_preview
+    assert Path(migrated_report["inspection"]["dxf_path"]) == expected_release
 
 
 def test_temp_cleanup_never_deletes_tasks_or_formal_output(tmp_path: Path, monkeypatch) -> None:

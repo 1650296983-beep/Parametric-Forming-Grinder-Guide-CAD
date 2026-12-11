@@ -7,38 +7,46 @@ the existing Python domain modules.
 
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
-from pathlib import Path
-from typing import Any
-from uuid import uuid4
-from contextlib import asynccontextmanager
-from concurrent.futures import ThreadPoolExecutor
-from threading import Lock, BoundedSemaphore
 import json
 import os
+from pathlib import Path
+import signal
 import subprocess
 import sys
+from threading import BoundedSemaphore, Event, Lock
+import time
+from typing import Any
+from urllib.parse import quote
+from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from .drawing_scene import preview_scene, parsed_values, scene_from_dxf
-from .generation_progress import FILENAME as PROGRESS_FILENAME, progress_context, emit, fail, read_progress
-from .block_geometry import BlockGuideSection
-from .auth import (
-    AuthenticatedUser,
-    require_user,
-)
 from desktop.runtime_paths import (
+    atomic_write_text,
     get_runtime_paths,
     is_desktop_mode,
     read_settings,
+    read_text_with_retry,
     resource_root,
     write_settings,
 )
+from .auth import (
+    ALLOWED_LOCAL_ORIGINS,
+    AuthenticatedUser,
+    require_user,
+    verify_desktop_shutdown_request,
+    verify_local_csrf,
+)
+from .block_geometry import BlockGuideSection
+from .drawing_scene import parsed_values, preview_scene, scene_from_dxf
 from .dual_guide_engine import DualGuideTemplateEngine
 from .dual_guide_input import build_dual_guide_profile_from_input
 from .dwg_converter import (
@@ -48,28 +56,109 @@ from .dwg_converter import (
     autocad_detection_payload,
     convert_release_dxf_to_autocad_2007_dwg_with_audit,
     dwg_conversion_available,
+    find_autocad_core_console,
+)
+from .generation_progress import (
+    FILENAME as PROGRESS_FILENAME,
+    emit,
+    fail,
+    progress_context,
+    read_progress,
 )
 from .geometry import TileSection
+from .global_rules import (
+    CENTER_TRANSITION_RADIUS,
+    DEFAULT_WHEEL_RADIUS,
+    SECTION_OPENING_RATIO,
+)
 from .groove_profile import determine_groove_profile, normalize_shape
-from .global_rules import DEFAULT_WHEEL_RADIUS, SECTION_OPENING_RATIO, CENTER_TRANSITION_RADIUS
-from .guide_design_input import build_single_guide_profile_from_input, machine_template_rules
+from .guide_design_input import (
+    build_single_guide_profile_from_input,
+    machine_template_rules,
+)
 from .machine_config import MachineConfig, load_machine_config
 from .output_naming import build_profile_output_stem
 from .preview import write_block_png_preview, write_png_preview
 from .spec_parser import parse_company_bread_spec, parse_company_tile_spec
-from .validation_report import validation_failure_message
+from . import validation_report as _validation_report
+from .validation_report import WORKFLOW_STEPS, validation_failure_message
 from .web_task_repository import StoredWebTask, WebTaskRepository
 
 
 PROJECT_ROOT = resource_root()
 TEMPLATE_ROOT = PROJECT_ROOT / "templates"
-WEB_OUTPUT_ROOT = get_runtime_paths().tasks
+_INITIAL_WEB_OUTPUT_ROOT = get_runtime_paths(create=False, migrate=False).tasks
+WEB_OUTPUT_ROOT = _INITIAL_WEB_OUTPUT_ROOT
+GENERATION_SUBPROCESS_TIMEOUT_SECONDS = 180
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_DEFAULT_DWG_CONVERSION_AVAILABLE = dwg_conversion_available
 _GENERATION_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cad-generator")
 _ACTIVE_JOBS: set[tuple[str, str]] = set()
+_JOB_CANCEL_EVENTS: dict[tuple[str, str], Event] = {}
+_JOB_FUTURES: dict[tuple[str, str], Future[Any]] = {}
 _JOBS_LOCK = Lock()
+_PREVIEW_WRITE_LOCK = Lock()
+_CURRENT_CANCEL_EVENT: ContextVar[Event | None] = ContextVar(
+    "cad_generation_cancel_event",
+    default=None,
+)
 # One executing task and up to eight pending immutable drafts.
 _JOB_CAPACITY = 9
 _JOB_SLOTS: dict[str, BoundedSemaphore] = {}
+
+_DUAL_CHECK_LABELS: dict[str, str] = {
+    "debug_generated": "未生成调试 DXF",
+    "release_generated": "未生成正式 DXF",
+    "both_sections_updated": "双导轨两节截面未全部更新",
+    "synchronized_parameters": "左右两节导轨参数不同步",
+    "section_1.slot_width == section_2.slot_width": "左右导轨槽宽不一致",
+    "section_1.guide_thickness == section_2.guide_thickness": "左右导轨厚度不一致",
+    "section_1.relief == section_2.relief": "左右导轨避空不一致",
+    "section_1.slot_depth == section_2.slot_depth": "左右导轨型腔基准高不一致",
+    "section_1.profile_type == section_2.profile_type": "左右导轨型腔类型不一致",
+    "section_1_profile == section_2_profile": "左右导轨截面轮廓不一致",
+    "release_hides_unqualified_product_thickness": "正式图残留未标注的磨前产品厚度",
+    "side_view_dimensions_bound_to_r80_wheel_crowns": "侧视砂轮尺寸未绑定砂轮顶点",
+    "r80_radius_dimensions_bound_to_wheel_crowns": "侧视砂轮半径标注未绑定砂轮圆弧",
+    "side_cavity_projection_matches_pre_grinding_shape": "侧视型腔投影线数量与磨前形态不符",
+    "no_legacy_4p29_dimension": "正式图残留历史 4.29 标注",
+    "no_unexplained_1p80_dimension": "正式图残留未解释的 1.80 标注",
+    "release_side_dimensions_match_report": "侧视标注与报告推导值不一致",
+    "wheel_notches_match_actual_cavity_geometry": "砂轮缺口与真实型腔几何不匹配",
+    "lower_wheel_notch_opening <= product_length * 0.6": "下砂轮料腔缺口开口超过产品长度 60% 上限",
+    "lower_cavity_notch_opening_less_than_product_length": "下砂轮料腔缺口开口不小于产品长度",
+    "upper_wheel_notch_opening <= product_length * 0.6": "上砂轮料腔缺口开口超过产品长度 60% 上限",
+    "upper_cavity_notch_opening_less_than_product_length": "上砂轮料腔缺口开口不小于产品长度",
+    "fixed_590_not_parameterized": "双导轨固定总长与模板配置不一致",
+    "fixed_27_height": "导轨外高与固定值 27.00 mm 不一致",
+    "fixed_40_width": "双导轨外宽与固定值 40.00 mm 不一致",
+    "input_rule_valid": "输入工艺规则校验未通过",
+    "SIDE_DERIVED_release_lines_are_continuous": "正式图侧视派生线型检查未通过",
+    "section_contours_are_closed": "截面轮廓未严格闭合",
+    "all_release_dimensions_bound_to_geometry": "存在未绑定真实几何的尺寸标注",
+    "all_required_dimension_roles_pass": "关键尺寸角色审计未通过",
+}
+
+_SINGLE_CHECK_LABELS: dict[str, str] = {
+    "dxf_audit": "DXF 结构完整性检查未通过",
+    "machine_config": "机台模板配置检查未通过",
+    "release_layers": "正式图存在非法或调试图层",
+    "section_display_styles": "截面图元颜色或中心线线型不符合规范",
+    "formula_text_absent": "正式图残留公式文本",
+    "old_parametric_geometry_absent": "正式图残留旧模板参数化槽口几何",
+    "block_to_tile_main_arc_sweeps": "主圆弧包角异常（非有效短弧）",
+    "relief_topology": "截面六圆弧避空拓扑检查未通过",
+    "four_relief_arcs_are_outer": "四处侧部避空圆弧方向或位置异常",
+    "section_contour_closure": "截面轮廓未严格闭合",
+    "lower_wheel_notch_safety": "下砂轮缺口安全开口检查未通过",
+    "upper_wheel_notch_safety": "上砂轮缺口安全开口检查未通过",
+    "required_dimension_roles": "正式图缺少必需的工艺尺寸标注",
+    "release_candidate_exists": "正式候选 DXF 文件不存在",
+}
+
+
+class _TaskCancelledError(RuntimeError):
+    """Internal signal raised when an operator cancels a running job."""
 
 
 class DesignInput(BaseModel):
@@ -108,42 +197,101 @@ class DesktopSettingsUpdate(BaseModel):
     autocad_core_console: str | None = Field(default=None, max_length=4096)
 
 
+def _web_output_root(*, create: bool = False) -> Path:
+    if WEB_OUTPUT_ROOT != _INITIAL_WEB_OUTPUT_ROOT:
+        if create:
+            WEB_OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
+        return WEB_OUTPUT_ROOT
+    return get_runtime_paths(create=create, migrate=create).tasks
+
+
+def _ensure_generation_worker() -> Any:
+    global _GENERATION_WORKER
+    if isinstance(_GENERATION_WORKER, ThreadPoolExecutor) and getattr(
+        _GENERATION_WORKER, "_shutdown", False
+    ):
+        _GENERATION_WORKER = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="cad-generator",
+        )
+    return _GENERATION_WORKER
+
+
+def _shutdown_generation_worker() -> None:
+    with _JOBS_LOCK:
+        for cancel_event in _JOB_CANCEL_EVENTS.values():
+            cancel_event.set()
+    worker = _GENERATION_WORKER
+    if hasattr(worker, "shutdown"):
+        try:
+            worker.shutdown(wait=False, cancel_futures=True)
+        except TypeError:
+            worker.shutdown(wait=False)
+
+
 @asynccontextmanager
-async def _application_lifespan(application: FastAPI):
+async def _application_lifespan(_application: FastAPI):
+    _ensure_generation_worker()
     recover_interrupted_jobs()
-    yield
+    try:
+        yield
+    finally:
+        _shutdown_generation_worker()
 
 
 app = FastAPI(title="Forming Grinder Guide CAD API", version="1.0.0", lifespan=_application_lifespan)
+
+
+@app.middleware("http")
+async def _csrf_guard_middleware(request: Request, call_next):
+    try:
+        verify_local_csrf(request)
+    except HTTPException as error:
+        return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+    return await call_next(request)
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://tauri.localhost",
-        "tauri://localhost",
-        "https://tauri.localhost",
-    ],
+    allow_origins=sorted(ALLOWED_LOCAL_ORIGINS),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "X-CAD-Shutdown-Token"],
 )
 
 
 def recover_interrupted_jobs() -> None:
     """A previous server cannot still own an in-process queued worker."""
-    repository = WebTaskRepository(WEB_OUTPUT_ROOT)
+    repository = WebTaskRepository(_web_output_root(create=True))
+    interrupted_message = "生成服务已重启，任务已中断；输入已保留，可重新生成。"
     for record in repository.list():
+        if record.status != "running":
+            continue
+        key = (str(record.task_dir.parent.resolve()), record.task_id)
+        with _JOBS_LOCK:
+            active = key in _ACTIVE_JOBS
+        if active:
+            continue
         payload = read_progress(record.task_dir)
-        if record.status == "running" and payload is not None and payload.get("status") == "running":
-            key = (str(record.task_dir.parent.resolve()), record.task_id)
-            with _JOBS_LOCK:
-                active = key in _ACTIVE_JOBS
-            if not active:
-                message = "生成服务已重启，任务已中断；输入已保留，可重新生成。"
-                with progress_context(record.task_dir):
-                    fail(message)
-                repository.finish(record.task_dir, status="failed", error=message)
+        if payload is not None and payload.get("status") == "passed":
+            report = record.report or {}
+            release_candidate = _resolve_report_artifact_path(
+                report.get("paths", {}).get("release_dxf"),
+                record.task_dir.resolve(),
+            )
+            if bool(report.get("release_allowed")) and release_candidate is not None:
+                repository.finish(record.task_dir, status="passed")
+                continue
+        if payload is not None and payload.get("status") == "failed":
+            error_message = str(
+                payload.get("error") or payload.get("message") or interrupted_message
+            )
+            repository.finish(record.task_dir, status="failed", error=error_message)
+            continue
+        if payload is not None:
+            with progress_context(record.task_dir):
+                fail(interrupted_message)
+        repository.finish(record.task_dir, status="failed", error=interrupted_message)
 
 
 @app.get("/api/health")
@@ -151,7 +299,11 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/desktop/shutdown", include_in_schema=False)
+@app.post(
+    "/api/desktop/shutdown",
+    include_in_schema=False,
+    dependencies=[Depends(verify_desktop_shutdown_request)],
+)
 def desktop_shutdown() -> dict[str, str]:
     callback = getattr(app.state, "request_desktop_shutdown", None)
     if callback is None:
@@ -191,7 +343,12 @@ def update_desktop_settings(update: DesktopSettingsUpdate) -> dict[str, Any]:
     if value:
         candidate = Path(value).expanduser()
         expected_name = "AcCoreConsole.exe" if sys.platform == "win32" else "AcCoreConsole"
-        if not candidate.is_file() or candidate.name.lower() != expected_name.lower():
+        is_executable = sys.platform == "win32" or os.access(candidate, os.X_OK)
+        if (
+            not candidate.is_file()
+            or candidate.name.lower() != expected_name.lower()
+            or not is_executable
+        ):
             raise HTTPException(status_code=422, detail="请选择有效的 AcCoreConsole 可执行文件。")
     settings = read_settings()
     if value:
@@ -203,12 +360,12 @@ def update_desktop_settings(update: DesktopSettingsUpdate) -> dict[str, Any]:
 
 
 @app.post("/api/designs/validate", dependencies=[Depends(require_user)])
-def validate_design(design: DesignInput) -> dict[str, Any]:
+def validate_design(design: DesignInput, include_scene: bool = True) -> dict[str, Any]:
     """Parse and calculate a design without writing any DXF artifacts."""
     machine = _load_matching_machine(design)
     try:
         finished, preform, profile, decision = _build_profile_for_design(design, machine)
-        scene = preview_scene(profile, machine)
+        scene = preview_scene(profile, machine) if include_scene else None
     except (TypeError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -224,6 +381,7 @@ def validate_design(design: DesignInput) -> dict[str, Any]:
             "thickness_clearance_mid": guide.thickness_clearance_mid_value,
             "center_opening": guide.center_opening,
             "opening_max": machine.section_center_opening,
+            "relief_count": int(guide.relief.relief_count),
             "relief_diameter": guide.relief.relief_size,
             "relief_radius": guide.relief.relief_size / 2,
             "center_transition_radius": CENTER_TRANSITION_RADIUS,
@@ -239,6 +397,16 @@ def validate_design(design: DesignInput) -> dict[str, Any]:
     }
 
 
+_DEFAULT_VALIDATE_DESIGN = validate_design
+
+
+def _validate_design_for_generation(design: DesignInput) -> dict[str, Any]:
+    """Validate inputs without building & discarding a throwaway preview DXF."""
+    if validate_design is _DEFAULT_VALIDATE_DESIGN:
+        return validate_design(design, include_scene=False)
+    return validate_design(design)
+
+
 @app.post("/api/designs/generate")
 def generate_design_endpoint(
     request: GenerationRequest,
@@ -248,9 +416,12 @@ def generate_design_endpoint(
 
 
 @app.post("/api/designs/jobs", status_code=202)
-def create_generation_job(request: GenerationRequest, user: AuthenticatedUser = Depends(require_user)) -> dict[str, str]:
+def create_generation_job(
+    request: GenerationRequest,
+    user: AuthenticatedUser = Depends(require_user),
+) -> dict[str, str]:
     """Copy the validated draft into one history task before queueing."""
-    output_root = WEB_OUTPUT_ROOT.resolve()
+    output_root = _web_output_root(create=True).resolve()
     with _JOBS_LOCK:
         slots = _JOB_SLOTS.setdefault(str(output_root), BoundedSemaphore(_JOB_CAPACITY))
     if not slots.acquire(blocking=False):
@@ -259,26 +430,37 @@ def create_generation_job(request: GenerationRequest, user: AuthenticatedUser = 
     key = None
     try:
         snapshot = GenerationRequest(design=DesignInput(**request.design.model_dump()))
-        validate_design(snapshot.design)
+        _validate_design_for_generation(snapshot.design)
         initialized = _initialize_task(snapshot.design, user, output_root=output_root)
         task_id, task_dir, _ = initialized
         key = (str(task_dir.parent.resolve()), task_id)
+        cancel_event = Event()
         with _JOBS_LOCK:
             _ACTIVE_JOBS.add(key)
+            _JOB_CANCEL_EVENTS[key] = cancel_event
         with progress_context(task_dir):
             emit("queued")
-        _GENERATION_WORKER.submit(_run_generation_job, snapshot, user, initialized, key, slots)
+        worker = _ensure_generation_worker()
+        future = worker.submit(_run_generation_job, snapshot, user, initialized, key, slots, cancel_event)
+        with _JOBS_LOCK:
+            _JOB_FUTURES[key] = future
         return {"task_id": task_id}
     except Exception as error:
         if key is not None:
             with _JOBS_LOCK:
                 _ACTIVE_JOBS.discard(key)
+                _JOB_CANCEL_EVENTS.pop(key, None)
+                _JOB_FUTURES.pop(key, None)
         try:
             if initialized is not None:
                 message = f"生成任务启动失败：{error}"
                 with progress_context(initialized[1]):
                     fail(message)
-                WebTaskRepository(initialized[1].parent).finish(initialized[1], status="failed", error=message)
+                WebTaskRepository(initialized[1].parent).finish(
+                    initialized[1],
+                    status="failed",
+                    error=message,
+                )
         finally:
             slots.release()
         if isinstance(error, HTTPException):
@@ -286,38 +468,189 @@ def create_generation_job(request: GenerationRequest, user: AuthenticatedUser = 
         raise HTTPException(status_code=503, detail="生成任务无法启动，请稍后重试。") from error
 
 
-def _run_generation_job(request: GenerationRequest, user: AuthenticatedUser, initialized: tuple[str, Path, Path], key: tuple[str, str], slots: BoundedSemaphore) -> None:
+def _run_generation_job(
+    request: GenerationRequest,
+    user: AuthenticatedUser,
+    initialized: tuple[str, Path, Path],
+    key: tuple[str, str],
+    slots: BoundedSemaphore,
+    cancel_event: Event | None = None,
+) -> None:
     task_id, task_dir, _ = initialized
+    cancel_token = _CURRENT_CANCEL_EVENT.set(cancel_event)
     try:
         with progress_context(task_dir):
+            if cancel_event is not None and cancel_event.is_set():
+                message = "任务已取消。"
+                fail(message, result={"task_id": task_id, "ok": False, "release_allowed": False, "stderr": message})
+                WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+                return
             emit("preparing")
             try:
-                result = {**generate_design(request, user, initialized_task=initialized), "task_id": task_id}
+                result = {
+                    **generate_design(request, user, initialized_task=initialized),
+                    "task_id": task_id,
+                }
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _TaskCancelledError("任务已取消。")
                 if result.get("ok") and result.get("release_allowed"):
-                    paths = result.get("report", {}).get("paths", {})
-                    release_path = Path(paths.get("release_dxf", ""))
-                    if not release_path.is_file() or not release_path.resolve().is_relative_to(task_dir.resolve()):
+                    report = result.get("report") or {}
+                    paths = report.get("paths", {})
+                    release_path = _resolve_report_artifact_path(
+                        paths.get("release_dxf"),
+                        task_dir.resolve(),
+                    )
+                    if release_path is None:
                         raise ValueError("通过校验的正式图纸不存在。")
-                    scene = scene_from_dxf(release_path, _load_matching_machine(request.design), source="release_dxf")
+                    scene = scene_from_dxf(
+                        release_path,
+                        _load_matching_machine(request.design),
+                        source="release_dxf",
+                    )
+                    result.setdefault("audit_summary", _build_audit_summary(report))
+                    result.setdefault("dwg_export", report.get("dwg_export"))
                     emit("complete", scene=scene, result=result, complete=True)
+                    # Only mark the task passed (can_delete=True) AFTER scene extraction
+                    # and progress persistence are fully finished.
+                    WebTaskRepository(task_dir.parent).finish(task_dir, status="passed")
                 else:
                     message = result.get("stderr") or "生成校验未通过。"
-                    result = {**result, "ok": False, "release_allowed": False}
-                    WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+                    result = {**result, "ok": False, "release_allowed": False, "stderr": message}
                     fail(message, result=result)
-            except Exception as error:
-                message = str(error.detail) if isinstance(error, HTTPException) else str(error)
+                    WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+            except _TaskCancelledError as error:
+                message = str(error) or "任务已取消。"
+                diagnostic_result = _build_job_failure_result(
+                    task_id,
+                    task_dir,
+                    message,
+                    user=user,
+                )
+                fail(message, result=diagnostic_result)
                 WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
-                fail(message, result={"task_id": task_id, "ok": False, "release_allowed": False, "stderr": message})
+            except Exception as error:
+                raw_message = str(error.detail) if isinstance(error, HTTPException) else str(error)
+                message = raw_message or f"生成任务失败（{type(error).__name__}）。"
+                diagnostic_result = _build_job_failure_result(
+                    task_id,
+                    task_dir,
+                    message,
+                    user=user,
+                )
+                fail(message, result=diagnostic_result)
+                WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
     finally:
+        _CURRENT_CANCEL_EVENT.reset(cancel_token)
         with _JOBS_LOCK:
             _ACTIVE_JOBS.discard(key)
+            _JOB_CANCEL_EVENTS.pop(key, None)
+            _JOB_FUTURES.pop(key, None)
         slots.release()
 
 
+def _build_job_failure_result(
+    task_id: str,
+    task_dir: Path,
+    message: str,
+    *,
+    user: AuthenticatedUser | None = None,
+) -> dict[str, Any]:
+    failure_report = _read_latest_task_report(task_dir)
+    if failure_report is not None and failure_report.get("release_allowed") is False:
+        message = _format_validation_failure_message(failure_report, message)
+    files = _diagnostic_failure_files(task_id, task_dir, failure_report, user=user)
+    return {
+        "task_id": task_id,
+        "ok": False,
+        "release_allowed": False,
+        "stderr": message,
+        "files": files,
+        "preview": _task_preview_payload(task_id, task_dir, failure_report or {}),
+        "audit_summary": _build_audit_summary(failure_report) if failure_report is not None else None,
+        "dwg_export": failure_report.get("dwg_export") if failure_report is not None else None,
+    }
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+def cancel_generation_task(
+    task_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+) -> dict[str, Any]:
+    """Best-effort cancellation for a queued, running, or stale task."""
+    repository = WebTaskRepository(_web_output_root())
+    record = repository.get(task_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="任务不存在。")
+    if record.status != "running":
+        return {
+            "task_id": task_id,
+            "status": record.status,
+            "cancelled": False,
+            "message": "任务已结束，无需取消。",
+        }
+    root_key = str(record.task_dir.parent.resolve())
+    key = (root_key, task_id)
+    with _JOBS_LOCK:
+        cancel_event = _JOB_CANCEL_EVENTS.get(key)
+        future = _JOB_FUTURES.get(key)
+        slots = _JOB_SLOTS.get(root_key)
+        active = key in _ACTIVE_JOBS
+    if cancel_event is not None:
+        cancel_event.set()
+    if future is not None and future.cancel():
+        message = "任务已取消。"
+        with _JOBS_LOCK:
+            _ACTIVE_JOBS.discard(key)
+            _JOB_CANCEL_EVENTS.pop(key, None)
+            _JOB_FUTURES.pop(key, None)
+        if slots is not None:
+            try:
+                slots.release()
+            except ValueError:
+                pass
+        with progress_context(record.task_dir):
+            fail(
+                message,
+                result={
+                    "task_id": task_id,
+                    "ok": False,
+                    "release_allowed": False,
+                    "stderr": message,
+                },
+            )
+        repository.finish(record.task_dir, status="failed", error=message)
+        return {
+            "task_id": task_id,
+            "status": "failed",
+            "cancelled": True,
+            "message": "已取消排队中的生成任务。",
+        }
+    if active:
+        return {
+            "task_id": task_id,
+            "status": "cancelling",
+            "cancelled": True,
+            "message": "已请求取消正在执行的任务。",
+        }
+    message = "任务已取消。"
+    if read_progress(record.task_dir) is not None:
+        with progress_context(record.task_dir):
+            fail(message)
+    repository.finish(record.task_dir, status="failed", error=message)
+    return {
+        "task_id": task_id,
+        "status": "failed",
+        "cancelled": True,
+        "message": "已取消中断的任务。",
+    }
+
+
 @app.get("/api/tasks/{task_id}/progress")
-def get_generation_progress(task_id: str, user: AuthenticatedUser = Depends(require_user)) -> dict[str, Any]:
-    repository = WebTaskRepository(WEB_OUTPUT_ROOT)
+def get_generation_progress(
+    task_id: str,
+    user: AuthenticatedUser = Depends(require_user),
+) -> dict[str, Any]:
+    repository = WebTaskRepository(_web_output_root())
     record = repository.get(task_id)
     if record is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
@@ -327,12 +660,12 @@ def get_generation_progress(task_id: str, user: AuthenticatedUser = Depends(requ
     key = (str(record.task_dir.parent.resolve()), task_id)
     with _JOBS_LOCK:
         active = key in _ACTIVE_JOBS
-    if payload["status"] == "running" and not active:
+    if payload.get("status") == "running" and not active:
         message = "生成服务已重启，任务已中断；输入已保留，可重新生成。"
         with progress_context(record.task_dir):
             fail(message)
         repository.finish(record.task_dir, status="failed", error=message)
-        payload = read_progress(record.task_dir)
+        payload = read_progress(record.task_dir) or payload
     return payload
 
 
@@ -345,10 +678,11 @@ def list_tasks(
     if not 1 <= limit <= 500:
         raise HTTPException(status_code=422, detail="历史任务数量必须在 1 到 500 之间。")
     retention_days = _task_retention_days()
-    repository = WebTaskRepository(WEB_OUTPUT_ROOT)
+    repository = WebTaskRepository(_web_output_root())
     if retention_days > 0:
-        repository.delete_expired(retention_days)
-    records = repository.list()
+        records, _ = repository.prune_expired(retention_days)
+    else:
+        records = repository.list()
     return {
         "items": [_task_summary_payload(record, user) for record in records[:limit]],
         "metrics": _task_metrics(records),
@@ -362,7 +696,7 @@ def get_task(
     user: AuthenticatedUser = Depends(require_user),
 ) -> dict[str, Any]:
     """Return an input snapshot, report summary, preview, and authorized files."""
-    record = WebTaskRepository(WEB_OUTPUT_ROOT).get(task_id)
+    record = WebTaskRepository(_web_output_root()).get(task_id)
     if record is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
     summary = _task_summary_payload(record, user)
@@ -370,14 +704,9 @@ def get_task(
     return {
         **summary,
         "input": record.design,
-        "audit": {
-            "release_allowed": bool(report.get("release_allowed")),
-            "inspection_passed": bool(report.get("inspection", {}).get("release_allowed")),
-            "dimension_points_passed": bool(
-                report.get("dimension_definition_point_audit", {}).get("release_allowed")
-            ),
-            "workflow": report.get("workflow", []),
-        },
+        "audit": _normalized_task_audit(report),
+        "audit_summary": _build_audit_summary(report) if record.report is not None else None,
+        "dwg_export": report.get("dwg_export"),
     }
 
 
@@ -387,7 +716,7 @@ def delete_task(
     user: AuthenticatedUser = Depends(require_user),
 ) -> dict[str, str]:
     """Delete one completed local task."""
-    repository = WebTaskRepository(WEB_OUTPUT_ROOT)
+    repository = WebTaskRepository(_web_output_root())
     record = repository.get(task_id)
     if record is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
@@ -404,7 +733,7 @@ def bulk_delete_tasks(
     user: AuthenticatedUser = Depends(require_user),
 ) -> dict[str, Any]:
     """Delete completed local tasks and report every skipped item."""
-    repository = WebTaskRepository(WEB_OUTPUT_ROOT)
+    repository = WebTaskRepository(_web_output_root())
     deleted: list[str] = []
     skipped: list[dict[str, str]] = []
     for task_id in dict.fromkeys(request.task_ids):
@@ -431,13 +760,19 @@ def generate_design(
     """Run the existing release-gated generator in an isolated task directory."""
     machine = _load_matching_machine(request.design)
     if machine.guide_sections == 2:
-        return _generate_dual_guide_design(request.design, machine, user=user, initialized_task=initialized_task)
+        return _generate_dual_guide_design(
+            request.design,
+            machine,
+            user=user,
+            initialized_task=initialized_task,
+        )
 
     # Validate before starting a generator subprocess so malformed data never
     # produces an output directory that looks like a legitimate task.
     if initialized_task is None:
-        validate_design(request.design)
+        _validate_design_for_generation(request.design)
     task_id, task_dir, input_path = initialized_task or _initialize_task(request.design, user)
+    manage_status = initialized_task is None
     command = [sys.executable]
     if getattr(sys, "frozen", False):
         command.append("generate-machine")
@@ -451,27 +786,63 @@ def generate_design(
         "--output-dir",
         str(task_dir / "artifacts"),
     ])
+    timeout_seconds = _generation_timeout_seconds()
+    env = {
+        **os.environ,
+        "PYTHONIOENCODING": "utf-8",
+        **(
+            {"CAD_GENERATION_PROGRESS_FILE": str(task_dir / PROGRESS_FILENAME)}
+            if initialized_task is not None
+            else {}
+        ),
+    }
     try:
-        completed = subprocess.run(
+        completed = _run_generator_subprocess(
             command,
             cwd=PROJECT_ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env={**os.environ, "PYTHONIOENCODING": "utf-8", **({"CAD_GENERATION_PROGRESS_FILE": str(task_dir / PROGRESS_FILENAME)} if initialized_task is not None else {})},
-            check=False,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            cancel_event=_CURRENT_CANCEL_EVENT.get(),
+        )
+    except _TaskCancelledError as error:
+        message = str(error) or "任务已取消。"
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+        raise
+    except subprocess.TimeoutExpired:
+        message = f"生成进程超过 {timeout_seconds} 秒未响应，已安全终止。"
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+        return _single_guide_failure_response(
+            task_id,
+            task_dir,
+            message,
+            stdout="",
+            user=user,
         )
     except OSError as error:
         message = f"生成进程启动失败：{error}"
-        WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
-        return {
-            "task_id": task_id,
-            "task_directory": str(task_dir),
-            "ok": False,
-            "stdout": "",
-            "stderr": message,
-        }
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+        return _single_guide_failure_response(
+            task_id,
+            task_dir,
+            message,
+            stdout="",
+            user=user,
+        )
+    except Exception as error:
+        message = f"生成进程执行异常：{error}"
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+        return _single_guide_failure_response(
+            task_id,
+            task_dir,
+            message,
+            stdout="",
+            user=user,
+        )
+
     result = {
         "task_id": task_id,
         "task_directory": str(task_dir),
@@ -479,51 +850,249 @@ def generate_design(
         "stdout": completed.stdout,
         "stderr": completed.stderr,
     }
-    if completed.returncode != 0:
-        message = completed.stderr or "生成进程未成功完成。"
-        failure_report_path = next((task_dir / "artifacts").glob("**/*_report.json"), None)
-        failure_report = None
-        if failure_report_path is not None:
-            try:
-                failure_report = json.loads(failure_report_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                pass
-        if failure_report is not None and failure_report.get("release_allowed") is False:
-            message = validation_failure_message(failure_report)
-        WebTaskRepository(task_dir.parent).finish(
-            task_dir,
-            status="failed",
-            error=message,
-        )
-        return {**result, "stderr": message, "release_allowed": False}
-
-    report_path = next((task_dir / "artifacts").glob("**/*_report.json"), None)
-    if report_path is None:
-        message = "生成未写出 report.json。"
-        WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
-        return {**result, "ok": False, "stderr": message}
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        message = f"report.json 读取失败：{error}"
-        WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
-        return {**result, "ok": False, "stderr": message}
-    release_allowed = bool(report.get("release_allowed"))
-    if release_allowed:
-        _add_autocad_2007_dwg_export(report)
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    WebTaskRepository(task_dir.parent).finish(
-        task_dir,
-        status="passed" if release_allowed else "failed",
-        error=None if release_allowed else "完整 DXF 校验未通过，release.dxf 未输出。",
-    )
+        if completed.returncode != 0:
+            message = completed.stderr.strip() or "生成进程未成功完成。"
+            failure_report = _read_latest_task_report(task_dir)
+            if failure_report is not None and failure_report.get("release_allowed") is False:
+                message = _format_validation_failure_message(failure_report, message)
+            if manage_status:
+                WebTaskRepository(task_dir.parent).finish(
+                    task_dir,
+                    status="failed",
+                    error=message,
+                )
+            return {
+                **result,
+                "ok": False,
+                "stderr": message,
+                "release_allowed": False,
+                "preview": _task_preview_payload(task_id, task_dir, failure_report or {}),
+                "files": _diagnostic_failure_files(task_id, task_dir, failure_report, user=user),
+                "audit_summary": (
+                    _build_audit_summary(failure_report)
+                    if failure_report is not None
+                    else None
+                ),
+                "dwg_export": (
+                    failure_report.get("dwg_export")
+                    if failure_report is not None
+                    else None
+                ),
+            }
+
+        report_path = next((task_dir / "artifacts").glob("**/*_report.json"), None)
+        if report_path is None:
+            message = "生成未写出 report.json。"
+            if manage_status:
+                WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+            return {
+                **result,
+                "ok": False,
+                "release_allowed": False,
+                "stderr": message,
+                "files": _diagnostic_failure_files(task_id, task_dir, None, user=user),
+            }
+        try:
+            report = json.loads(read_text_with_retry(report_path))
+        except (OSError, json.JSONDecodeError) as error:
+            message = f"report.json 读取失败：{error}"
+            if manage_status:
+                WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+            return {
+                **result,
+                "ok": False,
+                "release_allowed": False,
+                "stderr": message,
+                "files": _diagnostic_failure_files(task_id, task_dir, None, user=user),
+            }
+        release_allowed = bool(report.get("release_allowed"))
+        if release_allowed:
+            _add_autocad_2007_dwg_export(report)
+            atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2))
+        error_message = (
+            None
+            if release_allowed
+            else _format_validation_failure_message(
+                report,
+                "完整 DXF 校验未通过，release.dxf 未输出。",
+            )
+        )
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(
+                task_dir,
+                status="passed" if release_allowed else "failed",
+                error=error_message,
+            )
+        return {
+            **result,
+            "ok": release_allowed,
+            "stderr": result["stderr"] if release_allowed else (error_message or ""),
+            "release_allowed": release_allowed,
+            "report": report,
+            "audit_summary": _build_audit_summary(report),
+            "dwg_export": report.get("dwg_export"),
+            "preview": _task_preview_payload(task_id, task_dir, report),
+            "files": _task_file_payload(
+                task_id,
+                task_dir,
+                report,
+                user=user,
+                allow_release=release_allowed,
+            ),
+        }
+    except Exception as error:
+        message = f"任务输出整理失败：{error}"
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+        return _single_guide_failure_response(
+            task_id,
+            task_dir,
+            message,
+            stdout=completed.stdout,
+            user=user,
+        )
+
+
+def _single_guide_failure_response(
+    task_id: str,
+    task_dir: Path,
+    message: str,
+    *,
+    stdout: str,
+    user: AuthenticatedUser | None = None,
+) -> dict[str, Any]:
+    failure_report = _read_latest_task_report(task_dir)
     return {
-        **result,
-        "release_allowed": release_allowed,
-        "report": report,
-        "preview": _task_preview_payload(task_id, task_dir, report),
-        "files": _task_file_payload(task_id, task_dir, report, user=user),
+        "task_id": task_id,
+        "task_directory": str(task_dir),
+        "ok": False,
+        "release_allowed": False,
+        "stdout": stdout,
+        "stderr": message,
+        "preview": _task_preview_payload(task_id, task_dir, failure_report or {}),
+        "files": _diagnostic_failure_files(task_id, task_dir, failure_report, user=user),
+        "audit_summary": (
+            _build_audit_summary(failure_report)
+            if failure_report is not None
+            else None
+        ),
+        "dwg_export": (
+            failure_report.get("dwg_export")
+            if failure_report is not None
+            else None
+        ),
     }
+
+
+def _generation_timeout_seconds() -> int:
+    raw = os.getenv("CAD_GENERATION_TIMEOUT_SECONDS")
+    if not raw:
+        return GENERATION_SUBPROCESS_TIMEOUT_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return GENERATION_SUBPROCESS_TIMEOUT_SECONDS
+    return max(10, value)
+
+
+def _subprocess_creation_flags() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if sys.platform == "win32" else 0
+
+
+def _terminate_subprocess_tree(process: subprocess.Popen[str]) -> None:
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+                creationflags=_subprocess_creation_flags(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _run_generator_subprocess(
+    command: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout_seconds: int,
+    cancel_event: Event | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+        return subprocess.run(
+            command,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+            timeout=timeout_seconds,
+            creationflags=_subprocess_creation_flags(),
+        )
+    if cancel_event is not None and cancel_event.is_set():
+        raise _TaskCancelledError("任务已取消。")
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = _subprocess_creation_flags() | int(
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    process = subprocess.Popen(command, **popen_kwargs)
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            _terminate_subprocess_tree(process)
+            try:
+                process.communicate(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            raise _TaskCancelledError("任务已取消。")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _terminate_subprocess_tree(process)
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                stdout, stderr = "", ""
+            raise subprocess.TimeoutExpired(command, timeout_seconds, output=stdout, stderr=stderr)
+        slice_timeout = min(0.15, remaining) if cancel_event is not None else remaining
+        try:
+            stdout, stderr = process.communicate(timeout=slice_timeout)
+            return subprocess.CompletedProcess(
+                command,
+                process.returncode,
+                stdout=stdout or "",
+                stderr=stderr or "",
+            )
+        except subprocess.TimeoutExpired:
+            continue
 
 
 @app.get("/api/tasks/{task_id}/files/{relative_path:path}")
@@ -565,19 +1134,30 @@ def open_task_file(
 def _resolve_task_file(task_id: str, relative_path: str) -> Path:
     if not task_id.isalnum() or len(task_id) != 12:
         raise HTTPException(status_code=404, detail="任务不存在。")
-    unresolved_task_dir = WEB_OUTPUT_ROOT / task_id
+    output_root = _web_output_root()
+    unresolved_task_dir = output_root / task_id
     if unresolved_task_dir.is_symlink():
         raise HTTPException(status_code=404, detail="任务不存在。")
     task_dir = unresolved_task_dir.resolve()
     requested = (task_dir / relative_path).resolve()
     if not requested.is_relative_to(task_dir) or not requested.is_file():
         raise HTTPException(status_code=404, detail="生成文件不存在。")
-    record = WebTaskRepository(WEB_OUTPUT_ROOT).get(task_id)
-    is_debug = "调试" in requested.name or requested.stem.lower() in {"debug", "debug_dxf"} or requested.stem.lower().endswith("_debug")
-    if record is not None and record.status != "passed" and requested.suffix.lower() in {".dxf", ".dwg"} and not is_debug:
-        raise HTTPException(status_code=404, detail="正式图纸尚未通过校验。")
     if "正式候选" in requested.name or "candidate" in requested.stem.lower():
         raise HTTPException(status_code=404, detail="候选图纸不可下载。")
+    record = WebTaskRepository(output_root).get(task_id)
+    stem_lower = requested.stem.lower()
+    is_debug = (
+        "调试" in requested.name
+        or stem_lower in {"debug", "debug_dxf"}
+        or stem_lower.endswith(("_debug", "-debug"))
+    )
+    if requested.suffix.lower() in {".dxf", ".dwg"} and not is_debug:
+        if (
+            record is None
+            or record.status != "passed"
+            or (record.report is not None and not bool(record.report.get("release_allowed")))
+        ):
+            raise HTTPException(status_code=404, detail="正式图纸尚未通过校验。")
     return requested
 
 
@@ -713,6 +1293,7 @@ def _generate_dual_guide_design(
         raise HTTPException(status_code=422, detail=str(error)) from error
 
     task_id, task_dir, _ = initialized_task or _initialize_task(design, user)
+    manage_status = initialized_task is None
     artifact_stem = build_profile_output_stem(
         design.finished_spec,
         profile,
@@ -721,10 +1302,16 @@ def _generate_dual_guide_design(
     preview_path = task_dir / "artifacts" / f"{artifact_stem}.png"
 
     def write_preview() -> None:
-        if isinstance(profile, TileSection):
-            write_png_preview(profile, preview_path, side_layout=machine.side_layout, machine_name=f"{machine.machine_id} {machine.guide_length:.0f}mm")
-        else:
-            write_block_png_preview(profile, machine, preview_path)
+        with _PREVIEW_WRITE_LOCK:
+            if isinstance(profile, TileSection):
+                write_png_preview(
+                    profile,
+                    preview_path,
+                    side_layout=machine.side_layout,
+                    machine_name=f"{machine.machine_id} {machine.guide_length:.0f}mm",
+                )
+            else:
+                write_block_png_preview(profile, machine, preview_path)
 
     try:
         result = DualGuideTemplateEngine(machine).write_debug_release_and_report(
@@ -735,14 +1322,35 @@ def _generate_dual_guide_design(
             artifact_stem=artifact_stem,
             **({"preview_callback": write_preview} if initialized_task is not None else {}),
         )
-    except (OSError, TypeError, ValueError) as error:
-        WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=str(error))
+    except Exception as error:
+        failure_report = _read_latest_task_report(task_dir)
+        fallback = str(error) or f"双导轨生成失败（{type(error).__name__}）。"
+        message = (
+            _format_validation_failure_message(failure_report, fallback)
+            if failure_report is not None and failure_report.get("release_allowed") is False
+            else fallback
+        )
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
         return {
             "task_id": task_id,
             "task_directory": str(task_dir),
             "ok": False,
+            "release_allowed": False,
             "stdout": "",
-            "stderr": str(error),
+            "stderr": message,
+            "preview": _task_preview_payload(task_id, task_dir, failure_report or {}),
+            "files": _diagnostic_failure_files(task_id, task_dir, failure_report, user=user),
+            "audit_summary": (
+                _build_audit_summary(failure_report)
+                if failure_report is not None
+                else None
+            ),
+            "dwg_export": (
+                failure_report.get("dwg_export")
+                if failure_report is not None
+                else None
+            ),
         }
 
     try:
@@ -757,33 +1365,61 @@ def _generate_dual_guide_design(
         if bool(report.get("release_allowed")):
             _add_autocad_2007_dwg_export(report)
         report_path = result["report_json"]
-        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    except (OSError, TypeError, ValueError) as error:
+        atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2))
+    except Exception as error:
         message = f"任务输出整理失败：{error}"
-        WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
+        failure_report = _read_latest_task_report(task_dir)
+        if manage_status:
+            WebTaskRepository(task_dir.parent).finish(task_dir, status="failed", error=message)
         return {
             "task_id": task_id,
             "task_directory": str(task_dir),
             "ok": False,
+            "release_allowed": False,
             "stdout": "",
             "stderr": message,
+            "preview": _task_preview_payload(task_id, task_dir, failure_report or {}),
+            "files": _diagnostic_failure_files(task_id, task_dir, failure_report, user=user),
+            "audit_summary": (
+                _build_audit_summary(failure_report)
+                if failure_report is not None
+                else None
+            ),
+            "dwg_export": (
+                failure_report.get("dwg_export")
+                if failure_report is not None
+                else None
+            ),
         }
+
     release_allowed = bool(report.get("release_allowed"))
-    WebTaskRepository(task_dir.parent).finish(
-        task_dir,
-        status="passed" if release_allowed else "failed",
-        error=None if release_allowed else "双导轨 release 校验未通过。",
+    failure_message = (
+        ""
+        if release_allowed
+        else _format_validation_failure_message(report, "双导轨 release 校验未通过。")
     )
+    if manage_status:
+        WebTaskRepository(task_dir.parent).finish(
+            task_dir,
+            status="passed" if release_allowed else "failed",
+            error=None if release_allowed else failure_message,
+        )
     return {
         "task_id": task_id,
         "task_directory": str(task_dir),
         "ok": release_allowed,
         "stdout": "",
-        "stderr": "" if report.get("release_allowed") else "双导轨 release 校验未通过。",
+        "stderr": failure_message,
         "release_allowed": release_allowed,
         "report": report,
+        "audit_summary": _build_audit_summary(report),
+        "dwg_export": report.get("dwg_export"),
         "preview": _task_preview_payload(task_id, task_dir, report),
-        "files": _task_file_payload(task_id, task_dir, report, user=user),
+        "files": (
+            _task_file_payload(task_id, task_dir, report, user=user, allow_release=True)
+            if release_allowed
+            else _diagnostic_failure_files(task_id, task_dir, report, user=user)
+        ),
     }
 
 
@@ -819,7 +1455,8 @@ def _initialize_task(
     *,
     output_root: Path | None = None,
 ) -> tuple[str, Path, Path]:
-    output_root = output_root or WEB_OUTPUT_ROOT
+    output_root = output_root or _web_output_root(create=True)
+    output_root.mkdir(parents=True, exist_ok=True)
     retention_days = _task_retention_days()
     if retention_days > 0:
         WebTaskRepository(output_root).delete_expired(retention_days)
@@ -827,9 +1464,9 @@ def _initialize_task(
     task_dir = output_root / task_id
     task_dir.mkdir(parents=True, exist_ok=False)
     input_path = task_dir / "input.json"
-    input_path.write_text(
+    atomic_write_text(
+        input_path,
         json.dumps(design.model_dump(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
     WebTaskRepository(output_root).initialize(
         task_dir,
@@ -839,6 +1476,201 @@ def _initialize_task(
     return task_id, task_dir, input_path
 
 
+def _read_latest_task_report(task_dir: Path) -> dict[str, Any] | None:
+    report_path = next(task_dir.glob("**/*_report.json"), None)
+    if report_path is None or report_path.is_symlink():
+        return None
+    try:
+        payload = json.loads(read_text_with_retry(report_path))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _normalized_task_audit(report: dict[str, Any]) -> dict[str, Any]:
+    release_allowed = bool(report.get("release_allowed"))
+    dim_audit = report.get("dimension_definition_point_audit") or {}
+    dimension_points_passed = bool(dim_audit.get("release_allowed"))
+
+    if isinstance(report.get("inspection"), dict):
+        inspection_passed = bool(report["inspection"].get("release_allowed"))
+    elif isinstance(report.get("checks"), dict) and report["checks"]:
+        checks = report["checks"]
+        dimension_keys = {
+            "all_release_dimensions_bound_to_geometry",
+            "all_required_dimension_roles_pass",
+        }
+        non_dim_values = [
+            bool(value) for key, value in checks.items() if key not in dimension_keys
+        ]
+        inspection_passed = bool(non_dim_values) and all(non_dim_values)
+    else:
+        inspection_passed = False
+
+    workflow = report.get("workflow")
+    if isinstance(workflow, list) and workflow:
+        normalized_workflow = list(workflow)
+    elif isinstance(report.get("checks"), dict) and report["checks"]:
+        if release_allowed:
+            normalized_workflow = list(WORKFLOW_STEPS)
+        else:
+            normalized_workflow = [
+                step for step in WORKFLOW_STEPS if step != "promote_release_dxf_after_validation"
+            ]
+    else:
+        normalized_workflow = []
+
+    return {
+        "release_allowed": release_allowed,
+        "inspection_passed": inspection_passed,
+        "dimension_points_passed": dimension_points_passed,
+        "workflow": normalized_workflow,
+    }
+
+
+def _build_audit_summary(report: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a compact, uniform audit summary for single- and dual-guide reports."""
+    if not isinstance(report, dict) or not report:
+        return {
+            "release_allowed": False,
+            "contour_closed": False,
+            "layers_clean": False,
+            "dimensions_bound": False,
+            "dimension_total": 0,
+            "dimension_failed": 0,
+            "max_point_error_mm": 0.0,
+            "failure_reasons": [],
+        }
+
+    upstream_builder = getattr(_validation_report, "build_audit_summary", None)
+    if callable(upstream_builder):
+        try:
+            upstream = upstream_builder(report)
+            if isinstance(upstream, dict):
+                return {
+                    "release_allowed": bool(upstream.get("release_allowed")),
+                    "contour_closed": bool(upstream.get("contour_closed")),
+                    "layers_clean": bool(upstream.get("layers_clean")),
+                    "dimensions_bound": bool(upstream.get("dimensions_bound")),
+                    "dimension_total": int(upstream.get("dimension_total", 0)),
+                    "dimension_failed": int(upstream.get("dimension_failed", 0)),
+                    "max_point_error_mm": float(upstream.get("max_point_error_mm") or 0.0),
+                    "failure_reasons": list(upstream.get("failure_reasons") or []),
+                }
+        except Exception:
+            pass
+
+    release_allowed = bool(report.get("release_allowed"))
+    dim_audit = report.get("dimension_definition_point_audit") or {}
+    dimensions = dim_audit.get("dimensions") or []
+    dimension_total = len(dimensions)
+    if dimension_total == 0 and isinstance(dim_audit.get("dimension_count"), int):
+        dimension_total = int(dim_audit["dimension_count"])
+    dimension_failed = sum(
+        1 for item in dimensions if isinstance(item, dict) and not item.get("bound_to_geometry", True)
+    )
+    point_errors = [
+        float(item["point_error"])
+        for item in dimensions
+        if isinstance(item, dict) and isinstance(item.get("point_error"), (int, float))
+    ]
+    max_point_error_mm = round(max(point_errors), 6) if point_errors else 0.0
+    dimensions_bound = bool(dim_audit.get("release_allowed", False))
+
+    failure_reasons: list[str] = []
+    if isinstance(report.get("inspection"), dict):
+        inspection_checks = {
+            str(item.get("name")): bool(item.get("ok"))
+            for item in (report["inspection"].get("checks") or [])
+            if isinstance(item, dict) and item.get("name")
+        }
+        if "section_contour_closure" in inspection_checks:
+            contour_closed = inspection_checks["section_contour_closure"]
+        else:
+            contour_closed = bool(report["inspection"].get("release_allowed"))
+        layer_keys = [
+            key
+            for key in ("release_layers", "formula_text_absent", "old_parametric_geometry_absent")
+            if key in inspection_checks
+        ]
+        layers_clean = (
+            all(inspection_checks[key] for key in layer_keys)
+            if layer_keys
+            else bool(report["inspection"].get("release_allowed"))
+        )
+        for name, ok in inspection_checks.items():
+            if not ok:
+                failure_reasons.append(_SINGLE_CHECK_LABELS.get(name, f"几何校验未通过：{name}"))
+        for check in (report.get("dual_spec_validation") or {}).get("checks") or []:
+            if isinstance(check, dict) and check.get("ok") is False:
+                failure_reasons.append(f"双规格校验未通过：{check.get('name')}")
+        if (report.get("parametric_duplicate_audit") or {}).get("release_allowed") is False:
+            failure_reasons.append("正式图存在重复参数化图元")
+        if (report.get("dimension_precision_audit") or {}).get("release_allowed") is False:
+            failure_reasons.append("尺寸文字小数精度不符合两位小数规范")
+    elif isinstance(report.get("checks"), dict):
+        checks = report["checks"]
+        contour_audit = report.get("section_contour_closure_audit")
+        if isinstance(contour_audit, dict) and "release_allowed" in contour_audit:
+            contour_closed = bool(contour_audit["release_allowed"])
+        else:
+            contour_closed = bool(checks.get("section_contours_are_closed", False))
+        layer_keys = [
+            key
+            for key in (
+                "SIDE_DERIVED_release_lines_are_continuous",
+                "no_legacy_4p29_dimension",
+                "no_unexplained_1p80_dimension",
+                "release_hides_unqualified_product_thickness",
+            )
+            if key in checks
+        ]
+        layers_clean = all(bool(checks[key]) for key in layer_keys) if layer_keys else release_allowed
+        for key, value in checks.items():
+            if value is False and key not in {
+                "all_release_dimensions_bound_to_geometry",
+                "all_required_dimension_roles_pass",
+            }:
+                failure_reasons.append(_DUAL_CHECK_LABELS.get(key, f"双导轨校验未通过：{key}"))
+    else:
+        contour_closed = False
+        layers_clean = False
+
+    for dim in dimensions:
+        if isinstance(dim, dict) and not dim.get("bound_to_geometry", True):
+            label = dim.get("display_text") or dim.get("dimension_role") or "未知尺寸"
+            failure_reasons.append(
+                f"尺寸 {label} 定义点未绑定几何（偏差 {dim.get('point_error')} mm，"
+                f"允许 {dim_audit.get('point_tolerance', 0.01)} mm）"
+            )
+    if dim_audit.get("all_required_roles_pass") is False:
+        failure_reasons.append("关键尺寸角色审计未通过")
+
+    return {
+        "release_allowed": release_allowed,
+        "contour_closed": contour_closed,
+        "layers_clean": layers_clean,
+        "dimensions_bound": dimensions_bound,
+        "dimension_total": dimension_total,
+        "dimension_failed": dimension_failed,
+        "max_point_error_mm": max_point_error_mm,
+        "failure_reasons": list(dict.fromkeys(failure_reasons)),
+    }
+
+
+def _format_validation_failure_message(report: dict[str, Any] | None, fallback: str) -> str:
+    if not isinstance(report, dict) or not report:
+        return fallback
+    base_message = validation_failure_message(report)
+    if "\n" in base_message:
+        return base_message
+    summary = _build_audit_summary(report)
+    reasons = summary.get("failure_reasons") or []
+    if reasons:
+        return f"{base_message}\n" + "\n".join(reasons)
+    return base_message or fallback
+
+
 def _task_summary_payload(
     record: StoredWebTask,
     user: AuthenticatedUser,
@@ -846,8 +1678,14 @@ def _task_summary_payload(
     design = record.design
     report = record.report or {}
     machine_data = report.get("machine", {})
-    machine_id = str(design.get("machine_type", machine_data.get("machine_id", "")))
-    machine_name = machine_data.get("machine_name") or _machine_name(machine_id)
+    machine_id = str(
+        design.get("machine_type", machine_data.get("machine_id", report.get("machine_id", "")))
+    )
+    machine_name = (
+        machine_data.get("machine_name")
+        or report.get("machine_name")
+        or _machine_name(machine_id)
+    )
     release_allowed = bool(report.get("release_allowed"))
     return {
         "task_id": record.task_id,
@@ -867,7 +1705,13 @@ def _task_summary_payload(
         "release_allowed": release_allowed,
         "derived": _task_derived_payload(report),
         "preview": _task_preview_payload(record.task_id, record.task_dir, report),
-        "files": _task_file_payload(record.task_id, record.task_dir, report, user=user),
+        "files": _task_file_payload(
+            record.task_id,
+            record.task_dir,
+            report,
+            user=user,
+            allow_release=record.status == "passed" and release_allowed,
+        ),
     }
 
 
@@ -910,56 +1754,156 @@ def _task_metrics(records: list[StoredWebTask]) -> dict[str, int]:
     }
 
 
+def _resolve_report_artifact_path(raw_path: Any, resolved_task_dir: Path) -> Path | None:
+    """Resolve an artifact path within task_dir, with relative/basename fallback for migrated tasks."""
+    if not raw_path:
+        return None
+    raw_text = str(raw_path).strip()
+    if not raw_text:
+        return None
+    try:
+        candidate = Path(raw_text).resolve()
+        if candidate.is_file() and candidate.is_relative_to(resolved_task_dir):
+            return candidate
+    except OSError:
+        pass
+
+    normalized = raw_text.replace("\\", "/")
+    task_marker = f"/{resolved_task_dir.name}/"
+    for marker, prefix in ((task_marker, ""), ("/artifacts/", "artifacts/")):
+        index = normalized.rfind(marker)
+        if index != -1:
+            suffix = normalized[index + len(marker):].lstrip("/")
+            if suffix:
+                fallback = (resolved_task_dir / f"{prefix}{suffix}").resolve(strict=False)
+                if fallback.is_file() and fallback.is_relative_to(resolved_task_dir):
+                    return fallback
+
+    basename = Path(normalized).name
+    if basename:
+        matches = [
+            item.resolve()
+            for item in resolved_task_dir.rglob("*")
+            if item.is_file() and not item.is_symlink() and item.name == basename
+        ]
+        if len(matches) == 1 and matches[0].is_relative_to(resolved_task_dir):
+            return matches[0]
+    return None
+
+
+def _build_task_file_url(task_id: str, relative_path: str) -> str:
+    return f"/api/tasks/{quote(task_id, safe='')}/files/{quote(relative_path, safe='/')}"
+
+
+def _file_entry(task_id: str, resolved_task_dir: Path, candidate: Path, label: str) -> dict[str, Any]:
+    relative_path = candidate.relative_to(resolved_task_dir).as_posix()
+    return {
+        "label": label,
+        "name": candidate.name,
+        "url": _build_task_file_url(task_id, relative_path),
+        "task_id": task_id,
+        "relative_path": relative_path,
+        "can_open": True,
+    }
+
+
 def _task_file_payload(
     task_id: str,
     task_dir: Path,
     report: dict[str, Any],
     user: AuthenticatedUser | None = None,
+    *,
+    allow_release: bool | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Expose only generated artifacts contained by the selected task."""
     files: dict[str, dict[str, Any]] = {}
+    resolved_task_dir = task_dir.resolve()
+    release_permitted = (
+        allow_release
+        if allow_release is not None
+        else (report.get("release_allowed") is not False)
+    )
     path_keys = {
         "release_dwg": "AutoCAD 2007 DWG",
         "debug_dxf": "debug DXF",
         "release_dxf": "release DXF",
         "preview_png": "截面预览图",
     }
+    paths_map = report.get("paths", {}) if isinstance(report.get("paths"), dict) else {}
     for report_key, label in path_keys.items():
-        raw_path = report.get("paths", {}).get(report_key)
-        if not raw_path:
+        if not release_permitted and report_key in {"release_dxf", "release_dwg"}:
             continue
-        candidate = Path(str(raw_path)).resolve()
-        if candidate.is_file() and candidate.is_relative_to(task_dir.resolve()):
-            relative_path = candidate.relative_to(task_dir).as_posix()
-            files[report_key] = {
-                "label": label,
-                "name": candidate.name,
-                "url": f"/api/tasks/{task_id}/files/{relative_path}",
-                "task_id": task_id,
-                "relative_path": relative_path,
-                "can_open": True,
-            }
+        raw_path = paths_map.get(report_key) or report.get(report_key)
+        candidate = _resolve_report_artifact_path(raw_path, resolved_task_dir)
+        if candidate is not None:
+            files[report_key] = _file_entry(task_id, resolved_task_dir, candidate, label)
+
     for candidate in task_dir.glob("**/*dimension_definition_point_audit.json"):
-        relative_path = candidate.relative_to(task_dir).as_posix()
-        files["dimension_audit"] = {
-            "label": "尺寸定义点审计",
-            "name": candidate.name,
-            "url": f"/api/tasks/{task_id}/files/{relative_path}",
-            "task_id": task_id,
-            "relative_path": relative_path,
-            "can_open": True,
-        }
+        if candidate.is_symlink():
+            continue
+        resolved = candidate.resolve()
+        if resolved.is_file() and resolved.is_relative_to(resolved_task_dir):
+            files["dimension_audit"] = _file_entry(
+                task_id,
+                resolved_task_dir,
+                resolved,
+                "尺寸定义点审计",
+            )
     report_path = next(iter(task_dir.glob("**/*_report.json")), None)
-    if report_path is not None:
-        relative_path = report_path.relative_to(task_dir).as_posix()
-        files["report_json"] = {
-            "label": "校验报告",
-            "name": report_path.name,
-            "url": f"/api/tasks/{task_id}/files/{relative_path}",
-            "task_id": task_id,
-            "relative_path": relative_path,
-            "can_open": True,
-        }
+    if report_path is not None and not report_path.is_symlink():
+        resolved = report_path.resolve()
+        if resolved.is_file() and resolved.is_relative_to(resolved_task_dir):
+            files["report_json"] = _file_entry(
+                task_id,
+                resolved_task_dir,
+                resolved,
+                "校验报告",
+            )
+    return files
+
+
+def _diagnostic_failure_files(
+    task_id: str,
+    task_dir: Path,
+    failure_report: dict[str, Any] | None,
+    *,
+    user: AuthenticatedUser | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Collect safe diagnostic artifacts on failure; never expose release DXF/DWG or candidates."""
+    resolved_task_dir = task_dir.resolve()
+    files = _task_file_payload(
+        task_id,
+        task_dir,
+        failure_report or {},
+        user=user,
+        allow_release=False,
+    )
+    if "debug_dxf" not in files:
+        for candidate in task_dir.glob("**/*.dxf"):
+            if candidate.is_symlink():
+                continue
+            stem_lower = candidate.stem.lower()
+            is_debug = (
+                "调试" in candidate.name
+                or stem_lower in {"debug", "debug_dxf"}
+                or stem_lower.endswith(("_debug", "-debug"))
+            )
+            if not is_debug:
+                continue
+            resolved = candidate.resolve()
+            if resolved.is_file() and resolved.is_relative_to(resolved_task_dir):
+                files["debug_dxf"] = _file_entry(task_id, resolved_task_dir, resolved, "debug DXF")
+                break
+    if "preview_png" not in files:
+        for candidate in task_dir.glob("**/*.png"):
+            if candidate.is_symlink():
+                continue
+            resolved = candidate.resolve()
+            if resolved.is_file() and resolved.is_relative_to(resolved_task_dir):
+                files["preview_png"] = _file_entry(task_id, resolved_task_dir, resolved, "截面预览图")
+                break
+    files.pop("release_dxf", None)
+    files.pop("release_dwg", None)
     return files
 
 
@@ -968,16 +1912,17 @@ def _task_preview_payload(
     task_dir: Path,
     report: dict[str, Any],
 ) -> dict[str, str] | None:
-    raw_path = report.get("paths", {}).get("preview_png")
-    if not raw_path:
+    resolved_task_dir = task_dir.resolve()
+    paths_map = report.get("paths", {}) if isinstance(report.get("paths"), dict) else {}
+    raw_path = paths_map.get("preview_png") or report.get("preview_png")
+    preview_path = _resolve_report_artifact_path(raw_path, resolved_task_dir)
+    if preview_path is None:
         return None
-    preview_path = Path(str(raw_path)).resolve()
-    if not preview_path.is_file() or not preview_path.is_relative_to(task_dir.resolve()):
-        return None
+    relative_path = preview_path.relative_to(resolved_task_dir).as_posix()
     return {
         "label": "导轨截面预览",
         "name": preview_path.name,
-        "url": f"/api/tasks/{task_id}/files/{preview_path.relative_to(task_dir).as_posix()}",
+        "url": _build_task_file_url(task_id, relative_path),
     }
 
 
@@ -988,7 +1933,10 @@ def _task_retention_days() -> int:
     except ValueError as error:
         raise HTTPException(status_code=503, detail="CAD_TASK_RETENTION_DAYS 必须是整数。") from error
     if not 0 <= retention_days <= 3650:
-        raise HTTPException(status_code=503, detail="CAD_TASK_RETENTION_DAYS 必须在 0 到 3650 之间；0 表示长期保留。")
+        raise HTTPException(
+            status_code=503,
+            detail="CAD_TASK_RETENTION_DAYS 必须在 0 到 3650 之间；0 表示长期保留。",
+        )
     return retention_days
 
 
@@ -1012,7 +1960,12 @@ def _add_autocad_2007_dwg_export(report: dict[str, Any]) -> None:
 
 
 def _populate_autocad_2007_dwg_export(report: dict[str, Any], export: dict[str, Any]) -> None:
-    export["converter_available"] = dwg_conversion_available()
+    core_console: Path | None = None
+    if dwg_conversion_available is _DEFAULT_DWG_CONVERSION_AVAILABLE:
+        core_console = find_autocad_core_console()
+        export["converter_available"] = core_console is not None
+    else:
+        export["converter_available"] = bool(dwg_conversion_available())
     if not export["converter_available"]:
         export["error"] = "未安装或未配置 AutoCAD Core Console；保留通过校验的 release DXF。"
         return
@@ -1020,10 +1973,14 @@ def _populate_autocad_2007_dwg_export(report: dict[str, Any], export: dict[str, 
     if not raw_release_path:
         export["error"] = "report.json 未包含 release_dxf 路径。"
         return
+    emit("dwg_export")
     try:
+        kwargs: dict[str, Any] = {"release_allowed": bool(report.get("release_allowed"))}
+        if core_console is not None:
+            kwargs["executable"] = core_console
         conversion = convert_release_dxf_to_autocad_2007_dwg_with_audit(
             Path(str(raw_release_path)),
-            release_allowed=bool(report.get("release_allowed")),
+            **kwargs,
         )
     except DwgConversionError as error:
         export["error"] = str(error)

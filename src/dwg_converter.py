@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import locale
 import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 from typing import Iterable
+from uuid import uuid4
 
 from desktop.runtime_paths import read_settings
 
@@ -25,6 +29,29 @@ DEFAULT_MAC_CORE_CONSOLE = Path(
     "/Applications/Autodesk/AutoCAD 2024/AutoCAD 2024.app/Contents/Helpers/"
     "AcCoreConsole.app/Contents/MacOS/AcCoreConsole"
 )
+_DEFAULT_SUBPROCESS_RUN = subprocess.run
+_AUTOCAD_REGISTRY_RELEASE_YEARS = {
+    "R17.0": "2007",
+    "R17.1": "2008",
+    "R17.2": "2009",
+    "R18.0": "2010",
+    "R18.1": "2011",
+    "R18.2": "2012",
+    "R19.0": "2013",
+    "R19.1": "2014",
+    "R20.0": "2015",
+    "R20.1": "2016",
+    "R21.0": "2017",
+    "R22.0": "2018",
+    "R23.0": "2019",
+    "R23.1": "2020",
+    "R24.0": "2021",
+    "R24.1": "2022",
+    "R24.2": "2023",
+    "R24.3": "2024",
+    "R25.0": "2025",
+    "R25.1": "2026",
+}
 
 
 class DwgConversionError(RuntimeError):
@@ -178,7 +205,7 @@ def convert_release_dxf_to_autocad_2007_dwg_with_audit(
         raise DwgConversionError("未找到可执行的 AutoCAD Core Console；release DXF 仍可使用。")
     destination.unlink(missing_ok=True)
 
-    with TemporaryDirectory(prefix="cad_dwg_export_") as temporary_directory:
+    with TemporaryDirectory(prefix="cad_dwg_export_", ignore_cleanup_errors=True) as temporary_directory:
         staging_directory = Path(temporary_directory)
         staged_source = staging_directory / "release.dxf"
         staged_destination = staging_directory / "release.dwg"
@@ -228,16 +255,21 @@ def convert_release_dxf_to_autocad_2007_dwg_with_audit(
             _modelspace_audit_script(dwg_audit_path.name),
             encoding="ascii",
         )
-        _run_core_console(
+        audit_process = _run_core_console(
             build_autocad_command(core_console, staged_audit_copy, audit_script),
             cwd=staging_directory,
             timeout_seconds=timeout_seconds,
             operation="DWG 重开校验",
         )
-        dwg_entity_count = _read_modelspace_entity_count(
-            dwg_audit_path,
-            artifact_label="DWG",
-        )
+        try:
+            dwg_entity_count = _read_modelspace_entity_count(
+                dwg_audit_path,
+                artifact_label="DWG",
+            )
+        except DwgConversionError as error:
+            raise DwgConversionError(
+                f"{error} {_core_console_diagnostic(audit_process)}"
+            ) from error
         if dwg_entity_count != source_entity_count:
             raise DwgConversionError(
                 "DWG 模型空间实体数与 release DXF 不一致"
@@ -245,7 +277,7 @@ def convert_release_dxf_to_autocad_2007_dwg_with_audit(
             )
         if dwg_version(staged_destination) != AUTOCAD_2007_DWG_VERSION:
             raise DwgConversionError("DWG 重开校验后交付文件不再是 AC1021，已拒绝输出。")
-        shutil.move(staged_destination, destination)
+        _atomic_copy_into_destination(staged_destination, destination)
     return DwgConversionResult(
         path=destination,
         source_modelspace_entity_count=source_entity_count,
@@ -333,6 +365,74 @@ def _read_modelspace_entity_count(path: Path, *, artifact_label: str) -> int:
     return count
 
 
+def _atomic_copy_into_destination(source: Path, destination: Path) -> None:
+    """Copy a verified DWG into destination's directory and atomically replace it."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(
+        f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp"
+    )
+    try:
+        shutil.copy2(source, temporary)
+        for attempt in range(8):
+            try:
+                os.replace(temporary, destination)
+                return
+            except PermissionError:
+                if attempt >= 7:
+                    raise
+                time.sleep(min(0.015 * (2**attempt), 0.2))
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _decode_console_output(raw: bytes | str | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw.replace("\x00", "")
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace").replace("\x00", "")
+    if len(raw) >= 4 and raw.count(b"\x00") > len(raw) // 4:
+        return raw.decode("utf-16-le", errors="replace").replace("\x00", "")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        preferred = locale.getpreferredencoding(False) or "utf-8"
+        return raw.decode(preferred, errors="replace")
+
+
+def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
+    if process.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+                creationflags=_subprocess_creation_flags(),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    else:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
 def _run_core_console(
     command: list[str],
     *,
@@ -341,16 +441,52 @@ def _run_core_console(
     operation: str,
 ) -> subprocess.CompletedProcess[str]:
     try:
-        completed = subprocess.run(
-            command,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-            timeout=timeout_seconds,
-            creationflags=_subprocess_creation_flags(),
-        )
+        if subprocess.run is not _DEFAULT_SUBPROCESS_RUN:
+            raw_completed = subprocess.run(
+                command,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=timeout_seconds,
+                creationflags=_subprocess_creation_flags(),
+            )
+            completed = subprocess.CompletedProcess(
+                raw_completed.args,
+                raw_completed.returncode,
+                stdout=_decode_console_output(raw_completed.stdout),
+                stderr=_decode_console_output(raw_completed.stderr),
+            )
+        else:
+            popen_kwargs: dict[str, object] = {
+                "cwd": cwd,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = _subprocess_creation_flags() | int(
+                    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                )
+            else:
+                popen_kwargs["start_new_session"] = True
+            process = subprocess.Popen(command, **popen_kwargs)  # type: ignore[arg-type]
+            try:
+                stdout_bytes, stderr_bytes = process.communicate(timeout=timeout_seconds)
+            except subprocess.TimeoutExpired as error:
+                _terminate_process_tree(process)
+                try:
+                    process.communicate(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                raise error
+            completed = subprocess.CompletedProcess(
+                command,
+                process.returncode,
+                stdout=_decode_console_output(stdout_bytes),
+                stderr=_decode_console_output(stderr_bytes),
+            )
     except subprocess.TimeoutExpired as error:
         raise DwgConversionError(
             f"AutoCAD {operation}超过 {timeout_seconds} 秒，已安全终止。"
@@ -598,7 +734,11 @@ def _windows_registry_installations() -> list[AutoCadInstallation]:
                     if candidate.name.lower() != "accoreconsole.exe":
                         candidate /= "AcCoreConsole.exe"
                     results.append(
-                        AutoCadInstallation(candidate, _version_from_path(Path(key_path + raw)), "registry")
+                        AutoCadInstallation(
+                            candidate,
+                            _version_from_path(candidate) or _version_from_registry_key(key_path),
+                            "registry",
+                        )
                     )
     return results
 
@@ -612,25 +752,30 @@ def _walk_registry(winreg: object, hive: object, root: str, *, max_depth: int):
         except OSError:
             continue
         values: dict[str, object] = {}
-        index = 0
-        while True:
-            try:
-                name, value, _ = winreg.EnumValue(key, index)  # type: ignore[attr-defined]
-            except OSError:
-                break
-            values[name] = value
-            index += 1
-        yield key_path, values
-        if depth < max_depth:
+        children: list[str] = []
+        try:
             index = 0
             while True:
                 try:
-                    child = winreg.EnumKey(key, index)  # type: ignore[attr-defined]
+                    name, value, _ = winreg.EnumValue(key, index)  # type: ignore[attr-defined]
                 except OSError:
                     break
-                stack.append((f"{key_path}\\{child}", depth + 1))
+                values[name] = value
                 index += 1
-        winreg.CloseKey(key)  # type: ignore[attr-defined]
+            if depth < max_depth:
+                index = 0
+                while True:
+                    try:
+                        child = winreg.EnumKey(key, index)  # type: ignore[attr-defined]
+                    except OSError:
+                        break
+                    children.append(f"{key_path}\\{child}")
+                    index += 1
+        finally:
+            winreg.CloseKey(key)  # type: ignore[attr-defined]
+        for child_path in children:
+            stack.append((child_path, depth + 1))
+        yield key_path, values
 
 
 def _windows_common_installations() -> list[AutoCadInstallation]:
@@ -655,8 +800,16 @@ def _unique_paths(paths: Iterable[Path]) -> list[Path]:
     return list(unique.values())
 
 
+def _version_from_registry_key(key_path: str) -> str | None:
+    match = re.search(r"(?:^|[\\/])(R\d+\.\d+)(?:$|[\\/])", key_path, re.IGNORECASE)
+    if match is None:
+        return None
+    return _AUTOCAD_REGISTRY_RELEASE_YEARS.get(match.group(1).upper())
+
+
 def _version_from_path(path: Path) -> str | None:
-    matches = re.findall(r"(?<!\d)(20\d{2})(?!\d)", str(path))
+    cleaned = re.sub(r"ACAD-\d+(?::\d+)?", "", str(path), flags=re.IGNORECASE)
+    matches = re.findall(r"(?<!\d)(20(?:0[7-9]|[1-9]\d))(?!\d)", cleaned)
     return matches[-1] if matches else None
 
 

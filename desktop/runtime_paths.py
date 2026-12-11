@@ -8,12 +8,21 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import threading
+import time
+from typing import Any
+from uuid import uuid4
 
 
 APP_DIRECTORY_NAME = "FormingGrinderCAD"
 DESKTOP_MODE_ENV = "CAD_DESKTOP_MODE"
 APP_DATA_ROOT_ENV = "CAD_APP_DATA_ROOT"
 RESOURCE_ROOT_ENV = "CAD_RESOURCE_ROOT"
+DEFAULT_LOG_MAX_BYTES = 1_048_576
+_ATOMIC_REPLACE_ATTEMPTS = 8
+_ATOMIC_READ_ATTEMPTS = 6
+_RETRY_BASE_DELAY_SECONDS = 0.015
+_RETRY_MAX_DELAY_SECONDS = 0.2
 
 
 @dataclass(frozen=True)
@@ -93,6 +102,78 @@ def get_runtime_paths(*, create: bool = True, migrate: bool = True) -> RuntimePa
     return paths
 
 
+def atomic_write_text(
+    target: Path,
+    content: str,
+    *,
+    encoding: str = "utf-8",
+    max_attempts: int = _ATOMIC_REPLACE_ATTEMPTS,
+    base_delay: float = _RETRY_BASE_DELAY_SECONDS,
+) -> None:
+    """Atomically write text using a unique temp file and bounded Windows retry."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(
+        f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid4().hex}.tmp"
+    )
+    try:
+        temporary.write_text(content, encoding=encoding)
+        for attempt in range(max(1, max_attempts)):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:
+                if attempt >= max_attempts - 1:
+                    raise
+                time.sleep(min(base_delay * (2**attempt), _RETRY_MAX_DELAY_SECONDS))
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def read_text_with_retry(
+    path: Path,
+    *,
+    encoding: str = "utf-8",
+    max_attempts: int = _ATOMIC_READ_ATTEMPTS,
+    base_delay: float = _RETRY_BASE_DELAY_SECONDS,
+) -> str:
+    """Read a UTF-8 file while retrying transient Windows PermissionError locks."""
+    for attempt in range(max(1, max_attempts)):
+        try:
+            return path.read_text(encoding=encoding)
+        except FileNotFoundError:
+            raise
+        except PermissionError:
+            if attempt >= max_attempts - 1:
+                raise
+            time.sleep(min(base_delay * (2**attempt), _RETRY_MAX_DELAY_SECONDS))
+    raise OSError(f"Unable to read {path}")
+
+
+def append_bounded_log(
+    log_path: Path,
+    text: str,
+    *,
+    max_bytes: int = DEFAULT_LOG_MAX_BYTES,
+) -> None:
+    """Append log text with simple single-backup size rotation."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if log_path.is_file() and log_path.stat().st_size >= max_bytes:
+            rotated = log_path.with_name(f"{log_path.name}.1")
+            try:
+                os.replace(log_path, rotated)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(text)
+
+
 def migrate_legacy_tasks(paths: RuntimePaths) -> int:
     """Copy legacy source-mode tasks once; never remove or overwrite originals."""
     marker = paths.app_data_root / ".legacy_tasks_migrated.json"
@@ -108,18 +189,92 @@ def migrate_legacy_tasks(paths: RuntimePaths) -> int:
             if destination.exists():
                 continue
             shutil.copytree(source, destination)
+            _rebase_migrated_task_reports(source, destination)
             copied += 1
-    marker.write_text(
+    atomic_write_text(
+        marker,
         json.dumps({"source": str(legacy_root), "copied_tasks": copied}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
     return copied
+
+
+def _rebase_migrated_task_reports(source_task_dir: Path, destination_task_dir: Path) -> None:
+    """Rebase absolute artifact paths inside migrated report JSON files."""
+    source_candidates = (source_task_dir, source_task_dir.resolve())
+    destination_resolved = destination_task_dir.resolve()
+    for report_path in destination_task_dir.glob("**/*_report.json"):
+        if report_path.is_symlink():
+            continue
+        try:
+            payload = json.loads(read_text_with_retry(report_path))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        changed = False
+        paths_map = payload.get("paths")
+        if isinstance(paths_map, dict):
+            for key, raw_value in list(paths_map.items()):
+                rebased = _rebase_path_value(raw_value, source_candidates, destination_resolved)
+                if rebased is not None and rebased != raw_value:
+                    paths_map[key] = rebased
+                    changed = True
+        for top_key in ("debug_dxf", "release_dxf", "release_dwg", "preview_png"):
+            if top_key in payload:
+                rebased = _rebase_path_value(payload[top_key], source_candidates, destination_resolved)
+                if rebased is not None and rebased != payload[top_key]:
+                    payload[top_key] = rebased
+                    changed = True
+        inspection = payload.get("inspection")
+        if isinstance(inspection, dict) and "dxf_path" in inspection:
+            rebased = _rebase_path_value(inspection["dxf_path"], source_candidates, destination_resolved)
+            if rebased is not None and rebased != inspection["dxf_path"]:
+                inspection["dxf_path"] = rebased
+                changed = True
+        if changed:
+            try:
+                atomic_write_text(
+                    report_path,
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                )
+            except OSError:
+                pass
+
+
+def _rebase_path_value(
+    raw_value: Any,
+    source_candidates: tuple[Path, ...],
+    destination_resolved: Path,
+) -> str | None:
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return None
+    raw_path = Path(raw_value)
+    for source_root in source_candidates:
+        for candidate in (raw_path, raw_path.resolve(strict=False)):
+            try:
+                relative = candidate.relative_to(source_root)
+            except ValueError:
+                continue
+            rebased = (destination_resolved / relative).resolve(strict=False)
+            if rebased.is_relative_to(destination_resolved) and rebased.exists():
+                return str(rebased)
+    # Fallback: match unique filename inside migrated task directory.
+    basename = Path(raw_value.replace("\\", "/")).name
+    if basename:
+        matches = [
+            item.resolve()
+            for item in destination_resolved.rglob("*")
+            if item.is_file() and not item.is_symlink() and item.name == basename
+        ]
+        if len(matches) == 1 and matches[0].is_relative_to(destination_resolved):
+            return str(matches[0])
+    return None
 
 
 def read_settings(paths: RuntimePaths | None = None) -> dict[str, object]:
     target = (paths or get_runtime_paths()).settings
     try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
+        payload = json.loads(read_text_with_retry(target))
     except (FileNotFoundError, OSError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
@@ -127,9 +282,7 @@ def read_settings(paths: RuntimePaths | None = None) -> dict[str, object]:
 
 def write_settings(payload: dict[str, object], paths: RuntimePaths | None = None) -> None:
     target = (paths or get_runtime_paths()).settings
-    temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(target)
+    atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def clear_runtime_temp(paths: RuntimePaths | None = None) -> None:
@@ -137,7 +290,10 @@ def clear_runtime_temp(paths: RuntimePaths | None = None) -> None:
     runtime = paths or get_runtime_paths()
     if runtime.temp.exists():
         for entry in runtime.temp.iterdir():
-            if entry.is_dir() and not entry.is_symlink():
-                shutil.rmtree(entry)
-            else:
-                entry.unlink(missing_ok=True)
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink(missing_ok=True)
+            except OSError:
+                continue

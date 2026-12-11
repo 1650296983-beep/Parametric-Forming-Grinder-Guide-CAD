@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import ast
+import re
 
 from desktop.runtime_paths import resource_root
 from .global_rules import DEFAULT_WHEEL_RADIUS
@@ -10,6 +11,7 @@ from .side_view_config import SideViewLayoutConfig
 
 
 TEMPLATE_ROOT = resource_root() / "templates"
+_MACHINE_ID_PATTERN = re.compile(r"^[a-z0-9_]+$")
 
 
 @dataclass(frozen=True)
@@ -90,10 +92,17 @@ class MachineConfig:
 
 
 def load_machine_config(machine_id: str) -> MachineConfig:
+    if not isinstance(machine_id, str) or not _MACHINE_ID_PATTERN.fullmatch(machine_id):
+        raise ValueError(f"无效的机台标识：{machine_id!r}")
+    template_root = TEMPLATE_ROOT.resolve()
     config_dir = TEMPLATE_ROOT / machine_id
+    resolved_config_dir = config_dir.resolve()
+    if resolved_config_dir.parent != template_root:
+        raise FileNotFoundError(f"Machine config not found: {machine_id}")
     config_path = config_dir / "config.yaml"
-    if not config_path.exists():
-        raise FileNotFoundError(f"Machine config not found: {config_path}")
+    resolved_config_path = config_path.resolve()
+    if not config_path.is_file() or resolved_config_path.parent != resolved_config_dir:
+        raise FileNotFoundError(f"Machine config not found: {machine_id}")
     raw = _parse_simple_yaml(config_path)
     layout_raw = raw.get("layout", {})
     return MachineConfig(

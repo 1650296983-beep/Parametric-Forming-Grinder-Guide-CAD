@@ -354,3 +354,129 @@ def test_windows_subprocess_hides_console(tmp_path: Path, monkeypatch) -> None:
 
     assert len(captured) == 2
     assert all(item["creationflags"] == 0x08000000 for item in captured)
+
+
+def test_reopen_audit_failure_includes_core_console_diagnostic(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    source = tmp_path / "release.dxf"
+    _write_release_dxf(source)
+
+    def fail_on_reopen(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        working_directory = Path(str(kwargs["cwd"]))
+        script_name = Path(command[4]).name
+        if script_name == "save_autocad_2007.scr":
+            (working_directory / "release.dwg").write_bytes(b"AC1021verified-dwg")
+            (working_directory / dwg_converter.SOURCE_MODELSPACE_AUDIT_FILENAME).write_text(
+                "1", encoding="ascii"
+            )
+            return subprocess.CompletedProcess(command, 0, stdout="saved", stderr="")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout="Reopen audit script failed: Lisp error",
+            stderr="",
+        )
+
+    monkeypatch.setattr(dwg_converter.subprocess, "run", fail_on_reopen)
+    with pytest.raises(DwgConversionError, match="Reopen audit script failed"):
+        convert_release_dxf_to_autocad_2007_dwg(
+            source,
+            release_allowed=True,
+            executable=_fake_console(tmp_path),
+        )
+    assert not source.with_suffix(".dwg").exists()
+
+
+def test_decode_console_output_handles_utf16le_and_utf8() -> None:
+    utf16_bom = "AutoCAD 保存完成".encode("utf-16")
+    utf16_no_bom = "CoreConsole OK".encode("utf-16-le")
+    utf8_bytes = "转换成功".encode("utf-8")
+
+    assert dwg_converter._decode_console_output(utf16_bom) == "AutoCAD 保存完成"
+    assert dwg_converter._decode_console_output(utf16_no_bom) == "CoreConsole OK"
+    assert dwg_converter._decode_console_output(utf8_bytes) == "转换成功"
+
+
+def test_registry_walk_closes_handles_and_avoids_acad_2001_year_misparse(
+    monkeypatch,
+) -> None:
+    closed_handles: list[str] = []
+    tree = {
+        r"SOFTWARE\Autodesk\AutoCAD": ({"": ""}, ["R23.0"]),
+        r"SOFTWARE\Autodesk\AutoCAD\R23.0": ({}, ["ACAD-2001:409"]),
+        r"SOFTWARE\Autodesk\AutoCAD\R23.0\ACAD-2001:409": (
+            {"AcadLocation": r"C:\CAD\Core"},
+            [],
+        ),
+    }
+
+    class FakeWinReg:
+        HKEY_LOCAL_MACHINE = 1
+        HKEY_CURRENT_USER = 2
+
+        @staticmethod
+        def OpenKey(_hive, path):
+            if path not in tree:
+                raise OSError("missing")
+            return path
+
+        @staticmethod
+        def EnumValue(handle, index):
+            items = list(tree[handle][0].items())
+            if index >= len(items):
+                raise OSError("done")
+            k, v = items[index]
+            return k, v, 1
+
+        @staticmethod
+        def EnumKey(handle, index):
+            children = tree[handle][1]
+            if index >= len(children):
+                raise OSError("done")
+            return children[index]
+
+        @staticmethod
+        def CloseKey(handle):
+            closed_handles.append(handle)
+
+    gen = dwg_converter._walk_registry(
+        FakeWinReg,
+        FakeWinReg.HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Autodesk\AutoCAD",
+        max_depth=3,
+    )
+    first = next(gen)
+    assert first[0] == r"SOFTWARE\Autodesk\AutoCAD"
+    # Key is already closed before yielding, so stopping early leaks zero handles.
+    gen.close()
+    assert closed_handles == [r"SOFTWARE\Autodesk\AutoCAD"]
+
+    assert dwg_converter._version_from_path(Path(r"C:\CAD\ACAD-2001\AcCoreConsole.exe")) is None
+    assert (
+        dwg_converter._version_from_registry_key(
+            r"SOFTWARE\Autodesk\AutoCAD\R23.0\ACAD-2001:409"
+        )
+        == "2019"
+    )
+
+
+def test_atomic_copy_cleans_up_temp_file_on_replace_failure(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    staged = tmp_path / "staged.dwg"
+    staged.write_bytes(b"AC1021ok")
+    dest = tmp_path / "final.dwg"
+
+    def fail_replace(_src, _dst):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(dwg_converter.os, "replace", fail_replace)
+    monkeypatch.setattr(dwg_converter.time, "sleep", lambda _d: None)
+    with pytest.raises(PermissionError):
+        dwg_converter._atomic_copy_into_destination(staged, dest)
+
+    assert not dest.exists()
+    assert not list(tmp_path.glob("*.tmp"))

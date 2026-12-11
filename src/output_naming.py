@@ -24,7 +24,8 @@ _FILENAME_TRANSLATION = str.maketrans(
         ")": "）",
     }
 )
-_MAX_FILENAME_BYTES = 220
+_MAX_ARTIFACT_SUFFIX_BYTES = len("_dimension_definition_point_audit.json".encode("utf-8"))
+_MAX_FILENAME_BYTES = 255 - _MAX_ARTIFACT_SUFFIX_BYTES
 _TOLERANCE_ANNOTATION = re.compile(r"[（(][^（）()]*[+-]\s*(?:\d|\.)[^（）()]*[）)]")
 
 

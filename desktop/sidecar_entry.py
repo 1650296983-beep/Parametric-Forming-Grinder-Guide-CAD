@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -10,13 +11,22 @@ import socket
 import sys
 import traceback
 
-from desktop.runtime_paths import get_runtime_paths
+from desktop.runtime_paths import (
+    append_bounded_log,
+    atomic_write_text,
+    clear_runtime_temp,
+    get_runtime_paths,
+)
 from desktop.version import APP_VERSION
 
 
 def _serve(port: int, status_file: Path | None) -> int:
     os.environ.setdefault("CAD_DESKTOP_MODE", "1")
     runtime = get_runtime_paths()
+    try:
+        clear_runtime_temp(runtime)
+    except OSError:
+        pass
     os.environ["CAD_APP_DATA_ROOT"] = str(runtime.app_data_root)
     os.environ["MPLCONFIGDIR"] = str(runtime.temp / "matplotlib")
     Path(os.environ["MPLCONFIGDIR"]).mkdir(parents=True, exist_ok=True)
@@ -25,36 +35,42 @@ def _serve(port: int, status_file: Path | None) -> int:
     from src.web_api import app
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind(("127.0.0.1", port))
-    listener.listen(128)
-    selected_port = int(listener.getsockname()[1])
-    payload = {
-        "event": "sidecar_listening",
-        "host": "127.0.0.1",
-        "port": selected_port,
-        "version": APP_VERSION,
-    }
-    if status_file is not None:
-        status_file.parent.mkdir(parents=True, exist_ok=True)
-        temporary_status = status_file.with_suffix(".tmp")
-        temporary_status.write_text(json.dumps(payload, ensure_ascii=True), encoding="utf-8")
-        temporary_status.replace(status_file)
-    if sys.stdout is not None:
-        print(json.dumps(payload, ensure_ascii=True), flush=True)
-    config = uvicorn.Config(
-        app,
-        host="127.0.0.1",
-        port=selected_port,
-        log_level="warning",
-        access_log=False,
-        server_header=False,
-    )
-    server = uvicorn.Server(config)
-    app.state.request_desktop_shutdown = lambda: setattr(server, "should_exit", True)
-    server.run(sockets=[listener])
-    if status_file is not None:
-        status_file.unlink(missing_ok=True)
+    try:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", port))
+        listener.listen(128)
+        selected_port = int(listener.getsockname()[1])
+        payload = {
+            "event": "sidecar_listening",
+            "host": "127.0.0.1",
+            "port": selected_port,
+            "version": APP_VERSION,
+        }
+        if status_file is not None:
+            atomic_write_text(status_file, json.dumps(payload, ensure_ascii=True))
+        if sys.stdout is not None:
+            print(json.dumps(payload, ensure_ascii=True), flush=True)
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=selected_port,
+            log_level="warning",
+            access_log=False,
+            server_header=False,
+        )
+        server = uvicorn.Server(config)
+        app.state.request_desktop_shutdown = lambda: setattr(server, "should_exit", True)
+        server.run(sockets=[listener])
+    finally:
+        try:
+            listener.close()
+        except OSError:
+            pass
+        if status_file is not None:
+            try:
+                status_file.unlink(missing_ok=True)
+            except OSError:
+                pass
     return 0
 
 
@@ -76,16 +92,22 @@ def main() -> int:
             if sys.stderr is not None:
                 print(str(error), file=sys.stderr)
             return 1
-        except Exception:
-            # Windowed executables can have no stderr. Preserve the traceback
-            # before PyInstaller displays an unexpected-exception dialog.
+        except Exception as error:
+            # Never re-raise into the windowed PyInstaller bootloader, which
+            # would block the worker behind a modal Win32 MessageBoxW dialog.
+            timestamp = datetime.now(tz=timezone.utc).isoformat()
+            details = f"[{timestamp}] {traceback.format_exc()}\n"
             try:
                 error_log = get_runtime_paths().logs / "generator_error.log"
-                with error_log.open("a", encoding="utf-8") as stream:
-                    traceback.print_exc(file=stream)
+                append_bounded_log(error_log, details)
             except OSError:
                 pass
-            raise
+            if sys.stderr is not None:
+                print(
+                    f"生成进程发生未预期异常（{type(error).__name__}）：{error}",
+                    file=sys.stderr,
+                )
+            return 1
 
     parser = argparse.ArgumentParser(description="Forming Grinder CAD localhost sidecar")
     parser.add_argument("--port", type=int, default=0)

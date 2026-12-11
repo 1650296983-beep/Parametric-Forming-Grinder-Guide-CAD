@@ -148,9 +148,18 @@ def test_actual_job_has_one_history_id_snapshot_and_final_release_scene(job_envi
     assert final_path.is_file()
     assert progress['scene'] == scene_from_dxf(final_path, load_machine_config(machine_id), source='release_dxf')
     stages = [event['stage'] for event in progress['events']]
-    assert stages == ['queued', 'preparing', 'outline', 'cavity', 'dimensions', 'candidate', 'preview', 'validation', 'promotion', 'complete']
+    expected_stages = [
+        'queued', 'preparing', 'outline', 'cavity', 'dimensions',
+        'candidate', 'preview', 'validation', 'promotion',
+    ]
+    if result.get('dwg_export', {}).get('converter_available'):
+        expected_stages.append('dwg_export')
+    expected_stages.append('complete')
+    assert stages == expected_stages
     assert all(event['status'] == 'completed' for event in progress['events'])
     assert result['release_allowed'] is True
+    assert result['audit_summary']['release_allowed'] is True
+    assert 'dwg_export' in result
 
 
 def test_failure_keeps_real_stage_and_does_not_expose_candidate(job_environment, monkeypatch):
@@ -264,3 +273,165 @@ def test_queue_capacity_and_task_paths_are_scoped_to_output_root(job_environment
     assert second_progress['error'] == str(other_root.resolve())
     assert WebTaskRepository(job_environment).get(first['task_id']).status == 'failed'
     assert WebTaskRepository(other_root).get(second['task_id']).status == 'failed'
+
+
+def test_fail_with_empty_message_still_marks_progress_failed(tmp_path: Path) -> None:
+    task_dir = tmp_path / 'emptyerr0001'
+    task_dir.mkdir()
+    with progress_context(task_dir):
+        emit('queued')
+        emit('validation')
+        fail('')
+
+    payload = read_progress(task_dir)
+    assert payload is not None
+    assert payload['status'] == 'failed'
+    assert payload['stage'] == 'validation'
+    assert payload['events'][-1]['status'] == 'failed'
+    assert payload['message']
+
+
+def test_recover_interrupted_jobs_cleans_all_orphan_running_variants(job_environment: Path) -> None:
+    # 1) Missing generation_progress.json (e.g. crash during sync /generate).
+    id_no_progress, dir_no_progress, _ = api._initialize_task(design(), LOCAL_ADMIN)
+
+    # 2) Progress already failed before repository.finish ran.
+    id_failed_progress, dir_failed_progress, _ = api._initialize_task(design(), LOCAL_ADMIN)
+    with progress_context(dir_failed_progress):
+        emit('validation')
+        fail('校验失败原因为尺寸超差')
+
+    # 3) Progress already passed with valid report & release DXF before repository.finish ran.
+    id_passed_progress, dir_passed_progress, _ = api._initialize_task(design(), LOCAL_ADMIN)
+    release_file = dir_passed_progress / 'artifacts' / 'ok.dxf'
+    release_file.parent.mkdir(parents=True)
+    release_file.write_bytes(b'release')
+    (dir_passed_progress / 'artifacts' / 'ok_report.json').write_text(
+        json.dumps({'release_allowed': True, 'paths': {'release_dxf': str(release_file)}}),
+        encoding='utf-8',
+    )
+    with progress_context(dir_passed_progress):
+        emit('complete', complete=True)
+
+    api.recover_interrupted_jobs()
+    repo = WebTaskRepository(job_environment)
+
+    rec_no_progress = repo.get(id_no_progress)
+    assert rec_no_progress is not None and rec_no_progress.status == 'failed'
+    rec_failed = repo.get(id_failed_progress)
+    assert rec_failed is not None and rec_failed.status == 'failed'
+    assert '尺寸超差' in (rec_failed.error or '')
+    rec_passed = repo.get(id_passed_progress)
+    assert rec_passed is not None and rec_passed.status == 'passed'
+
+
+def test_finish_passed_happens_only_after_scene_and_complete_emit(
+    job_environment: Path,
+    monkeypatch,
+) -> None:
+    status_during_scene: list[str] = []
+
+    def fake_generate(request, user, *, initialized_task):
+        task_id, task_dir, _ = initialized_task
+        release = task_dir / 'artifacts' / 'final.dxf'
+        release.parent.mkdir(parents=True, exist_ok=True)
+        release.write_bytes(b'dxf')
+        report = {
+            'release_allowed': True,
+            'paths': {'release_dxf': str(release)},
+            'inspection': {'release_allowed': True, 'checks': []},
+            'dimension_definition_point_audit': {'release_allowed': True, 'dimensions': []},
+        }
+        return {'task_id': task_id, 'ok': True, 'release_allowed': True, 'report': report}
+
+    def fake_scene(path, _machine, *, source):
+        task_id = path.parents[1].name
+        rec = WebTaskRepository(job_environment).get(task_id)
+        status_during_scene.append(rec.status if rec else 'missing')
+        return {'source': source, 'units': 'mm', 'coordinate_system': 'svg_y_down', 'views': []}
+
+    monkeypatch.setattr(api, 'generate_design', fake_generate)
+    monkeypatch.setattr(api, 'scene_from_dxf', fake_scene)
+    monkeypatch.setattr(api, 'validate_design', lambda value: {})
+
+    response = api.create_generation_job(api.GenerationRequest(design=design()), LOCAL_ADMIN)
+    api._GENERATION_WORKER.submit(lambda: None).result(timeout=10)
+
+    assert status_during_scene == ['running']
+    assert WebTaskRepository(job_environment).get(response['task_id']).status == 'passed'
+
+
+def test_cancel_queued_job_marks_failed_and_releases_slot(
+    job_environment: Path,
+    monkeypatch,
+) -> None:
+    started, release = Event(), Event()
+
+    def blocked_generator(request, user, *, initialized_task):
+        started.set()
+        assert release.wait(timeout=10)
+        return {'ok': False, 'release_allowed': False, 'stderr': 'first done'}
+
+    monkeypatch.setattr(api, 'generate_design', blocked_generator)
+    monkeypatch.setattr(api, 'validate_design', lambda value: {})
+    monkeypatch.setattr(api, '_JOB_CAPACITY', 2)
+
+    first = api.create_generation_job(api.GenerationRequest(design=design()), LOCAL_ADMIN)
+    assert started.wait(timeout=2)
+    second = api.create_generation_job(api.GenerationRequest(design=design()), LOCAL_ADMIN)
+
+    cancelled = api.cancel_generation_task(second['task_id'], LOCAL_ADMIN)
+    assert cancelled['cancelled'] is True
+    assert cancelled['status'] == 'failed'
+    assert WebTaskRepository(job_environment).get(second['task_id']).status == 'failed'
+    assert api.get_generation_progress(second['task_id'], LOCAL_ADMIN)['status'] == 'failed'
+
+    # Released slot allows enqueueing another job immediately while first is still running.
+    third = api.create_generation_job(api.GenerationRequest(design=design()), LOCAL_ADMIN)
+    assert len(third['task_id']) == 12
+
+    release.set()
+    api._GENERATION_WORKER.submit(lambda: None).result(timeout=10)
+    assert WebTaskRepository(job_environment).get(first['task_id']).status == 'failed'
+    assert WebTaskRepository(job_environment).get(third['task_id']).status == 'failed'
+
+
+def test_progress_emit_preserves_prior_events_across_transient_read_lock(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import src.generation_progress as progress_mod
+
+    task_dir = tmp_path / 'locktest0001'
+    task_dir.mkdir()
+    with progress_context(task_dir):
+        emit('queued')
+        emit('preparing')
+        monkeypatch.setattr(progress_mod, 'read_progress', lambda _dir: None)
+        emit('validation')
+
+    monkeypatch.undo()
+    payload = read_progress(task_dir)
+    assert payload is not None
+    assert [event['stage'] for event in payload['events']] == ['queued', 'preparing', 'validation']
+
+
+def test_lifespan_shutdown_closes_worker_and_recreates_on_next_boot(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    monkeypatch.setattr(api, 'WEB_OUTPUT_ROOT', tmp_path)
+    worker = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(api, '_GENERATION_WORKER', worker)
+
+    async def exercise():
+        async with api._application_lifespan(api.app):
+            assert not getattr(api._GENERATION_WORKER, '_shutdown', False)
+        assert getattr(worker, '_shutdown', False) is True
+        async with api._application_lifespan(api.app):
+            assert api._GENERATION_WORKER is not worker
+            assert not getattr(api._GENERATION_WORKER, '_shutdown', False)
+
+    asyncio.run(exercise())
