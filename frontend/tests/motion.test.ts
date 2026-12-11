@@ -11,6 +11,7 @@ import {
   isSpringPointerEvent,
   mapGenerationStageToDraftingPhase,
   prefersReducedMotion,
+  shouldSnapStepperOnResize,
   supportsFinePointer,
 } from "../src/motion.ts";
 
@@ -237,4 +238,62 @@ test("animateGateAuditDots safely no-ops for null container or reduced motion", 
   } finally {
     (globalThis as unknown as { window: unknown }).window = originalWindow;
   }
+});
+
+test("shouldSnapStepperOnResize ignores initial/same-size callbacks and snaps on real resize or first reveal", () => {
+  // Hidden container (e.g. display:none tab switch) never snaps
+  assert.equal(
+    shouldSnapStepperOnResize(
+      { width: 1200, height: 56 },
+      { width: 0, height: 0 },
+      true,
+    ),
+    false,
+  );
+
+  // First reveal after hidden mount snaps into place without load jump
+  assert.equal(
+    shouldSnapStepperOnResize(null, { width: 1200, height: 56 }, false),
+    true,
+  );
+
+  // Already positioned with identical size (initial ResizeObserver delivery) must NOT kill glide
+  assert.equal(
+    shouldSnapStepperOnResize(
+      { width: 1200, height: 56 },
+      { width: 1200, height: 56 },
+      true,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldSnapStepperOnResize(
+      { width: 1200, height: 56 },
+      { width: 1200.2, height: 56.1 },
+      true,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldSnapStepperOnResize(null, { width: 1200, height: 56 }, true),
+    false,
+  );
+
+  // Genuine width or height change snaps cleanly to prevent drift
+  assert.equal(
+    shouldSnapStepperOnResize(
+      { width: 1200, height: 56 },
+      { width: 960, height: 56 },
+      true,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldSnapStepperOnResize(
+      { width: 1200, height: 56 },
+      { width: 1200, height: 64 },
+      true,
+    ),
+    true,
+  );
 });

@@ -380,57 +380,114 @@ export function usePointerSpringPress(): void {
    2. Interruptible Stepper Indicator Glide (Step 1 <-> 2 <-> 3)
    ========================================================================= */
 
+export interface BoxSizeLike {
+  width: number;
+  height: number;
+}
+
+/**
+ * Guard ResizeObserver / resize callbacks so initial observation or same-size
+ * notifications never kill an active 240ms stepper glide tween, while still
+ * snapping on genuine container resizes or first reveal from display:none.
+ */
+export function shouldSnapStepperOnResize(
+  previousSize: BoxSizeLike | null,
+  nextSize: BoxSizeLike,
+  isPositioned: boolean,
+): boolean {
+  if (nextSize.width <= 0 || nextSize.height <= 0) return false;
+  if (!isPositioned) return true;
+  if (!previousSize) return false;
+  return (
+    Math.abs(nextSize.width - previousSize.width) > 0.5 ||
+    Math.abs(nextSize.height - previousSize.height) > 0.5
+  );
+}
+
 export function useStepperGlide(
   containerRef: RefObject<HTMLElement | null>,
   indicatorRef: RefObject<HTMLElement | null>,
   activeStep: number,
 ): void {
   const positionedRef = useRef(false);
+  const activeStepRef = useRef(activeStep);
+  activeStepRef.current = activeStep;
+  const lastSizeRef = useRef<BoxSizeLike | null>(null);
 
-  useLayoutEffect(() => {
+  const measureAndMove = (step: number, instant: boolean) => {
     const container = containerRef.current;
     const indicator = indicatorRef.current;
     if (!container || !indicator) return;
 
-    const measureAndMove = (instant: boolean) => {
-      const anchor = container.querySelector<HTMLElement>(
-        `[data-step-anchor="${activeStep}"]`,
-      );
-      if (!anchor) return;
-      const containerRect = container.getBoundingClientRect();
-      const anchorRect = anchor.getBoundingClientRect();
-      if (containerRect.width <= 0 || anchorRect.width <= 0) return;
+    const anchor = container.querySelector<HTMLElement>(
+      `[data-step-anchor="${step}"]`,
+    );
+    if (!anchor) return;
+    const containerRect = container.getBoundingClientRect();
+    const anchorRect = anchor.getBoundingClientRect();
+    if (containerRect.width <= 0 || anchorRect.width <= 0) return;
 
-      const x = anchorRect.left - containerRect.left;
-      const y = anchorRect.top - containerRect.top;
-      const width = anchorRect.width;
-      const height = anchorRect.height;
-
-      const shouldSnap = instant || !positionedRef.current || prefersReducedMotion();
-      positionedRef.current = true;
-
-      if (shouldSnap) {
-        gsap.killTweensOf(indicator);
-        gsap.set(indicator, { x, y, width, height, opacity: 1 });
-        return;
-      }
-
-      gsap.to(indicator, {
-        x,
-        y,
-        width,
-        height,
-        opacity: 1,
-        duration: STEPPER_GLIDE_CONFIG.duration,
-        ease: STEPPER_GLIDE_CONFIG.ease,
-        overwrite: "auto",
-      });
+    lastSizeRef.current = {
+      width: containerRect.width,
+      height: containerRect.height,
     };
 
-    // First visible mount snaps directly without load animation; step changes glide interruptibly.
-    measureAndMove(false);
+    const x = anchorRect.left - containerRect.left;
+    const y = anchorRect.top - containerRect.top;
+    const width = anchorRect.width;
+    const height = anchorRect.height;
 
-    const onResize = () => measureAndMove(true);
+    const shouldSnap =
+      instant || !positionedRef.current || prefersReducedMotion();
+    positionedRef.current = true;
+
+    if (shouldSnap) {
+      gsap.killTweensOf(indicator);
+      gsap.set(indicator, { x, y, width, height, opacity: 1 });
+      return;
+    }
+
+    gsap.to(indicator, {
+      x,
+      y,
+      width,
+      height,
+      opacity: 1,
+      duration: STEPPER_GLIDE_CONFIG.duration,
+      ease: STEPPER_GLIDE_CONFIG.ease,
+      overwrite: "auto",
+    });
+  };
+  const measureAndMoveRef = useRef(measureAndMove);
+  measureAndMoveRef.current = measureAndMove;
+
+  // Step transition effect: snaps on first visible mount, glides full 240ms on step switches.
+  useLayoutEffect(() => {
+    measureAndMoveRef.current(activeStep, false);
+  }, [containerRef, indicatorRef, activeStep]);
+
+  // Mount-only resize observer: never re-instantiated on activeStep changes so
+  // the initial RO callback cannot abort an in-flight stepper glide.
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const onResize = () => {
+      const rect = container.getBoundingClientRect();
+      const nextSize = { width: rect.width, height: rect.height };
+      const shouldSnap = shouldSnapStepperOnResize(
+        lastSizeRef.current,
+        nextSize,
+        positionedRef.current,
+      );
+      if (nextSize.width > 0 && nextSize.height > 0) {
+        lastSizeRef.current = nextSize;
+      }
+      if (shouldSnap) {
+        measureAndMoveRef.current(activeStepRef.current, true);
+      }
+    };
+
     let observer: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       observer = new ResizeObserver(onResize);
@@ -441,17 +498,11 @@ export function useStepperGlide(
     return () => {
       observer?.disconnect();
       window.removeEventListener("resize", onResize);
-    };
-  }, [containerRef, indicatorRef, activeStep]);
-
-  useEffect(
-    () => () => {
       if (indicatorRef.current) {
         gsap.killTweensOf(indicatorRef.current);
       }
-    },
-    [indicatorRef],
-  );
+    };
+  }, [containerRef, indicatorRef]);
 }
 
 /* =========================================================================
