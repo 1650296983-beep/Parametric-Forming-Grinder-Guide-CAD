@@ -376,10 +376,18 @@ def test_open_task_file_uses_authorized_local_artifact(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
-    task_dir = tmp_path / "abc123def456" / "artifacts" / "dxf"
+    task_root = tmp_path / "abc123def456"
+    task_dir = task_root / "artifacts" / "dxf"
     task_dir.mkdir(parents=True)
     release = task_dir / "guide.dxf"
     release.write_bytes(b"release")
+    (task_root / "input.json").write_text(
+        json.dumps(_triple_single_block_request().model_dump()),
+        encoding="utf-8",
+    )
+    repository = WebTaskRepository(tmp_path)
+    repository.initialize(task_root, task_id="abc123def456", created_by="local-admin")
+    repository.finish(task_root, status="passed")
     opened: list[Path] = []
     monkeypatch.setattr(web_api, "_launch_local_file", opened.append)
 
@@ -548,7 +556,8 @@ def test_local_identity_is_always_administrator() -> None:
 
 def test_http_api_uses_local_administrator_without_login(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
-    task_dir = tmp_path / "abc123def456" / "artifacts"
+    task_root = tmp_path / "abc123def456"
+    task_dir = task_root / "artifacts"
     dxf_dir = task_dir / "dxf"
     preview_dir = task_dir / "preview"
     report_dir = task_dir / "reports"
@@ -561,8 +570,17 @@ def test_http_api_uses_local_administrator_without_login(tmp_path: Path, monkeyp
     release.write_bytes(b"release")
     debug.write_bytes(b"debug")
     preview.write_bytes(b"preview")
+    (task_root / "input.json").write_text(
+        json.dumps(_triple_single_block_request().model_dump()),
+        encoding="utf-8",
+    )
     (report_dir / "guide_report.json").write_text(
-        json.dumps({"paths": {"release_dxf": str(release), "preview_png": str(preview)}}),
+        json.dumps(
+            {
+                "release_allowed": True,
+                "paths": {"release_dxf": str(release), "preview_png": str(preview)},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -580,3 +598,400 @@ def test_http_api_uses_local_administrator_without_login(tmp_path: Path, monkeyp
     assert machine_status == 200
     assert release_status == 200
     assert debug_status == 200
+
+
+def test_resolve_task_file_blocks_release_when_record_missing_or_unverified(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
+    task_root = tmp_path / "abc123def456"
+    dxf_dir = task_root / "artifacts" / "dxf"
+    dxf_dir.mkdir(parents=True)
+    (dxf_dir / "guide.dxf").write_bytes(b"unverified")
+    (dxf_dir / "guide.dwg").write_bytes(b"unverified")
+    (dxf_dir / "guide-debug.dxf").write_bytes(b"debug")
+
+    # No input.json => repository.get() returns None => formal DXF/DWG MUST be blocked.
+    for path in ("artifacts/dxf/guide.dxf", "artifacts/dxf/guide.dwg"):
+        status, _, _ = _call_asgi("GET", f"/api/tasks/abc123def456/files/{path}")
+        assert status == 404
+    debug_status, _, _ = _call_asgi(
+        "GET", "/api/tasks/abc123def456/files/artifacts/dxf/guide-debug.dxf"
+    )
+    assert debug_status == 200
+
+
+def test_machine_config_rejects_path_traversal_without_leaking_host_path() -> None:
+    from src.machine_config import load_machine_config
+
+    for bad_id in ("../secret", "/etc/passwd", "triple_single_down_up/..", "BAD_UPPER"):
+        with pytest.raises(ValueError):
+            load_machine_config(bad_id)
+
+    with pytest.raises(FileNotFoundError) as missing:
+        load_machine_config("nonexistent_machine_xyz")
+    assert "/" not in str(missing.value)
+    assert "\\" not in str(missing.value)
+
+    bad_design = _triple_single_block_request().model_copy(
+        update={"machine_type": "../../etc/passwd"}
+    )
+    with pytest.raises(HTTPException) as exc:
+        validate_design(bad_design, include_scene=False)
+    assert exc.value.status_code == 404
+    assert str(web_api.TEMPLATE_ROOT) not in str(exc.value.detail)
+
+
+def test_symlinked_output_root_url_encoding_and_migrated_fallback(
+    tmp_path: Path,
+) -> None:
+    real_root = tmp_path / "real_root"
+    link_root = tmp_path / "link_root"
+    real_root.mkdir()
+    link_root.symlink_to(real_root, target_is_directory=True)
+
+    task_dir = link_root / "abc123def456"
+    dxf_dir = task_dir / "artifacts" / "dxf"
+    preview_dir = task_dir / "artifacts" / "preview"
+    dxf_dir.mkdir(parents=True)
+    preview_dir.mkdir(parents=True)
+    special_dxf = dxf_dir / "R10#1%2?guide.dxf"
+    preview = preview_dir / "R10#1%2?guide.png"
+    special_dxf.write_bytes(b"dxf")
+    preview.write_bytes(b"png")
+
+    # Simulate both a symlinked task_dir AND a legacy report with stale absolute paths.
+    report = {
+        "release_allowed": True,
+        "paths": {
+            "release_dxf": str(Path("/legacy/old_root/abc123def456/artifacts/dxf/R10#1%2?guide.dxf")),
+            "preview_png": str(preview.resolve()),
+        },
+    }
+    files = _task_file_payload("abc123def456", task_dir, report)
+    preview_payload = web_api._task_preview_payload("abc123def456", task_dir, report)
+
+    assert files["release_dxf"]["relative_path"] == "artifacts/dxf/R10#1%2?guide.dxf"
+    assert "%23" in files["release_dxf"]["url"]
+    assert "%25" in files["release_dxf"]["url"]
+    assert "%3F" in files["release_dxf"]["url"]
+    assert preview_payload is not None
+    assert "%23" in preview_payload["url"]
+
+
+def test_csrf_and_shutdown_token_protect_mutating_and_shutdown_routes(
+    monkeypatch,
+) -> None:
+    stopped = {"called": False}
+    monkeypatch.setattr(
+        web_api.app.state,
+        "request_desktop_shutdown",
+        lambda: stopped.__setitem__("called", True),
+        raising=False,
+    )
+    monkeypatch.setenv("CAD_DESKTOP_SHUTDOWN_TOKEN", "secret-token-123")
+
+    # Cross-origin and cross-site browser requests are rejected with 403.
+    for bad_headers in (
+        {"origin": "https://evil.example"},
+        {"origin": "null"},
+        {"sec-fetch-site": "cross-site"},
+        {"referer": "https://evil.example/page"},
+    ):
+        status, _, _ = _call_asgi("POST", "/api/desktop/shutdown", headers=bad_headers)
+        assert status == 403
+        bulk_status, _, _ = _call_asgi(
+            "POST",
+            "/api/tasks/bulk-delete",
+            body=json.dumps({"task_ids": ["abc123def456"]}).encode(),
+            headers={"content-type": "application/json", **bad_headers},
+        )
+        assert bulk_status == 403
+
+    # Missing or wrong shutdown token is rejected even without Origin.
+    status_no_token, _, _ = _call_asgi("POST", "/api/desktop/shutdown")
+    assert status_no_token == 403
+    status_wrong_token, _, _ = _call_asgi(
+        "POST",
+        "/api/desktop/shutdown",
+        headers={"x-cad-shutdown-token": "wrong"},
+    )
+    assert status_wrong_token == 403
+    assert stopped["called"] is False
+
+    # Trusted Tauri origin + Sec-Fetch-Site: cross-site + valid token succeeds.
+    status_ok, _, body_ok = _call_asgi(
+        "POST",
+        "/api/desktop/shutdown",
+        headers={
+            "origin": "http://tauri.localhost",
+            "sec-fetch-site": "cross-site",
+            "x-cad-shutdown-token": "secret-token-123",
+        },
+    )
+    assert status_ok == 200
+    assert json.loads(body_ok) == {"status": "stopping"}
+    assert stopped["called"] is True
+
+
+def test_validate_design_include_scene_false_and_relief_count(monkeypatch) -> None:
+    monkeypatch.setattr(
+        web_api,
+        "preview_scene",
+        lambda *_args, **_kwargs: pytest.fail("preview_scene must not run when include_scene=False"),
+    )
+    result = validate_design(_triple_single_block_request(), include_scene=False)
+
+    assert result["scene"] is None
+    assert result["derived"]["relief_count"] == 4
+    assert result["derived"]["slot_width"] == 8.56
+
+
+def test_put_settings_checks_posix_executable_bit(tmp_path: Path, monkeypatch) -> None:
+    if web_api.sys.platform == "win32":
+        pytest.skip("POSIX executable bit check")
+    monkeypatch.setenv("CAD_DESKTOP_MODE", "1")
+    monkeypatch.setenv("CAD_APP_DATA_ROOT", str(tmp_path))
+    non_exec = tmp_path / "AcCoreConsole"
+    non_exec.write_text("#!/bin/sh\n", encoding="utf-8")
+    non_exec.chmod(0o644)
+
+    with pytest.raises(HTTPException) as exc:
+        web_api.update_desktop_settings(
+            web_api.DesktopSettingsUpdate(autocad_core_console=str(non_exec))
+        )
+    assert exc.value.status_code == 422
+
+    non_exec.chmod(0o755)
+    updated = web_api.update_desktop_settings(
+        web_api.DesktopSettingsUpdate(autocad_core_console=str(non_exec))
+    )
+    assert updated["autocad_core_console"] == str(non_exec)
+
+
+def test_dual_guide_task_detail_normalizes_audit_and_summary(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
+    task_root = tmp_path / "dual12345678"
+    artifacts = task_root / "artifacts"
+    artifacts.mkdir(parents=True)
+    release = artifacts / "dual.dxf"
+    release.write_bytes(b"release")
+    (task_root / "input.json").write_text(
+        json.dumps(_triple_double_tile_request().model_dump()),
+        encoding="utf-8",
+    )
+    (artifacts / "dual_report.json").write_text(
+        json.dumps(
+            {
+                "machine_id": "triple_double_down_up_up",
+                "machine_name": "三头机双导轨（下上上）",
+                "release_allowed": True,
+                "paths": {"release_dxf": str(release)},
+                "shared_parameters": {"slot_width": 17.43, "guide_thickness": 4.07},
+                "section_contour_closure_audit": {"release_allowed": True},
+                "dimension_definition_point_audit": {
+                    "release_allowed": True,
+                    "point_tolerance": 0.01,
+                    "all_required_roles_pass": True,
+                    "dimensions": [
+                        {"display_text": "17.43", "point_error": 0.0005, "bound_to_geometry": True},
+                        {"display_text": "4.07", "point_error": 0.0012, "bound_to_geometry": True},
+                    ],
+                },
+                "checks": {
+                    "synchronized_parameters": True,
+                    "section_contours_are_closed": True,
+                    "SIDE_DERIVED_release_lines_are_continuous": True,
+                    "no_legacy_4p29_dimension": True,
+                    "no_unexplained_1p80_dimension": True,
+                    "release_hides_unqualified_product_thickness": True,
+                    "all_release_dimensions_bound_to_geometry": True,
+                    "all_required_dimension_roles_pass": True,
+                },
+                "dwg_export": {"generated": False, "converter_available": False, "error": "未安装"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    detail = get_task("dual12345678", user=LOCAL_ADMIN)
+    assert detail["audit"]["release_allowed"] is True
+    assert detail["audit"]["inspection_passed"] is True
+    assert detail["audit"]["dimension_points_passed"] is True
+    assert "promote_release_dxf_after_validation" in detail["audit"]["workflow"]
+    assert detail["audit_summary"] == {
+        "release_allowed": True,
+        "contour_closed": True,
+        "layers_clean": True,
+        "dimensions_bound": True,
+        "dimension_total": 2,
+        "dimension_failed": 0,
+        "max_point_error_mm": 0.0012,
+        "failure_reasons": [],
+    }
+    assert detail["dwg_export"]["converter_available"] is False
+
+
+def test_dual_guide_failure_extracts_reasons_and_exposes_only_diagnostic_files(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
+
+    class FailingDualEngine:
+        def __init__(self, _machine):
+            pass
+
+        def write_debug_release_and_report(self, _profile, _pre, output_dir, **_kwargs):
+            output_dir.mkdir(parents=True, exist_ok=True)
+            debug_dxf = output_dir / "dual（调试）.dxf"
+            release_dxf = output_dir / "dual.dxf"
+            report_json = output_dir / "dual_report.json"
+            debug_dxf.write_bytes(b"debug")
+            # Even if a rogue release file existed, failure response must never expose it.
+            release_dxf.write_bytes(b"must-not-expose")
+            report = {
+                "release_allowed": False,
+                "checks": {
+                    "synchronized_parameters": True,
+                    "section_contours_are_closed": False,
+                },
+                "dimension_definition_point_audit": {
+                    "release_allowed": False,
+                    "point_tolerance": 0.01,
+                    "all_required_roles_pass": False,
+                    "dimensions": [],
+                },
+            }
+            report_json.write_text(json.dumps(report), encoding="utf-8")
+            return {
+                "debug_dxf": debug_dxf,
+                "release_dxf": release_dxf,
+                "report_json": report_json,
+                "report": report,
+            }
+
+    monkeypatch.setattr(web_api, "DualGuideTemplateEngine", FailingDualEngine)
+    result = generate_design(GenerationRequest(design=_triple_double_tile_request()), user=LOCAL_ADMIN)
+
+    assert result["ok"] is False
+    assert result["release_allowed"] is False
+    assert "关键尺寸角色审计未通过" in result["stderr"]
+    assert "debug_dxf" in result["files"]
+    assert "report_json" in result["files"]
+    assert "release_dxf" not in result["files"]
+    assert "release_dwg" not in result["files"]
+    assert result["audit_summary"]["contour_closed"] is False
+    record = WebTaskRepository(tmp_path).get(result["task_id"])
+    assert record is not None and record.status == "failed"
+
+
+def test_single_guide_subprocess_timeout_marks_task_failed_and_passes_timeout(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import subprocess
+
+    monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        web_api,
+        "preview_scene",
+        lambda *_args, **_kwargs: pytest.fail("generate_design must not build throwaway preview_scene"),
+    )
+    captured_kwargs: list[dict] = []
+
+    def timed_out_run(command, **kwargs):
+        captured_kwargs.append(kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(web_api.subprocess, "run", timed_out_run)
+    result = generate_design(GenerationRequest(design=_triple_single_block_request()), user=LOCAL_ADMIN)
+
+    assert result["ok"] is False
+    assert result["release_allowed"] is False
+    assert "超时" in result["stderr"] or "超过" in result["stderr"]
+    assert captured_kwargs[0]["timeout"] == web_api.GENERATION_SUBPROCESS_TIMEOUT_SECONDS
+    record = WebTaskRepository(tmp_path).get(result["task_id"])
+    assert record is not None and record.status == "failed"
+
+
+def test_dwg_export_scans_autocad_once_when_unmocked(tmp_path: Path, monkeypatch) -> None:
+    release_dxf = tmp_path / "guide.dxf"
+    release_dwg = tmp_path / "guide.dwg"
+    release_dxf.write_text("DXF", encoding="utf-8")
+    release_dwg.write_bytes(b"AC1021ok")
+    fake_console = tmp_path / "AcCoreConsole"
+    fake_console.write_text("", encoding="utf-8")
+    scan_count = {"count": 0}
+    received_exec: list[Path | None] = []
+
+    def fake_find():
+        scan_count["count"] += 1
+        return fake_console
+
+    def fake_convert(_src, **kwargs):
+        received_exec.append(kwargs.get("executable"))
+        return DwgConversionResult(
+            path=release_dwg,
+            source_modelspace_entity_count=10,
+            dwg_modelspace_entity_count=10,
+        )
+
+    monkeypatch.setattr(web_api, "find_autocad_core_console", fake_find)
+    monkeypatch.setattr(web_api, "convert_release_dxf_to_autocad_2007_dwg_with_audit", fake_convert)
+
+    report = {"release_allowed": True, "paths": {"release_dxf": str(release_dxf)}}
+    web_api._add_autocad_2007_dwg_export(report)
+
+    assert scan_count["count"] == 1
+    assert received_exec == [fake_console]
+    assert report["dwg_export"]["generated"] is True
+
+
+def test_task_repository_sorts_by_utc_datetime_and_list_tasks_scans_once(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
+    monkeypatch.setenv("CAD_TASK_RETENTION_DAYS", "30")
+    design_payload = _triple_single_block_request().model_dump()
+    # Note: "2026-07-15T10:00:00+08:00" is 02:00 UTC, which is EARLIER than "2026-07-15T05:00:00Z",
+    # even though lexicographically "10" > "05".
+    for task_id, created_at in (
+        ("earlier00001", "2026-07-15T10:00:00+08:00"),
+        ("later0000002", "2026-07-15T05:00:00Z"),
+    ):
+        d = tmp_path / task_id
+        d.mkdir()
+        (d / "input.json").write_text(json.dumps(design_payload), encoding="utf-8")
+        (d / "task_status.json").write_text(
+            json.dumps(
+                {
+                    "task_id": task_id,
+                    "status": "passed",
+                    "created_at": created_at,
+                    "updated_at": created_at,
+                    "created_by": "admin",
+                    "error": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    ordered = WebTaskRepository(tmp_path).list()
+    assert [r.task_id for r in ordered] == ["later0000002", "earlier00001"]
+
+    list_calls = {"count": 0}
+    real_list = WebTaskRepository.list
+
+    def counting_list(self):
+        list_calls["count"] += 1
+        return real_list(self)
+
+    monkeypatch.setattr(WebTaskRepository, "list", counting_list)
+    list_tasks(limit=100, user=LOCAL_ADMIN)
+    assert list_calls["count"] == 1
