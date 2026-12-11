@@ -289,6 +289,61 @@ test("parseRelief understands the 4-1 convention", () => {
   assert.equal(parseRelief("4-0"), null);
 });
 
+test("exampleSpec produces valid length-compatible pairs across all shape combinations including block_to_tile", () => {
+  const combinations: Array<
+    ["bread_shape" | "tile_shape", "rectangular_block" | "same_r_tile"]
+  > = [
+    ["bread_shape", "rectangular_block"],
+    ["tile_shape", "rectangular_block"],
+    ["tile_shape", "same_r_tile"],
+    ["bread_shape", "same_r_tile"],
+  ];
+
+  for (const [finishedShape, preformShape] of combinations) {
+    const finished = parseSpec(
+      exampleSpec("finished", finishedShape, preformShape),
+      "finished",
+      finishedShape,
+    );
+    const preform = parseSpec(
+      exampleSpec("preform", preformShape, finishedShape),
+      "preform",
+      preformShape,
+    );
+    assert.equal(finished.error, null, `${finishedShape} finished example invalid`);
+    assert.equal(preform.error, null, `${preformShape} preform example invalid`);
+
+    const finishedLength = finished.tokens.find((t) => t.label === "长度")?.value;
+    const preformLength = preform.tokens.find((t) => t.label === "长度")?.value;
+    assert.ok(
+      finishedLength != null && preformLength != null,
+      `missing length in ${finishedShape} + ${preformShape}`,
+    );
+    assert.ok(
+      Math.abs(finishedLength - preformLength) <= 0.01,
+      `length mismatch (${finishedLength} vs ${preformLength}) for ${finishedShape} + ${preformShape}`,
+    );
+
+    // 2-argument calls (e.g. CommandPalette fillExample) must also stay length-compatible.
+    const finished2Arg = parseSpec(
+      exampleSpec("finished", finishedShape),
+      "finished",
+      finishedShape,
+    );
+    const preform2Arg = parseSpec(
+      exampleSpec("preform", preformShape),
+      "preform",
+      preformShape,
+    );
+    const len1 = finished2Arg.tokens.find((t) => t.label === "长度")?.value;
+    const len2 = preform2Arg.tokens.find((t) => t.label === "长度")?.value;
+    assert.ok(
+      len1 != null && len2 != null && Math.abs(len1 - len2) <= 0.01,
+      `2-arg length mismatch (${len1} vs ${len2}) for ${finishedShape} + ${preformShape}`,
+    );
+  }
+});
+
 test("formatToleranceValue formats upper and lower tolerances", () => {
   assert.equal(formatToleranceValue(0.01, -0.02), "+0.01 / -0.02");
   assert.equal(formatToleranceValue(null, null), "—");

@@ -517,6 +517,7 @@ function SpecField({
   label,
   kind,
   shape,
+  pairedShape,
   value,
   submitAttempted,
   onChange,
@@ -526,6 +527,7 @@ function SpecField({
   label: string;
   kind: SpecKind;
   shape: SpecShape;
+  pairedShape: SpecShape;
   value: string;
   submitAttempted: boolean;
   onChange: (value: string) => void;
@@ -574,7 +576,7 @@ function SpecField({
           className="link-button"
           onClick={() => {
             setTouched(false);
-            onChange(exampleSpec(kind, shape));
+            onChange(exampleSpec(kind, shape, pairedShape));
           }}
         >
           <Sparkles size={13} aria-hidden="true" />
@@ -587,7 +589,7 @@ function SpecField({
         className="spec-input"
         rows={1}
         value={value}
-        placeholder={exampleSpec(kind, shape)}
+        placeholder={exampleSpec(kind, shape, pairedShape)}
         spellCheck={false}
         title={specHint(kind, shape)}
         aria-description={specHint(kind, shape)}
@@ -872,6 +874,7 @@ function InputRail({
           label="成品规格"
           kind="finished"
           shape={design.product_shape_after}
+          pairedShape={design.product_shape_before}
           value={design.finished_spec}
           submitAttempted={submitAttempted}
           onChange={(value) => onUpdate("finished_spec", value)}
@@ -904,6 +907,7 @@ function InputRail({
           label="成型磨前规格"
           kind="preform"
           shape={design.product_shape_before}
+          pairedShape={design.product_shape_after}
           value={design.pre_grinding_spec}
           submitAttempted={submitAttempted}
           onChange={(value) => onUpdate("pre_grinding_spec", value)}
