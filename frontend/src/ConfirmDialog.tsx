@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, type ReactNode } from "react";
-import { AlertTriangle } from "lucide-react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, Loader2 } from "lucide-react";
 
 export function ConfirmDialog({
   open,
@@ -19,19 +19,39 @@ export function ConfirmDialog({
   cancelLabel?: string;
   tone?: "danger" | "primary";
   busy?: boolean;
-  onConfirm: () => void;
+  onConfirm: () => void | Promise<void>;
   onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const [submitting, setSubmitting] = useState(false);
   const titleId = useId();
   const descriptionId = useId();
+  const effectiveBusy = busy || submitting;
 
   useEffect(() => {
     const node = dialog.current;
     if (!node) return;
-    if (open && !node.open) node.showModal();
-    if (!open && node.open) node.close();
+    if (open && !node.open) {
+      setSubmitting(false);
+      node.showModal();
+      requestAnimationFrame(() => cancelButton.current?.focus());
+    }
+    if (!open && node.open) {
+      setSubmitting(false);
+      node.close();
+    }
   }, [open]);
+
+  const handleConfirm = async () => {
+    if (effectiveBusy) return;
+    setSubmitting(true);
+    try {
+      await onConfirm();
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <dialog
@@ -41,10 +61,10 @@ export function ConfirmDialog({
       aria-describedby={description ? descriptionId : undefined}
       onCancel={(event) => {
         event.preventDefault();
-        if (!busy) onClose();
+        if (!effectiveBusy) onClose();
       }}
       onClick={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
+        if (event.target === event.currentTarget && !effectiveBusy) onClose();
       }}
     >
       <div className="confirm-body">
@@ -60,19 +80,22 @@ export function ConfirmDialog({
       </div>
       <div className="confirm-actions">
         <button
+          ref={cancelButton}
+          type="button"
           className="button secondary"
-          autoFocus
-          disabled={busy}
+          disabled={effectiveBusy}
           onClick={onClose}
         >
           {cancelLabel}
         </button>
         <button
+          type="button"
           className={`button ${tone === "danger" ? "danger" : "primary"}`}
-          disabled={busy}
-          onClick={onConfirm}
+          disabled={effectiveBusy}
+          onClick={() => void handleConfirm()}
         >
-          {busy ? "处理中…" : confirmLabel}
+          {effectiveBusy && <Loader2 className="spin" size={14} aria-hidden="true" />}
+          {effectiveBusy ? "处理中…" : confirmLabel}
         </button>
       </div>
     </dialog>

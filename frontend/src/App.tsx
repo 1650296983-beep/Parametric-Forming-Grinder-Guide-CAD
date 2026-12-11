@@ -8,11 +8,13 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   AlertTriangle,
+  ArrowUpRight,
   BookOpen,
   Boxes,
   Check,
-  CheckCircle2,
   Clock,
+  Copy,
+  Cpu,
   FileText,
   History as HistoryIcon,
   Loader2,
@@ -26,22 +28,29 @@ import {
   Trash2,
   WifiOff,
   X,
+  ZoomIn,
+  ZoomOut,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
-import { api } from "./api";
-import { CopyIconButton, CrossfadeIcon } from "./UiControls";
-import { Workbench } from "./Workbench";
-import { useDesignJob } from "./useDesignJob";
-import { resetApiBaseUrl } from "./api";
+import {
+  api,
+  createLatestRequestGuard,
+  resetApiBaseUrl,
+  type LatestRequestGuard,
+} from "./api";
 import { CommandPalette, type Command } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { DrawingCanvas } from "./DrawingCanvas";
 import { useToast } from "./Toast";
+import { CopyIconButton, CrossfadeIcon } from "./UiControls";
+import { GateAuditStrip, Workbench } from "./Workbench";
+import { exampleSpec } from "./spec";
+import { useDesignJob } from "./useDesignJob";
 import {
   readStoredString,
   usePersistentState,
   writeStoredString,
 } from "./usePersistentState";
-import { exampleSpec } from "./spec";
 import type {
   DesignInput,
   DesktopSettings,
@@ -53,8 +62,16 @@ import type {
   TaskSummary,
 } from "./types";
 
+declare const __APP_VERSION__: string | undefined;
+
+const FALLBACK_APP_VERSION =
+  typeof __APP_VERSION__ === "string" && __APP_VERSION__
+    ? __APP_VERSION__
+    : "1.2.10";
+
 type Page = "workspace" | "history" | "templates" | "rules" | "settings";
 type ThemeMode = "system" | "light" | "dark";
+type HistorySortOrder = "newest" | "oldest" | "status";
 
 const PAGES: Page[] = [
   "workspace",
@@ -65,21 +82,11 @@ const PAGES: Page[] = [
 ];
 
 const PAGE_COPY: Record<Page, { title: string; subtitle?: string }> = {
-  workspace: {
-    title: "导轨工作台",
-  },
-  history: {
-    title: "历史任务",
-  },
-  templates: {
-    title: "机台模板",
-  },
-  rules: {
-    title: "规则与说明",
-  },
-  settings: {
-    title: "设置与更新",
-  },
+  workspace: { title: "导轨工作台" },
+  history: { title: "历史任务" },
+  templates: { title: "机台模板" },
+  rules: { title: "规则与说明" },
+  settings: { title: "设置与更新" },
 };
 
 const initialDesign: DesignInput = {
@@ -113,6 +120,10 @@ const machineFirstSide = (machine: Machine) =>
   ] ?? "lower";
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
+
+const hasOpenDialog = () => Boolean(document.querySelector("dialog[open]"));
+const hasOpenDrawer = () =>
+  Boolean(document.querySelector(".task-detail-layer.is-visible"));
 
 const saveGeneratedFile = async (
   file: GeneratedFile,
@@ -202,37 +213,67 @@ export default function App() {
   );
   const design = designState.value;
   const setDesign = designState.setValue;
+  const designRef = useRef(design);
+  designRef.current = design;
+
   const [draftNotice, setDraftNotice] = useState(designState.restored);
+  const [designEpoch, setDesignEpoch] = useState(0);
   const [machines, setMachines] = useState<Machine[]>([]);
   const [machinesLoading, setMachinesLoading] = useState(true);
   const [machinesError, setMachinesError] = useState<string | null>(null);
   const [isServiceOnline, setIsServiceOnline] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [startupUpdate, setStartupUpdate] = useState<Update | null>(null);
+
+  // History data & persisted filter/sort/selection state across tab switches.
   const [taskHistory, setTaskHistory] = useState<TaskHistoryResult | null>(
     null,
   );
   const [isTasksLoading, setIsTasksLoading] = useState(false);
   const [taskHistoryError, setTaskHistoryError] = useState<string | null>(null);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<
+    TaskStatus | "all"
+  >("all");
+  const [historySortOrder, setHistorySortOrder] =
+    useState<HistorySortOrder>("newest");
+  const [historySelectedTaskId, setHistorySelectedTaskId] = useState<
+    string | null
+  >(null);
+
+  const historyGuardRef = useRef<LatestRequestGuard>(
+    createLatestRequestGuard(),
+  );
   const initialized = useRef(false);
   const firstPageRender = useRef(true);
   const newTaskRef = useRef<() => void>(() => undefined);
+  const paletteOpenRef = useRef(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
 
   useEffect(() => {
     firstPageRender.current = false;
+    const guard = historyGuardRef.current;
+    return () => guard.invalidate();
   }, []);
 
   const refresh = useCallback(
-    () =>
+    (silent = false) =>
       refreshTaskHistory(
+        historyGuardRef.current,
         setTaskHistory,
         setIsTasksLoading,
         setTaskHistoryError,
+        silent,
       ),
     [],
   );
-  const job = useDesignJob(() => void refresh(), setIsServiceOnline);
+
+  const job = useDesignJob(() => void refresh(true), setIsServiceOnline);
+  const invalidateReviewRef = useRef(job.invalidateReview);
+  invalidateReviewRef.current = job.invalidateReview;
 
   const loadMachines = useCallback(async () => {
+    resetApiBaseUrl();
     setMachinesLoading(true);
     setMachinesError(null);
     try {
@@ -249,13 +290,17 @@ export default function App() {
     try {
       const items = await api.machines();
       setMachines(items);
-      setDesign((previous) => {
-        const machine =
-          items.find((item) => item.id === previous.machine_type) ??
-          items.find((item) => item.supported_by_web_generation) ??
-          items[0];
-        return machine ? designForMachine(machine, previous) : previous;
-      });
+      const currentMachineId = designRef.current.machine_type;
+      const resolved =
+        items.find((item) => item.id === currentMachineId) ??
+        items.find((item) => item.supported_by_web_generation) ??
+        items[0];
+      if (resolved) {
+        if (resolved.id !== currentMachineId) {
+          invalidateReviewRef.current();
+        }
+        setDesign((previous) => designForMachine(resolved, previous));
+      }
     } catch (error) {
       setMachinesError(
         error instanceof Error ? error.message : "机台配置读取失败。",
@@ -269,9 +314,27 @@ export default function App() {
     if (initialized.current) return;
     initialized.current = true;
     void loadMachines();
-    void refresh();
-    if ("__TAURI_INTERNALS__" in window) void check().catch(() => undefined);
+    void refresh(false);
+    if (isTauri()) {
+      void check()
+        .then((found) => {
+          if (found) setStartupUpdate(found);
+        })
+        .catch(() => undefined);
+    }
   }, [loadMachines, refresh]);
+
+  // Quietly auto-poll History every 3s while any task is running.
+  const hasRunningHistoryTasks = Boolean(
+    taskHistory?.items.some((item) => item.status === "running"),
+  );
+  useEffect(() => {
+    if (page !== "history" || !hasRunningHistoryTasks) return;
+    const timer = setInterval(() => {
+      void refresh(true);
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [page, hasRunningHistoryTasks, refresh]);
 
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -286,8 +349,7 @@ export default function App() {
       document.documentElement.style.colorScheme = resolved;
     };
     apply();
-    if (themeMode === "system")
-      media.addEventListener("change", apply);
+    if (themeMode === "system") media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
   }, [themeMode]);
 
@@ -309,14 +371,52 @@ export default function App() {
   );
 
   const newTask = () => {
+    const previousSnapshot = JSON.parse(JSON.stringify(design)) as DesignInput;
+    const hadCustomValues =
+      Boolean(previousSnapshot.finished_spec.trim()) ||
+      Boolean(previousSnapshot.pre_grinding_spec.trim()) ||
+      previousSnapshot.relief !== initialDesign.relief ||
+      previousSnapshot.wheel_radius !== initialDesign.wheel_radius ||
+      previousSnapshot.single_side_or_high_requirement ||
+      previousSnapshot.high_symmetry_requirement ||
+      previousSnapshot.large_tile_clearance;
+
+    const activeMachine =
+      selectedMachine ??
+      machines.find((machine) => machine.id === design.machine_type) ??
+      machines.find((machine) => machine.supported_by_web_generation) ??
+      machines[0] ??
+      null;
+
     job.invalidate();
     setDesign(
-      machines[0]
-        ? designForMachine(machines[0], initialDesign)
+      activeMachine
+        ? designForMachine(activeMachine, initialDesign)
         : { ...initialDesign },
     );
+    setDesignEpoch((value) => value + 1);
     setDraftNotice(false);
     setPage("workspace");
+
+    if (hadCustomValues) {
+      toast.push({
+        tone: "info",
+        title: "已新建空白任务",
+        description: activeMachine
+          ? `保留机台：${activeMachine.name}`
+          : undefined,
+        duration: 6000,
+        action: {
+          label: "撤销",
+          onClick: () => {
+            job.invalidate();
+            setDesign(previousSnapshot);
+            setDesignEpoch((value) => value + 1);
+            setPage("workspace");
+          },
+        },
+      });
+    }
   };
   newTaskRef.current = newTask;
 
@@ -324,36 +424,51 @@ export default function App() {
     key: K,
     value: DesignInput[K],
   ) => {
-    job.invalidate();
+    job.invalidateReview();
     setDraftNotice(false);
     setDesign((previous) => ({ ...previous, [key]: value }));
   };
-  const selectMachine = (id: string) => {
+
+  const patchDesign = (patch: Partial<DesignInput>) => {
+    job.invalidateReview();
+    setDraftNotice(false);
+    setDesign((previous) => ({ ...previous, ...patch }));
+  };
+
+  const selectMachine = (id: string, switchToWorkspace = false) => {
     const machine = machines.find((item) => item.id === id);
     if (!machine) return;
     job.invalidate();
     setDraftNotice(false);
     setDesign((previous) => designForMachine(machine, previous));
+    if (switchToWorkspace) {
+      setPage("workspace");
+      toast.success("已切换机台", machine.name);
+    }
   };
+
   const copyTask = (input: DesignInput) => {
     job.invalidate();
     setDraftNotice(false);
     setDesign(JSON.parse(JSON.stringify(input)));
+    setDesignEpoch((value) => value + 1);
+    setHistorySelectedTaskId(null);
     setPage("workspace");
+    toast.success("已载入历史任务参数", input.finished_spec || undefined);
   };
+
+  const openHistoryTask = (taskId: string) => {
+    setHistorySelectedTaskId(taskId);
+    setPage("history");
+  };
+
   const fillExample = () => {
-    job.invalidate();
+    job.invalidateReview();
     setDraftNotice(false);
     setDesign((previous) => ({
       ...previous,
-      finished_spec: exampleSpec(
-        "finished",
-        previous.product_shape_after,
-      ),
-      pre_grinding_spec: exampleSpec(
-        "preform",
-        previous.product_shape_before,
-      ),
+      finished_spec: exampleSpec("finished", previous.product_shape_after),
+      pre_grinding_spec: exampleSpec("preform", previous.product_shape_before),
     }));
     setPage("workspace");
     toast.push({
@@ -364,24 +479,32 @@ export default function App() {
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
+      if (event.isComposing) return;
       const mod = event.metaKey || event.ctrlKey;
+      if (!mod) return;
       const key = event.key.toLowerCase();
-      if (mod && key === "k") {
+      if (key === "k") {
+        // Do not open command palette over another open modal dialog (e.g. ConfirmDialog).
+        if (!paletteOpenRef.current && hasOpenDialog()) return;
         event.preventDefault();
         setPaletteOpen((value) => !value);
         return;
       }
-      if (mod && key === "n") {
+      // Guard global shortcuts when any modal dialog, palette, or drawer is open.
+      if (paletteOpenRef.current || hasOpenDialog() || hasOpenDrawer()) {
+        return;
+      }
+      if (key === "n") {
         event.preventDefault();
         newTaskRef.current();
         return;
       }
-      if (mod && key === ",") {
+      if (key === ",") {
         event.preventDefault();
         setPage("settings");
         return;
       }
-      if (mod && /^[1-5]$/.test(key)) {
+      if (/^[1-5]$/.test(key)) {
         event.preventDefault();
         setPage(PAGES[Number(key) - 1]);
       }
@@ -391,6 +514,11 @@ export default function App() {
   }, []);
 
   const modKey = /Mac|iPhone|iPad/.test(navigator.userAgent) ? "⌘" : "Ctrl+";
+  const recentTasksForPalette = useMemo(
+    () => (taskHistory?.items ?? []).slice(0, 5),
+    [taskHistory],
+  );
+
   const commands: Command[] = [
     ...navItems.map((item, index) => ({
       id: `page-${item.id}`,
@@ -413,7 +541,7 @@ export default function App() {
       label: "刷新历史任务",
       group: "操作",
       icon: <RefreshCw size={16} />,
-      run: () => void refresh(),
+      run: () => void refresh(false),
     },
     {
       id: "fill-example",
@@ -422,6 +550,26 @@ export default function App() {
       icon: <FileText size={16} />,
       run: fillExample,
     },
+    ...machines
+      .filter((machine) => machine.supported_by_web_generation)
+      .map((machine) => ({
+        id: `machine-${machine.id}`,
+        label: machine.name,
+        group: "切换机台",
+        hint: machine.wheel_positions.join("/"),
+        keywords: `${machine.id} ${machine.guide_length} ${machine.wheel_positions.join(" ")}`,
+        icon: <Cpu size={16} />,
+        run: () => selectMachine(machine.id, true),
+      })),
+    ...recentTasksForPalette.map((task) => ({
+      id: `task-${task.task_id}`,
+      label: task.finished_spec || task.task_id,
+      group: "最近任务",
+      hint: task.machine_name,
+      keywords: `${task.task_id} ${task.pre_grinding_spec} ${task.machine_id}`,
+      icon: <HistoryIcon size={16} />,
+      run: () => openHistoryTask(task.task_id),
+    })),
     ...THEME_MODES.map((mode) => ({
       id: `theme-${mode.id}`,
       label: `外观：${mode.label}`,
@@ -430,10 +578,12 @@ export default function App() {
       run: () => setThemeMode(mode.id),
     })),
   ];
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <button
+          type="button"
           className="brand-text is-static"
           onClick={() => setPage("workspace")}
           aria-label="返回导轨工作台"
@@ -446,6 +596,7 @@ export default function App() {
           </span>
         </button>
         <button
+          type="button"
           className="sidebar-search is-static"
           onClick={() => setPaletteOpen(true)}
           aria-label="打开命令面板"
@@ -458,14 +609,27 @@ export default function App() {
         <nav>
           {navItems.map(({ id, label, icon: Icon }) => (
             <button
+              type="button"
               className={`nav-item is-static ${page === id ? "active" : ""}`}
               key={id}
-              aria-label={label}
+              aria-label={
+                id === "settings" && startupUpdate
+                  ? `${label}（有新版本 ${startupUpdate.version}）`
+                  : label
+              }
               aria-current={page === id ? "page" : undefined}
+              title={
+                id === "settings" && startupUpdate
+                  ? `发现新版本 ${startupUpdate.version}`
+                  : undefined
+              }
               onClick={() => setPage(id)}
             >
               <Icon size={20} strokeWidth={1.5} aria-hidden="true" />
               <span>{label}</span>
+              {id === "settings" && startupUpdate && (
+                <span className="nav-badge-dot" aria-hidden="true" />
+              )}
             </button>
           ))}
         </nav>
@@ -495,6 +659,7 @@ export default function App() {
           </div>
           <div className="topbar-actions">
             <button
+              type="button"
               className="button primary with-icon"
               onClick={newTask}
               title={`新建任务（${modKey}N）`}
@@ -527,6 +692,7 @@ export default function App() {
               </span>
             </div>
             <button
+              type="button"
               className="button secondary mini with-icon"
               onClick={() => void loadMachines()}
               disabled={machinesLoading}
@@ -540,57 +706,84 @@ export default function App() {
             </button>
           </div>
         )}
+        {/* Keep Workbench mounted across tab switches so canvas camera, layers & live preview stay intact. */}
         <div
-          className={`page-stage ${page === "workspace" ? "" : "is-scrollable"} ${firstPageRender.current ? "" : "is-animated"}`}
-          key={page}
+          className={`page-stage ${page === "workspace" ? "" : "is-hidden"}`}
+          hidden={page !== "workspace"}
+          aria-hidden={page !== "workspace"}
         >
-          {page === "workspace" && (
-            <Workbench
-              design={design}
-              machines={machines}
-              machinesLoading={machinesLoading}
-              machinesError={machinesError}
-              selectedMachine={selectedMachine}
-              job={job}
-              onMachine={selectMachine}
-              onUpdate={update}
-              onNew={newTask}
-              onRetryMachines={() => void loadMachines()}
-              draftRestored={draftNotice}
-              onDismissDraft={() => setDraftNotice(false)}
-              onClearDraft={() => {
-                designState.clear();
-                setDraftNotice(false);
-                job.invalidate();
-              }}
-              artifactActions={(file) => (
-                <ArtifactActions
-                  key={`${file.task_id}-${file.name}`}
-                  file={file}
-                />
-              )}
-            />
-          )}
-          {page === "history" && (
-            <History
-              history={taskHistory}
-              isLoading={isTasksLoading}
-              error={taskHistoryError}
-              initialTaskId={null}
-              onRefresh={refresh}
-              onCopy={copyTask}
-            />
-          )}
-          {page === "templates" && <Templates machines={machines} />}
-          {page === "rules" && <Rules />}
-          {page === "settings" && (
-            <DesktopSettingsPage
-              onEngineState={setIsServiceOnline}
-              themeMode={themeMode}
-              onThemeMode={setThemeMode}
-            />
-          )}
+          <Workbench
+            design={design}
+            designEpoch={designEpoch}
+            machines={machines}
+            machinesLoading={machinesLoading}
+            machinesError={machinesError}
+            selectedMachine={selectedMachine}
+            job={job}
+            onMachine={(id) => selectMachine(id, false)}
+            onUpdate={update}
+            onPatchDesign={patchDesign}
+            onNew={newTask}
+            onRetryMachines={() => void loadMachines()}
+            onOpenSettings={() => setPage("settings")}
+            draftRestored={draftNotice}
+            onDismissDraft={() => setDraftNotice(false)}
+            onClearDraft={() => {
+              designState.clear();
+              setDesignEpoch((value) => value + 1);
+              setDraftNotice(false);
+              job.invalidate();
+            }}
+            artifactActions={(file) => (
+              <ArtifactActions
+                key={`${file.task_id}-${file.name}`}
+                file={file}
+              />
+            )}
+          />
         </div>
+        {page !== "workspace" && (
+          <div
+            className={`page-stage is-scrollable ${firstPageRender.current ? "" : "is-animated"}`}
+            key={page}
+          >
+            {page === "history" && (
+              <History
+                history={taskHistory}
+                isLoading={isTasksLoading}
+                error={taskHistoryError}
+                query={historyQuery}
+                statusFilter={historyStatusFilter}
+                sortOrder={historySortOrder}
+                selectedTaskId={historySelectedTaskId}
+                onQueryChange={setHistoryQuery}
+                onStatusFilterChange={setHistoryStatusFilter}
+                onSortOrderChange={setHistorySortOrder}
+                onSelectTaskId={setHistorySelectedTaskId}
+                onRefresh={() => refresh(false)}
+                onCopy={copyTask}
+                onOpenSettings={() => setPage("settings")}
+              />
+            )}
+            {page === "templates" && (
+              <Templates
+                machines={machines}
+                activeMachineId={design.machine_type}
+                onUseMachine={(id) => selectMachine(id, true)}
+              />
+            )}
+            {page === "rules" && <Rules />}
+            {page === "settings" && (
+              <DesktopSettingsPage
+                onEngineState={setIsServiceOnline}
+                themeMode={themeMode}
+                onThemeMode={setThemeMode}
+                startupUpdate={startupUpdate}
+                onUpdateChange={setStartupUpdate}
+              />
+            )}
+          </div>
+        )}
       </main>
       <CommandPalette
         open={paletteOpen}
@@ -730,25 +923,37 @@ function History({
   history,
   isLoading,
   error,
-  initialTaskId,
+  query,
+  statusFilter,
+  sortOrder,
+  selectedTaskId,
+  onQueryChange,
+  onStatusFilterChange,
+  onSortOrderChange,
+  onSelectTaskId,
   onRefresh,
   onCopy,
+  onOpenSettings,
 }: {
   history: TaskHistoryResult | null;
   isLoading: boolean;
   error: string | null;
-  initialTaskId: string | null;
+  query: string;
+  statusFilter: TaskStatus | "all";
+  sortOrder: HistorySortOrder;
+  selectedTaskId: string | null;
+  onQueryChange: (value: string) => void;
+  onStatusFilterChange: (value: TaskStatus | "all") => void;
+  onSortOrderChange: (value: HistorySortOrder) => void;
+  onSelectTaskId: (taskId: string | null) => void;
   onRefresh: () => Promise<void>;
   onCopy: (input: DesignInput) => void;
+  onOpenSettings: () => void;
 }) {
-  const [query, setQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<TaskStatus | "all">("all");
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(
-    initialTaskId,
-  );
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [isDetailLoading, setIsDetailLoading] = useState(false);
+  const [cloningTaskId, setCloningTaskId] = useState<string | null>(null);
   const [deletingTaskId, setDeletingTaskId] = useState<string | null>(null);
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(
     new Set(),
@@ -756,9 +961,6 @@ function History({
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleteMessage, setDeleteMessage] = useState<string | null>(null);
-  const [sortOrder, setSortOrder] = useState<"newest" | "oldest" | "status">(
-    "newest",
-  );
   const [pendingDelete, setPendingDelete] = useState<
     { task: TaskSummary } | { count: number } | null
   >(null);
@@ -819,6 +1021,7 @@ function History({
         new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
       return sortOrder === "oldest" ? -delta : delta;
     });
+
   const selectableTaskIds = tasks
     .filter((task) => task.can_delete)
     .map((task) => task.task_id);
@@ -856,13 +1059,32 @@ function History({
     });
   };
 
+  const cloneHistoryTask = async (task: TaskSummary) => {
+    if (cloningTaskId) return;
+    setCloningTaskId(task.task_id);
+    try {
+      const taskDetail =
+        detail?.task_id === task.task_id
+          ? detail
+          : await api.task(task.task_id);
+      onCopy(taskDetail.input);
+    } catch (cloneError) {
+      toast.error(
+        "复用任务参数失败",
+        cloneError instanceof Error ? cloneError.message : "请打开详情后重试。",
+      );
+    } finally {
+      setCloningTaskId(null);
+    }
+  };
+
   const deleteHistoryTask = async (task: TaskSummary) => {
     setDeletingTaskId(task.task_id);
     setDeleteError(null);
     setDeleteMessage(null);
     try {
       await api.deleteTask(task.task_id);
-      if (selectedTaskId === task.task_id) setSelectedTaskId(null);
+      if (selectedTaskId === task.task_id) onSelectTaskId(null);
       setSelectedTaskIds((previous) => {
         const next = new Set(previous);
         next.delete(task.task_id);
@@ -898,8 +1120,7 @@ function History({
             Array.from(previous).filter((taskId) => !deleted.has(taskId)),
           ),
       );
-      if (selectedTaskId && deleted.has(selectedTaskId))
-        setSelectedTaskId(null);
+      if (selectedTaskId && deleted.has(selectedTaskId)) onSelectTaskId(null);
       const skippedSummary =
         result.skipped.length > 0
           ? `，跳过 ${result.skipped.length} 项：${result.skipped.map((item) => `${item.task_id} ${item.reason}`).join("；")}`
@@ -926,14 +1147,17 @@ function History({
     }
   };
 
+  const isDeleteBusy = Boolean(deletingTaskId) || isBulkDeleting;
+
   return (
     <section className="history-page">
       <section className="panel history-list-panel">
         <div className="history-heading">
           <PanelTitle number="任务" title="历史任务" />
           <button
+            type="button"
             className="button secondary mini"
-            onClick={onRefresh}
+            onClick={() => void onRefresh()}
             disabled={isLoading}
           >
             {isLoading ? (
@@ -950,7 +1174,7 @@ function History({
             placeholder="搜索规格、机台或任务 ID"
             value={query}
             onChange={(event) => {
-              setQuery(event.target.value);
+              onQueryChange(event.target.value);
               setSelectedTaskIds(new Set());
             }}
           />
@@ -958,7 +1182,7 @@ function History({
             aria-label="筛选任务状态"
             value={statusFilter}
             onChange={(event) => {
-              setStatusFilter(event.target.value as TaskStatus | "all");
+              onStatusFilterChange(event.target.value as TaskStatus | "all");
               setSelectedTaskIds(new Set());
             }}
           >
@@ -971,9 +1195,7 @@ function History({
             aria-label="排序方式"
             value={sortOrder}
             onChange={(event) =>
-              setSortOrder(
-                event.target.value as "newest" | "oldest" | "status",
-              )
+              onSortOrderChange(event.target.value as HistorySortOrder)
             }
           >
             <option value="newest">最新优先</option>
@@ -982,46 +1204,38 @@ function History({
           </select>
           <span>共 {tasks.length} 条</span>
         </div>
-        <div className="history-bulk-actions">
-          <span>
-            已选择 <strong>{selectedTaskIds.size}</strong> 项
-          </span>
-          <button
-            className="button danger mini"
-            disabled={selectedTaskIds.size === 0 || isBulkDeleting}
-            onClick={() => setPendingDelete({ count: selectedTaskIds.size })}
-          >
-            {isBulkDeleting ? (
-              <>
-                <Loader2 className="spin" size={13} aria-hidden="true" />
-                批量删除中…
-              </>
-            ) : (
-              <>
-                <Trash2 size={13} aria-hidden="true" />
-                批量删除
-              </>
-            )}
-          </button>
-        </div>
-        <div className="table-head selectable">
-          <label className="task-selector">
-            <input
-              ref={selectAll}
-              type="checkbox"
-              aria-label="全选当前可删除任务"
-              checked={allSelectableTasksSelected}
-              disabled={selectableTaskIds.length === 0}
-              onChange={(event) => toggleAllVisibleTasks(event.target.checked)}
-            />
-          </label>
-          <span>任务名称</span>
-          <span>机台</span>
-          <span>成品形态</span>
-          <span>磨前形态</span>
-          <span>状态</span>
-          <span>操作</span>
-        </div>
+        {selectedTaskIds.size > 0 && (
+          <div className="history-bulk-actions">
+            <span>
+              已选择 <strong>{selectedTaskIds.size}</strong> 项
+            </span>
+            <button
+              type="button"
+              className="button danger mini"
+              disabled={isBulkDeleting}
+              onClick={() => setPendingDelete({ count: selectedTaskIds.size })}
+            >
+              {isBulkDeleting ? (
+                <>
+                  <Loader2 className="spin" size={13} aria-hidden="true" />
+                  批量删除中…
+                </>
+              ) : (
+                <>
+                  <Trash2 size={13} aria-hidden="true" />
+                  批量删除
+                </>
+              )}
+            </button>
+            <button
+              type="button"
+              className="link-button"
+              onClick={() => setSelectedTaskIds(new Set())}
+            >
+              取消选择
+            </button>
+          </div>
+        )}
         {error && <div className="table-message error">{error}</div>}
         {deleteError && (
           <div className="history-action-error">{deleteError}</div>
@@ -1029,23 +1243,47 @@ function History({
         {deleteMessage && (
           <div className="history-action-message">{deleteMessage}</div>
         )}
-        {!error && isLoading && (
-          <div className="table-message">正在读取本地任务记录…</div>
-        )}
-        {!error && !isLoading && tasks.length > 0 && (
-          <TaskRows
-            tasks={tasks}
-            selectedTaskId={selectedTaskId}
-            selectedTaskIds={selectedTaskIds}
-            deletingTaskId={deletingTaskId}
-            onView={setSelectedTaskId}
-            onToggleSelection={toggleTaskSelection}
-            onDelete={(task) => setPendingDelete({ task })}
-          />
-        )}
-        {!error && !isLoading && tasks.length === 0 && (
-          <TaskEmpty filtered={Boolean(query || statusFilter !== "all")} />
-        )}
+        <div className="history-table-scroll">
+          <div className="table-head selectable">
+            <label className="task-selector">
+              <input
+                ref={selectAll}
+                type="checkbox"
+                aria-label="全选当前可删除任务"
+                checked={allSelectableTasksSelected}
+                disabled={selectableTaskIds.length === 0}
+                onChange={(event) =>
+                  toggleAllVisibleTasks(event.target.checked)
+                }
+              />
+            </label>
+            <span>任务规格</span>
+            <span>机台</span>
+            <span>槽宽 × 厚度</span>
+            <span>形态</span>
+            <span className="task-status-head">状态</span>
+            <span>操作</span>
+          </div>
+          {!error && isLoading && !history && (
+            <div className="table-message">正在读取本地任务记录…</div>
+          )}
+          {!error && tasks.length > 0 && (
+            <TaskRows
+              tasks={tasks}
+              selectedTaskId={selectedTaskId}
+              selectedTaskIds={selectedTaskIds}
+              cloningTaskId={cloningTaskId}
+              deletingTaskId={deletingTaskId}
+              onView={onSelectTaskId}
+              onClone={(task) => void cloneHistoryTask(task)}
+              onToggleSelection={toggleTaskSelection}
+              onDelete={(task) => setPendingDelete({ task })}
+            />
+          )}
+          {!error && !isLoading && tasks.length === 0 && (
+            <TaskEmpty filtered={Boolean(query || statusFilter !== "all")} />
+          )}
+        </div>
       </section>
       <TaskDetailDrawer
         open={Boolean(selectedTaskId)}
@@ -1059,8 +1297,12 @@ function History({
           )
         }
         error={detailError}
-        onClose={() => setSelectedTaskId(null)}
+        onClose={() => onSelectTaskId(null)}
         onCopy={onCopy}
+        onOpenSettings={() => {
+          onSelectTaskId(null);
+          onOpenSettings();
+        }}
       />
       <ConfirmDialog
         open={Boolean(pendingDelete)}
@@ -1072,45 +1314,123 @@ function History({
         description={
           pendingDelete && "task" in pendingDelete ? (
             <>
-              <strong>{pendingDelete.task.finished_spec || pendingDelete.task.task_id}</strong>
+              <strong>
+                {pendingDelete.task.finished_spec || pendingDelete.task.task_id}
+              </strong>
               <br />
               DXF、DWG、预览和校验报告将一并删除，无法恢复。
             </>
           ) : (
             <>
-              将删除已选择的 {pendingDelete?.count ?? 0} 个任务，相关图纸和报告无法恢复。
+              将删除已选择的 {pendingDelete?.count ?? 0}{" "}
+              个任务，相关图纸和报告无法恢复。
             </>
           )
         }
         confirmLabel="删除"
-        busy={Boolean(deletingTaskId) || isBulkDeleting}
-        onClose={() => setPendingDelete(null)}
-        onConfirm={() => {
+        busy={isDeleteBusy}
+        onClose={() => {
+          if (!isDeleteBusy) setPendingDelete(null);
+        }}
+        onConfirm={async () => {
           const pending = pendingDelete;
-          setPendingDelete(null);
           if (!pending) return;
-          if ("task" in pending) void deleteHistoryTask(pending.task);
-          else void deleteSelectedTasks();
+          try {
+            if ("task" in pending) await deleteHistoryTask(pending.task);
+            else await deleteSelectedTasks();
+          } finally {
+            setPendingDelete(null);
+          }
         }}
       />
     </section>
   );
 }
 
+const STATUS_LABELS: Record<TaskStatus, string> = {
+  running: "执行中",
+  passed: "已通过",
+  failed: "失败 / 阻断",
+};
+
+function isInterruptedFailure(
+  status: TaskStatus,
+  error?: string | null,
+): boolean {
+  return (
+    status === "failed" &&
+    Boolean(error && /取消|中断|重启|interrupted|cancel/i.test(error))
+  );
+}
+
+function TaskStatusDot({
+  status,
+  error,
+}: {
+  status: TaskStatus;
+  error?: string | null;
+}) {
+  const interrupted = isInterruptedFailure(status, error);
+  const dotClass = interrupted ? "interrupted" : status;
+  const baseLabel = interrupted ? "已中断" : STATUS_LABELS[status];
+  const tooltip =
+    status === "failed" && error ? `${baseLabel}：${error}` : baseLabel;
+  return (
+    <span
+      className="task-status-cell"
+      title={tooltip}
+      aria-label={tooltip}
+      role="img"
+    >
+      <span className={`status-dot ${dotClass}`} aria-hidden="true" />
+      <span className="sr-only">{baseLabel}</span>
+    </span>
+  );
+}
+
+function TaskStatusBadge({
+  status,
+  error,
+}: {
+  status: TaskStatus;
+  error?: string | null;
+}) {
+  const interrupted = isInterruptedFailure(status, error);
+  const toneClass = interrupted ? "interrupted" : status;
+  const label = interrupted ? "已中断" : STATUS_LABELS[status];
+  return (
+    <span className={`task-status ${toneClass}`}>
+      <span className={`status-dot ${toneClass}`} aria-hidden="true" />
+      {label}
+    </span>
+  );
+}
+
+function formatSlotThickness(task: TaskSummary): string {
+  const w = task.derived?.slot_width;
+  const t = task.derived?.guide_thickness;
+  if (w == null && t == null) return "—";
+  return `${w != null ? w.toFixed(2) : "—"} × ${t != null ? t.toFixed(2) : "—"}`;
+}
+
 function TaskRows({
   tasks,
   selectedTaskId,
   selectedTaskIds,
+  cloningTaskId = null,
   deletingTaskId = null,
   onView,
+  onClone,
   onToggleSelection,
   onDelete,
 }: {
   tasks: TaskSummary[];
   selectedTaskId?: string | null;
   selectedTaskIds?: ReadonlySet<string>;
+  cloningTaskId?: string | null;
   deletingTaskId?: string | null;
   onView: (taskId: string) => void;
+  onClone: (task: TaskSummary) => void;
   onToggleSelection?: (taskId: string, checked: boolean) => void;
   onDelete?: (task: TaskSummary) => void;
 }) {
@@ -1119,11 +1439,15 @@ function TaskRows({
     <div className="task-rows">
       {tasks.map((task) => (
         <div
-          className={`task-row ${selectable ? "selectable" : ""} ${selectedTaskId === task.task_id ? "selected" : ""}`}
+          className={`task-row is-clickable ${selectable ? "selectable" : ""} ${selectedTaskId === task.task_id ? "selected" : ""}`}
           key={task.task_id}
+          onClick={() => onView(task.task_id)}
         >
           {selectable && (
-            <label className="task-selector">
+            <label
+              className="task-selector"
+              onClick={(event) => event.stopPropagation()}
+            >
               <input
                 type="checkbox"
                 aria-label={`选择任务 ${task.finished_spec || task.task_id}`}
@@ -1136,31 +1460,63 @@ function TaskRows({
             </label>
           )}
           <div className="task-name">
-            <strong>{task.finished_spec || task.task_id}</strong>
+            <button
+              type="button"
+              className="task-name-trigger is-static"
+              onClick={(event) => {
+                event.stopPropagation();
+                onView(task.task_id);
+              }}
+            >
+              <strong>{task.finished_spec || task.task_id}</strong>
+            </button>
             <small>
               {formatTaskTime(task.created_at)} · {task.task_id}
             </small>
           </div>
-          <span>{task.machine_name}</span>
-          <span>{shapeLabel(task.finished_shape)}</span>
-          <span>{shapeLabel(task.pre_grinding_shape)}</span>
-          <span>
-            <TaskStatusBadge status={task.status} />
+          <span className="task-machine" title={task.machine_name}>
+            {task.machine_name}
           </span>
-          <div className="task-actions">
+          <span className="task-dims" title="槽宽 × 导轨厚度 (mm)">
+            {formatSlotThickness(task)}
+          </span>
+          <span className="task-shapes">
+            {shapeLabel(task.finished_shape)} /{" "}
+            {shapeLabel(task.pre_grinding_shape)}
+          </span>
+          <TaskStatusDot status={task.status} error={task.error} />
+          <div
+            className="task-actions"
+            onClick={(event) => event.stopPropagation()}
+          >
             <button
-              className="link-button"
-              onClick={() => onView(task.task_id)}
+              type="button"
+              className="icon-button mini"
+              title="复用参数到工作台"
+              aria-label={`复用任务 ${task.finished_spec || task.task_id}`}
+              disabled={cloningTaskId === task.task_id}
+              onClick={() => onClone(task)}
             >
-              查看
+              {cloningTaskId === task.task_id ? (
+                <Loader2 className="spin" size={14} aria-hidden="true" />
+              ) : (
+                <Copy size={14} aria-hidden="true" />
+              )}
             </button>
             {task.can_delete && onDelete && (
               <button
-                className="link-button danger"
+                type="button"
+                className="icon-button mini danger"
+                title="删除任务"
+                aria-label={`删除任务 ${task.finished_spec || task.task_id}`}
                 disabled={deletingTaskId === task.task_id}
                 onClick={() => onDelete(task)}
               >
-                {deletingTaskId === task.task_id ? "删除中" : "删除"}
+                {deletingTaskId === task.task_id ? (
+                  <Loader2 className="spin" size={14} aria-hidden="true" />
+                ) : (
+                  <Trash2 size={14} aria-hidden="true" />
+                )}
               </button>
             )}
           </div>
@@ -1184,15 +1540,6 @@ function TaskEmpty({ filtered = false }: { filtered?: boolean }) {
   );
 }
 
-function TaskStatusBadge({ status }: { status: TaskStatus }) {
-  const labels: Record<TaskStatus, string> = {
-    running: "执行中",
-    passed: "已通过",
-    failed: "失败 / 阻断",
-  };
-  return <span className={`task-status ${status}`}>{labels[status]}</span>;
-}
-
 function TaskDetailDrawer({
   open,
   detail,
@@ -1200,6 +1547,7 @@ function TaskDetailDrawer({
   error,
   onClose,
   onCopy,
+  onOpenSettings,
 }: {
   open: boolean;
   detail: TaskDetail | null;
@@ -1207,12 +1555,17 @@ function TaskDetailDrawer({
   error: string | null;
   onClose: () => void;
   onCopy: (input: DesignInput) => void;
+  onOpenSettings: () => void;
 }) {
   const [mounted, setMounted] = useState(open);
   const [visible, setVisible] = useState(false);
   const panel = useRef<HTMLElement>(null);
   const lastDetail = useRef<TaskDetail | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   if (detail) lastDetail.current = detail;
+
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let frame: number | undefined;
@@ -1228,6 +1581,7 @@ function TaskDetailDrawer({
       if (frame) cancelAnimationFrame(frame);
     };
   }, [open]);
+
   useEffect(() => {
     if (!open || !mounted) return;
     const origin = document.activeElement as HTMLElement | null;
@@ -1235,9 +1589,12 @@ function TaskDetailDrawer({
       panel.current?.querySelector<HTMLButtonElement>("button")?.focus(),
     );
     const keydown = (event: KeyboardEvent) => {
+      // Never intercept Escape or Tab when a top-layer native <dialog> (e.g. CommandPalette) is open above.
+      if (hasOpenDialog()) return;
       if (event.key === "Escape") {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
+        return;
       }
       if (event.key !== "Tab") return;
       const elements = Array.from(
@@ -1245,8 +1602,8 @@ function TaskDetailDrawer({
           "button:not(:disabled), a[href], input, select, textarea, summary, [tabindex='0']",
         ) ?? [],
       );
-      const first = elements[0],
-        last = elements[elements.length - 1];
+      const first = elements[0];
+      const last = elements[elements.length - 1];
       if (
         event.shiftKey &&
         (document.activeElement === first ||
@@ -1270,14 +1627,17 @@ function TaskDetailDrawer({
       if (origin?.isConnected) origin.focus();
     };
   }, [open, mounted]);
+
   if (!mounted) return null;
   const shownDetail = open ? detail : lastDetail.current;
+
   return (
     <div
       className={`task-detail-layer ${visible ? "is-visible" : "is-closing"}`}
       aria-hidden={!open}
     >
       <button
+        type="button"
         className="task-detail-backdrop is-static"
         aria-label="关闭任务详情"
         tabIndex={-1}
@@ -1292,8 +1652,13 @@ function TaskDetailDrawer({
       >
         <div className="task-detail-toolbar">
           <strong>任务详情</strong>
-          <button aria-label="关闭任务详情" onClick={onClose}>
-            ×
+          <button
+            type="button"
+            className="drawer-close-btn"
+            aria-label="关闭任务详情"
+            onClick={onClose}
+          >
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
         {isLoading ? (
@@ -1304,13 +1669,19 @@ function TaskDetailDrawer({
           <>
             <div className="drawer-copy">
               <button
-                className="button primary"
+                type="button"
+                className="button primary with-icon"
                 onClick={() => onCopy(shownDetail.input)}
               >
+                <Copy size={15} aria-hidden="true" />
                 复制为新任务
               </button>
             </div>
-            <TaskDetailContent key={shownDetail.task_id} detail={shownDetail} />
+            <TaskDetailContent
+              key={shownDetail.task_id}
+              detail={shownDetail}
+              onOpenSettings={onOpenSettings}
+            />
           </>
         ) : null}
       </aside>
@@ -1318,19 +1689,61 @@ function TaskDetailDrawer({
   );
 }
 
-function TaskDetailContent({ detail }: { detail: TaskDetail }) {
+function TaskDetailContent({
+  detail,
+  onOpenSettings,
+}: {
+  detail: TaskDetail;
+  onOpenSettings: () => void;
+}) {
+  const toast = useToast();
+  const [previewZoomed, setPreviewZoomed] = useState(false);
   const files = Object.entries(detail.files);
+
+  const handleCanvasNotify = useCallback(
+    (
+      message: string,
+      tone: "success" | "info" | "warning" | "error" = "success",
+    ) => {
+      if (tone === "error") toast.error(message);
+      else if (tone === "warning") toast.warning(message);
+      else if (tone === "info") toast.info(message);
+      else toast.success(message);
+    },
+    [toast],
+  );
+
   return (
     <section className="task-detail">
       <div className="task-detail-header">
         <div>
-          <p className="eyebrow">任务详情 / {detail.task_id}</p>
+          <p className="eyebrow task-detail-id-row">
+            <span>任务 {detail.task_id}</span>
+            <CopyIconButton
+              value={detail.task_id}
+              size={12}
+              ariaLabel="复制任务 ID"
+              title="复制任务 ID"
+              successMessage="任务 ID 已复制"
+            />
+          </p>
           <h2>{detail.finished_spec}</h2>
           <small>
             {formatTaskTime(detail.created_at)} · {detail.machine_name}
           </small>
         </div>
-        <TaskStatusBadge status={detail.status} />
+        <TaskStatusBadge status={detail.status} error={detail.error} />
+      </div>
+      <div className="drawer-gate-wrap">
+        <GateAuditStrip
+          auditSummary={detail.audit_summary}
+          dwgExport={detail.dwg_export}
+          releaseAllowed={detail.audit.release_allowed}
+          hasDwgFile={Boolean(detail.files.release_dwg)}
+          inspectionPassed={detail.audit.inspection_passed}
+          dimensionPointsPassed={detail.audit.dimension_points_passed}
+          onOpenSettings={onOpenSettings}
+        />
       </div>
       {detail.error && (
         <div className="task-error">
@@ -1339,6 +1752,64 @@ function TaskDetailContent({ detail }: { detail: TaskDetail }) {
         </div>
       )}
       <div className="task-detail-grid">
+        {detail.scene ? (
+          <div className="task-drawer-scene">
+            <h3>图纸交互预览</h3>
+            <div className="task-drawer-canvas">
+              <DrawingCanvas
+                scene={detail.scene}
+                taskId={detail.task_id}
+                onNotify={handleCanvasNotify}
+              />
+            </div>
+          </div>
+        ) : (
+          detail.preview && (
+            <div className="task-preview">
+              <div className="task-preview-head">
+                <h3>截面预览</h3>
+                <div className="task-preview-tools">
+                  <button
+                    type="button"
+                    className="link-button"
+                    onClick={() => setPreviewZoomed((value) => !value)}
+                  >
+                    {previewZoomed ? (
+                      <>
+                        <ZoomOut size={13} aria-hidden="true" />
+                        还原
+                      </>
+                    ) : (
+                      <>
+                        <ZoomIn size={13} aria-hidden="true" />
+                        放大
+                      </>
+                    )}
+                  </button>
+                  <a
+                    href={detail.preview.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="link-button"
+                  >
+                    原图
+                    <ArrowUpRight size={13} aria-hidden="true" />
+                  </a>
+                </div>
+              </div>
+              <div
+                className={`task-preview-stage ${previewZoomed ? "is-zoomed" : ""}`}
+                onClick={() => setPreviewZoomed((value) => !value)}
+                title={previewZoomed ? "点击还原" : "点击放大查看"}
+              >
+                <img
+                  src={detail.preview.url}
+                  alt={`${detail.finished_spec} 导轨截面预览`}
+                />
+              </div>
+            </div>
+          )
+        )}
         <div>
           <h3>输入快照</h3>
           <dl>
@@ -1370,17 +1841,6 @@ function TaskDetailContent({ detail }: { detail: TaskDetail }) {
             <dd>{auditLabel(detail.audit.dimension_points_passed)}</dd>
           </dl>
         </div>
-        {detail.preview && (
-          <div className="task-preview">
-            <h3>截面预览</h3>
-            <a href={detail.preview.url} target="_blank" rel="noreferrer">
-              <img
-                src={detail.preview.url}
-                alt={`${detail.finished_spec} 导轨截面预览`}
-              />
-            </a>
-          </div>
-        )}
       </div>
       <div className="task-files">
         <h3>任务图纸库</h3>
@@ -1435,26 +1895,46 @@ function auditLabel(passed: boolean) {
 }
 
 async function refreshTaskHistory(
+  guard: LatestRequestGuard,
   setHistory: Dispatch<SetStateAction<TaskHistoryResult | null>>,
   setLoading: Dispatch<SetStateAction<boolean>>,
   setError: Dispatch<SetStateAction<string | null>>,
+  silent = false,
 ) {
-  setLoading(true);
-  setError(null);
+  const req = guard.next();
+  if (!silent) {
+    setLoading(true);
+    setError(null);
+  }
   try {
-    setHistory(await api.tasks(200));
+    const result = await api.tasks(200, req.signal);
+    if (!req.isCurrent()) return;
+    setHistory(result);
+    setError(null);
   } catch (loadError) {
-    setError(
-      loadError instanceof Error ? loadError.message : "历史任务读取失败。",
-    );
+    if (!req.isCurrent() || req.signal.aborted) return;
+    if (!silent) {
+      setError(
+        loadError instanceof Error ? loadError.message : "历史任务读取失败。",
+      );
+    }
   } finally {
-    setLoading(false);
+    if (req.isCurrent() && !silent) {
+      setLoading(false);
+    }
   }
 }
 
-function Templates({ machines }: { machines: Machine[] }) {
+function Templates({
+  machines,
+  activeMachineId,
+  onUseMachine,
+}: {
+  machines: Machine[];
+  activeMachineId: string;
+  onUseMachine: (id: string) => void;
+}) {
   const [query, setQuery] = useState("");
-  const toast = useToast();
   const normalized = query.trim().toLowerCase();
   const filtered = machines.filter((machine) =>
     [machine.name, machine.id, machine.wheel_positions.join(" ")]
@@ -1477,38 +1957,61 @@ function Templates({ machines }: { machines: Machine[] }) {
       <div className="template-table">
         <div className="template-head">
           <span>机台</span>
-          <span>导轨结构</span>
-          <span>砂轮顺序</span>
-          <span>固定长度</span>
+          <span>结构 / 砂轮</span>
+          <span>外宽 / 长度</span>
+          <span>入丝口上限 / 底高</span>
+          <span>默认砂轮</span>
+          <span>操作</span>
         </div>
-        {filtered.map((machine) => (
-          <div className="template-row" key={machine.id}>
-            <div className="template-name">
-              <strong>{machine.name}</strong>
-              <small>
-                <code>{machine.id}</code>
-                <CopyIconButton
-                  value={machine.id}
-                  size={12}
-                  ariaLabel={`复制机台 ID ${machine.id}`}
-                  title="复制机台 ID"
-                  successMessage="机台 ID 已复制"
-                />
-                <span
-                  className={`support-badge ${machine.supported_by_web_generation ? "ok" : "unsupported"}`}
+        {filtered.map((machine) => {
+          const isActive = machine.id === activeMachineId;
+          return (
+            <div
+              className={`template-row ${isActive ? "is-active" : ""}`}
+              key={machine.id}
+            >
+              <div className="template-name">
+                <strong>{machine.name}</strong>
+                <small>
+                  <code>{machine.id}</code>
+                  <CopyIconButton
+                    value={machine.id}
+                    size={12}
+                    ariaLabel={`复制机台 ID ${machine.id}`}
+                    title="复制机台 ID"
+                    successMessage="机台 ID 已复制"
+                  />
+                  {!machine.supported_by_web_generation && (
+                    <span className="support-badge unsupported">仅桌面</span>
+                  )}
+                </small>
+              </div>
+              <span>
+                {machine.guide_sections}段
+                {machine.guide_type === "double_guide" ? "双" : "单"}导轨 ·{" "}
+                {machine.wheel_positions.join("/")}
+              </span>
+              <span className="mono-cell">
+                {machine.section_outer_width.toFixed(1)} × {machine.guide_length} mm
+              </span>
+              <span className="mono-cell">
+                ≤ {machine.section_center_opening_max.toFixed(2)} /{" "}
+                {machine.section_slot_base_height.toFixed(1)} mm
+              </span>
+              <span className="mono-cell">R{machine.wheel_radius}</span>
+              <div>
+                <button
+                  type="button"
+                  className={`button mini ${isActive ? "secondary" : "primary"}`}
+                  disabled={!machine.supported_by_web_generation}
+                  onClick={() => onUseMachine(machine.id)}
                 >
-                  {machine.supported_by_web_generation ? "可生成" : "仅桌面"}
-                </span>
-              </small>
+                  {isActive ? "当前使用中" : "使用此机台"}
+                </button>
+              </div>
             </div>
-            <span>
-              {machine.guide_sections} 段 /{" "}
-              {machine.guide_type === "double_guide" ? "双导轨" : "单导轨"}
-            </span>
-            <span>{machine.wheel_positions.join(" / ")}</span>
-            <span>{machine.guide_length} mm</span>
-          </div>
-        ))}
+          );
+        })}
         {filtered.length === 0 && (
           <div className="table-message">
             {machines.length
@@ -1558,21 +2061,38 @@ function DesktopSettingsPage({
   onEngineState,
   themeMode,
   onThemeMode,
+  startupUpdate,
+  onUpdateChange,
 }: {
   onEngineState: (online: boolean) => void;
   themeMode: ThemeMode;
   onThemeMode: (mode: ThemeMode) => void;
+  startupUpdate: Update | null;
+  onUpdateChange: (update: Update | null) => void;
 }) {
   const toast = useToast();
   const [settings, setSettings] = useState<DesktopSettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
-  const [version, setVersion] = useState("1.2.9-dev");
-  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
-  const [updateMessage, setUpdateMessage] = useState("尚未检查更新。");
+  const [version, setVersion] = useState(FALLBACK_APP_VERSION);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(
+    startupUpdate,
+  );
+  const [updateMessage, setUpdateMessage] = useState(() =>
+    startupUpdate
+      ? `发现新版本 ${startupUpdate.version}`
+      : "尚未检查更新。",
+  );
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [downloadProgress, setDownloadProgress] = useState(0);
-  const tauri = "__TAURI_INTERNALS__" in window;
+  const tauri = isTauri();
+
+  useEffect(() => {
+    if (startupUpdate && !availableUpdate) {
+      setAvailableUpdate(startupUpdate);
+      setUpdateMessage(`发现新版本 ${startupUpdate.version}`);
+    }
+  }, [startupUpdate, availableUpdate]);
 
   const loadSettings = async () => {
     setSettingsError(null);
@@ -1608,6 +2128,7 @@ function DesktopSettingsPage({
     try {
       const found = await check();
       setAvailableUpdate(found);
+      onUpdateChange(found);
       setUpdateMessage(
         found ? `发现新版本 ${found.version}` : "当前已是最新版本。",
       );
@@ -1624,17 +2145,14 @@ function DesktopSettingsPage({
       void getVersion()
         .then(setVersion)
         .catch(() => undefined);
-      void checkForUpdate(true);
+      if (!startupUpdate) {
+        void checkForUpdate(true);
+      }
     }
   }, []);
 
   const chooseAutoCad = async () => {
-    if (!tauri) {
-      setSettingsError(
-        "浏览器开发模式不能读取本机文件路径，请设置 CAD_AUTOCAD_CORE_CONSOLE。",
-      );
-      return;
-    }
+    if (!tauri) return;
     const selected = await open({
       multiple: false,
       directory: false,
@@ -1644,6 +2162,7 @@ function DesktopSettingsPage({
     try {
       setSettings(await api.updateSettings(selected));
       setSettingsError(null);
+      toast.success("AutoCAD 路径已保存");
     } catch (error) {
       setSettingsError(
         error instanceof Error ? error.message : "AutoCAD 路径保存失败。",
@@ -1708,6 +2227,7 @@ function DesktopSettingsPage({
       await api.health();
       onEngineState(true);
       await loadSettings();
+      toast.success("本地 CAD 引擎已重启");
     } catch (error) {
       setSettingsError(
         error instanceof Error ? error.message : "本地 CAD 引擎重启失败。",
@@ -1729,6 +2249,7 @@ function DesktopSettingsPage({
           ).map(([mode, label, Icon]) => (
             <button
               key={mode}
+              type="button"
               className={`theme-option ${themeMode === mode ? "active" : ""}`}
               aria-pressed={themeMode === mode}
               onClick={() => onThemeMode(mode)}
@@ -1784,18 +2305,27 @@ function DesktopSettingsPage({
         </dl>
         <div className="settings-actions">
           <button
+            type="button"
             className="button secondary"
+            disabled={!tauri}
+            title={
+              !tauri
+                ? "浏览器开发模式请设置环境变量 CAD_AUTOCAD_CORE_CONSOLE"
+                : undefined
+            }
             onClick={() => void chooseAutoCad()}
           >
             手动选择 AcCoreConsole
           </button>
           <button
+            type="button"
             className="button secondary"
             onClick={() => void resetAutoCad()}
           >
             恢复自动检测
           </button>
           <button
+            type="button"
             className="button secondary"
             disabled={!tauri}
             onClick={() => void restartEngine()}
@@ -1825,6 +2355,7 @@ function DesktopSettingsPage({
         )}
         <div className="settings-actions">
           <button
+            type="button"
             className="button secondary"
             disabled={checking || installing || !tauri}
             onClick={() => void checkForUpdate()}
@@ -1832,6 +2363,7 @@ function DesktopSettingsPage({
             {checking ? "检查中…" : "检查更新"}
           </button>
           <button
+            type="button"
             className="button primary"
             disabled={!availableUpdate || installing}
             onClick={() => void installUpdate()}

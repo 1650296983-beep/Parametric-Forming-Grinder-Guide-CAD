@@ -33,12 +33,14 @@ export function CopyIconButton({
   ariaLabel,
   title,
   successMessage,
+  stopPropagation = false,
 }: {
   value: string;
   size?: number;
   ariaLabel: string;
   title: string;
   successMessage: string;
+  stopPropagation?: boolean;
 }) {
   const toast = useToast();
   const [copied, setCopied] = useState(false);
@@ -68,7 +70,10 @@ export function CopyIconButton({
       className="icon-button mini"
       aria-label={ariaLabel}
       title={title}
-      onClick={() => void copy()}
+      onClick={(event) => {
+        if (stopPropagation) event.stopPropagation();
+        void copy();
+      }}
     >
       <CrossfadeIcon
         active={copied}

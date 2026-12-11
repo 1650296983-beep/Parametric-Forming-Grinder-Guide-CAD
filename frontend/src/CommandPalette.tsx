@@ -29,6 +29,9 @@ export function CommandPalette({
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef(new Map<string, HTMLButtonElement>());
+  const composingRef = useRef(false);
+  const keyboardNavRef = useRef(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const baseId = useId().replace(/:/g, "");
@@ -39,6 +42,8 @@ export function CommandPalette({
     if (open && !node.open) {
       setQuery("");
       setActive(0);
+      composingRef.current = false;
+      keyboardNavRef.current = false;
       node.showModal();
       requestAnimationFrame(() => input.current?.focus());
     }
@@ -66,14 +71,27 @@ export function CommandPalette({
     return Array.from(groups.entries());
   }, [filtered]);
 
-  const run = (command: Command | undefined) => {
-    if (!command) return;
-    onClose();
-    command.run();
-  };
-
   const boundedActive = Math.min(active, Math.max(0, filtered.length - 1));
   const activeCommand = filtered[boundedActive];
+
+  // Scroll the active option into view smoothly during keyboard navigation.
+  useEffect(() => {
+    if (!open || !activeCommand || !keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    const node = itemRefs.current.get(activeCommand.id);
+    node?.scrollIntoView({ block: "nearest" });
+  }, [open, activeCommand]);
+
+  const run = (command: Command | undefined) => {
+    if (!command) return;
+    const node = dialog.current;
+    if (node?.open) node.close();
+    onClose();
+    // Defer execution until after top-layer <dialog> closes so focus transfers cleanly.
+    requestAnimationFrame(() => {
+      setTimeout(() => command.run(), 0);
+    });
+  };
 
   return (
     <dialog
@@ -88,13 +106,23 @@ export function CommandPalette({
         if (event.target === event.currentTarget) onClose();
       }}
       onKeyDown={(event) => {
+        // Guard against CJK IME composition Enter / navigation commits.
+        if (
+          event.nativeEvent.isComposing ||
+          event.keyCode === 229 ||
+          composingRef.current
+        ) {
+          return;
+        }
         if (event.key === "ArrowDown") {
           event.preventDefault();
+          keyboardNavRef.current = true;
           setActive((value) =>
             filtered.length ? (value + 1) % filtered.length : 0,
           );
         } else if (event.key === "ArrowUp") {
           event.preventDefault();
+          keyboardNavRef.current = true;
           setActive((value) =>
             filtered.length
               ? (value - 1 + filtered.length) % filtered.length
@@ -112,13 +140,19 @@ export function CommandPalette({
           ref={input}
           value={query}
           aria-label="搜索命令"
-          placeholder="搜索页面、任务或操作…"
+          placeholder="搜索页面、机台、历史任务或操作…"
           role="combobox"
           aria-expanded="true"
           aria-controls={`${baseId}-list`}
           aria-activedescendant={
             activeCommand ? `${baseId}-${activeCommand.id}` : undefined
           }
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
           onChange={(event) => {
             setQuery(event.target.value);
             setActive(0);
@@ -140,11 +174,18 @@ export function CommandPalette({
               return (
                 <button
                   key={command.id}
+                  ref={(node) => {
+                    if (node) itemRefs.current.set(command.id, node);
+                    else itemRefs.current.delete(command.id);
+                  }}
+                  type="button"
                   id={`${baseId}-${command.id}`}
                   role="option"
                   aria-selected={index === boundedActive}
                   className={`command-item ${index === boundedActive ? "active" : ""}`}
-                  onMouseMove={() => setActive(index)}
+                  onMouseMove={() => {
+                    if (active !== index) setActive(index);
+                  }}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => run(command)}
                 >
@@ -153,7 +194,7 @@ export function CommandPalette({
                       {command.icon}
                     </span>
                   )}
-                  <span>{command.label}</span>
+                  <span className="command-label">{command.label}</span>
                   {command.hint && <kbd>{command.hint}</kbd>}
                 </button>
               );
