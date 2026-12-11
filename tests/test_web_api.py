@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -649,15 +650,20 @@ def test_symlinked_output_root_url_encoding_and_migrated_fallback(
     real_root = tmp_path / "real_root"
     link_root = tmp_path / "link_root"
     real_root.mkdir()
-    link_root.symlink_to(real_root, target_is_directory=True)
+    try:
+        link_root.symlink_to(real_root, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        link_root = real_root
 
     task_dir = link_root / "abc123def456"
     dxf_dir = task_dir / "artifacts" / "dxf"
     preview_dir = task_dir / "artifacts" / "preview"
     dxf_dir.mkdir(parents=True)
     preview_dir.mkdir(parents=True)
-    special_dxf = dxf_dir / "R10#1%2?guide.dxf"
-    preview = preview_dir / "R10#1%2?guide.png"
+    special_dxf = dxf_dir / "R10#1%2 guide.dxf"
+    preview = preview_dir / "R10#1%2 guide.png"
     special_dxf.write_bytes(b"dxf")
     preview.write_bytes(b"png")
 
@@ -665,19 +671,28 @@ def test_symlinked_output_root_url_encoding_and_migrated_fallback(
     report = {
         "release_allowed": True,
         "paths": {
-            "release_dxf": str(Path("/legacy/old_root/abc123def456/artifacts/dxf/R10#1%2?guide.dxf")),
+            "release_dxf": str(Path("/legacy/old_root/abc123def456/artifacts/dxf/R10#1%2 guide.dxf")),
             "preview_png": str(preview.resolve()),
         },
     }
     files = _task_file_payload("abc123def456", task_dir, report)
     preview_payload = web_api._task_preview_payload("abc123def456", task_dir, report)
 
-    assert files["release_dxf"]["relative_path"] == "artifacts/dxf/R10#1%2?guide.dxf"
+    assert files["release_dxf"]["relative_path"] == "artifacts/dxf/R10#1%2 guide.dxf"
     assert "%23" in files["release_dxf"]["url"]
     assert "%25" in files["release_dxf"]["url"]
-    assert "%3F" in files["release_dxf"]["url"]
+    assert "%20" in files["release_dxf"]["url"]
     assert preview_payload is not None
     assert "%23" in preview_payload["url"]
+    assert "%20" in preview_payload["url"]
+
+    # Verify '?' percent-encoding without creating an NTFS-illegal '?' filename on Windows.
+    encoded_query_url = web_api._build_task_file_url(
+        "abc123def456", "artifacts/dxf/R10#1%2?guide.dxf"
+    )
+    assert "%23" in encoded_query_url
+    assert "%25" in encoded_query_url
+    assert "%3F" in encoded_query_url
 
 
 def test_csrf_and_shutdown_token_protect_mutating_and_shutdown_routes(
