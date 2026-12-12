@@ -41,6 +41,39 @@ export interface DesignInput {
   high_symmetry_requirement: boolean;
   large_tile_clearance: boolean;
   wheel_radius: number;
+  dimension_offsets?: DimensionOffsetOverride[];
+}
+
+export type DimensionAxis = "x" | "y" | "radial";
+
+export interface DimensionTextBounds {
+  min_x: number;
+  min_y: number;
+  max_x: number;
+  max_y: number;
+}
+
+export interface DimensionOffsetOverride {
+  dim_key: string;
+  handle?: string | null;
+  role?: string | null;
+  dx: number;
+  dy: number;
+}
+
+export type DimensionLayoutFileEntry = GeneratedFile | string | null;
+
+export interface DimensionLayoutUpdateResponse {
+  ok: boolean;
+  release_allowed: boolean;
+  task_id: string;
+  scene: DrawingScene;
+  files: Record<string, DimensionLayoutFileEntry>;
+  report?: Record<string, unknown>;
+  audit_summary?: AuditSummary | null;
+  dwg_export?: DwgExportStatus | null;
+  storage_compacted?: boolean;
+  dimension_offsets?: DimensionOffsetOverride[];
 }
 
 export interface DerivedParameters {
@@ -190,6 +223,7 @@ export interface GenerationResult {
   files?: Record<string, GeneratedFile>;
   audit_summary?: AuditSummary | null;
   dwg_export?: DwgExportStatus | null;
+  dimension_offsets?: DimensionOffsetOverride[];
 }
 
 export interface CancelTaskResult {
@@ -277,6 +311,9 @@ export interface DrawingPrimitiveMeta {
   entity_type?: string;
   handle?: string;
   dim_handle?: string;
+  dim_key?: string;
+  dim_axis?: DimensionAxis;
+  text_bounds?: DimensionTextBounds;
   role?: string | null;
   measurement?: number | null;
   display_text?: string | null;

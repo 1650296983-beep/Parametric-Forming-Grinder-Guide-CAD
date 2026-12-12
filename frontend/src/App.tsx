@@ -41,6 +41,7 @@ import {
 import { CommandPalette, type Command } from "./CommandPalette";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DrawingCanvas } from "./DrawingCanvas";
+import { normalizeDimensionOffsets } from "./dimensionEdit";
 import { useInterruptibleDrawer, usePointerSpringPress } from "./motion";
 import { useToast } from "./Toast";
 import { CopyIconButton, CrossfadeIcon } from "./UiControls";
@@ -55,6 +56,7 @@ import {
 import type {
   DesignInput,
   DesktopSettings,
+  DimensionOffsetOverride,
   GeneratedFile,
   Machine,
   StorageMode,
@@ -181,6 +183,12 @@ const designForMachine = (
   first_wheel_side: machineFirstSide(machine),
   template_coordinate_system: machine.template_coordinate_system,
 });
+
+const withoutDimensionOffsets = (design: DesignInput): DesignInput => {
+  if (!design.dimension_offsets?.length) return design;
+  const { dimension_offsets: _dropped, ...rest } = design;
+  return rest;
+};
 
 const isPage = (value: string | null): value is Page =>
   value != null && PAGES.includes(value as Page);
@@ -382,7 +390,8 @@ export default function App() {
       previousSnapshot.wheel_radius !== initialDesign.wheel_radius ||
       previousSnapshot.single_side_or_high_requirement ||
       previousSnapshot.high_symmetry_requirement ||
-      previousSnapshot.large_tile_clearance;
+      previousSnapshot.large_tile_clearance ||
+      Boolean(previousSnapshot.dimension_offsets?.length);
 
     const activeMachine =
       selectedMachine ??
@@ -429,21 +438,48 @@ export default function App() {
   ) => {
     job.invalidateReview();
     setDraftNotice(false);
-    setDesign((previous) => ({ ...previous, [key]: value }));
+    setDesign((previous) => {
+      const base =
+        key === "dimension_offsets"
+          ? previous
+          : withoutDimensionOffsets(previous);
+      return { ...base, [key]: value };
+    });
   };
 
   const patchDesign = (patch: Partial<DesignInput>) => {
     job.invalidateReview();
     setDraftNotice(false);
-    setDesign((previous) => ({ ...previous, ...patch }));
+    setDesign((previous) => {
+      const base =
+        "dimension_offsets" in patch
+          ? previous
+          : withoutDimensionOffsets(previous);
+      return { ...base, ...patch };
+    });
   };
+
+  const updateDimensionOffsets = useCallback(
+    (offsets: DimensionOffsetOverride[]) => {
+      const normalized = normalizeDimensionOffsets(offsets);
+      setDesign((previous) => {
+        const next: DesignInput = { ...previous };
+        if (normalized.length > 0) next.dimension_offsets = normalized;
+        else delete next.dimension_offsets;
+        return next;
+      });
+    },
+    [setDesign],
+  );
 
   const selectMachine = (id: string, switchToWorkspace = false) => {
     const machine = machines.find((item) => item.id === id);
     if (!machine) return;
     job.invalidate();
     setDraftNotice(false);
-    setDesign((previous) => designForMachine(machine, previous));
+    setDesign((previous) =>
+      designForMachine(machine, withoutDimensionOffsets(previous)),
+    );
     if (switchToWorkspace) {
       setPage("workspace");
       toast.success("已切换机台", machine.name);
@@ -469,7 +505,7 @@ export default function App() {
     job.invalidateReview();
     setDraftNotice(false);
     setDesign((previous) => ({
-      ...previous,
+      ...withoutDimensionOffsets(previous),
       finished_spec: exampleSpec("finished", previous.product_shape_after),
       pre_grinding_spec: exampleSpec("preform", previous.product_shape_before),
     }));
@@ -726,6 +762,8 @@ export default function App() {
             onMachine={(id) => selectMachine(id, false)}
             onUpdate={update}
             onPatchDesign={patchDesign}
+            onDimensionOffsetsChange={updateDimensionOffsets}
+            onHistoryRefresh={() => void refresh(true)}
             onNew={newTask}
             onRetryMachines={() => void loadMachines()}
             onOpenSettings={() => setPage("settings")}

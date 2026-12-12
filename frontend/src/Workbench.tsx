@@ -19,8 +19,19 @@ import {
   Square,
   WifiOff,
 } from "lucide-react";
+import { api } from "./api";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { DrawingCanvas } from "./DrawingCanvas";
+import {
+  areOffsetsEqual,
+  commitDimensionEdit,
+  createDimensionEditHistory,
+  normalizeDimensionOffsets,
+  reconcileDimensionEditHistory,
+  resetDimensionEdit,
+  undoDimensionEdit,
+  type DimensionEditHistory,
+} from "./dimensionEdit";
 import { animateGateAuditDots, useStepperGlide } from "./motion";
 import { useToast } from "./Toast";
 import { CopyIconButton, CrossfadeIcon } from "./UiControls";
@@ -42,6 +53,7 @@ import type {
   AuditSummary,
   DerivedParameters,
   DesignInput,
+  DimensionOffsetOverride,
   DrawingPrimitiveGroup,
   DrawingScene,
   DwgExportStatus,
@@ -1180,6 +1192,8 @@ function CalculationRows({
   );
 }
 
+const STEP2_LAYOUT_SYNC_DEBOUNCE_MS = 180;
+
 export function Workbench({
   design,
   designEpoch = 0,
@@ -1191,6 +1205,8 @@ export function Workbench({
   onMachine,
   onUpdate,
   onPatchDesign,
+  onDimensionOffsetsChange,
+  onHistoryRefresh,
   onNew,
   onRetryMachines,
   onOpenSettings,
@@ -1212,6 +1228,8 @@ export function Workbench({
     value: DesignInput[K],
   ) => void;
   onPatchDesign: (patch: Partial<DesignInput>) => void;
+  onDimensionOffsetsChange?: (offsets: DimensionOffsetOverride[]) => void;
+  onHistoryRefresh?: () => void;
   onNew: () => void;
   onRetryMachines: () => void;
   onOpenSettings: () => void;
@@ -1353,6 +1371,233 @@ export function Workbench({
   const failed = progress?.status === "failed" || gateMismatch;
   const isRunning =
     job.step === 3 && (job.starting || progress?.status === "running");
+
+  // Direct-manipulation dimension layout draft & undo stack (Step 2 auto-sync / Step 3 explicit save).
+  const [dimEditHistory, setDimEditHistory] = useState<DimensionEditHistory>(
+    () => createDimensionEditHistory(design.dimension_offsets),
+  );
+  const [step2DebouncePending, setStep2DebouncePending] = useState(false);
+  const [savingDimensionLayout, setSavingDimensionLayout] = useState(false);
+  const [step3LayoutError, setStep3LayoutError] = useState<string | null>(null);
+  const step2SyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveLayoutAbortRef = useRef<AbortController | null>(null);
+  const designRef = useRef(design);
+  designRef.current = design;
+  const dimEditHistoryRef = useRef(dimEditHistory);
+  dimEditHistoryRef.current = dimEditHistory;
+
+  const cancelPendingStep2Sync = useCallback(() => {
+    if (step2SyncTimerRef.current) {
+      clearTimeout(step2SyncTimerRef.current);
+      step2SyncTimerRef.current = null;
+    }
+    setStep2DebouncePending(false);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (step2SyncTimerRef.current) clearTimeout(step2SyncTimerRef.current);
+      saveLayoutAbortRef.current?.abort();
+    },
+    [],
+  );
+
+  const dimSessionKey =
+    job.step === 2 && validation?.scene
+      ? `step2:${designEpoch}:${job.reviewed?.machine_type ?? design.machine_type}`
+      : job.step === 3 && passed && job.jobId
+        ? `step3:${job.jobId}`
+        : `idle:${designEpoch}:${job.step}`;
+  const lastDimSessionKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (lastDimSessionKeyRef.current === dimSessionKey) return;
+    lastDimSessionKeyRef.current = dimSessionKey;
+    cancelPendingStep2Sync();
+    saveLayoutAbortRef.current?.abort();
+    saveLayoutAbortRef.current = null;
+    setSavingDimensionLayout(false);
+    setStep3LayoutError(null);
+    if (dimSessionKey.startsWith("step3:")) {
+      const saved =
+        progress?.result?.dimension_offsets ??
+        job.reviewed?.dimension_offsets ??
+        designRef.current.dimension_offsets;
+      setDimEditHistory(reconcileDimensionEditHistory(saved));
+    } else if (dimSessionKey.startsWith("step2:")) {
+      const initial =
+        job.reviewed?.dimension_offsets ?? designRef.current.dimension_offsets;
+      setDimEditHistory(reconcileDimensionEditHistory(initial));
+    } else {
+      setDimEditHistory(
+        reconcileDimensionEditHistory(designRef.current.dimension_offsets),
+      );
+    }
+  }, [
+    dimSessionKey,
+    cancelPendingStep2Sync,
+    job.reviewed?.dimension_offsets,
+    progress?.result?.dimension_offsets,
+  ]);
+
+  const scheduleStep2Sync = useCallback(
+    (nextOffsets: DimensionOffsetOverride[]) => {
+      const normalized = normalizeDimensionOffsets(nextOffsets);
+      onDimensionOffsetsChange?.(normalized);
+      if (step2SyncTimerRef.current) {
+        clearTimeout(step2SyncTimerRef.current);
+        step2SyncTimerRef.current = null;
+      }
+      if (
+        areOffsetsEqual(normalized, job.renderedOffsets) &&
+        !job.layoutSyncing &&
+        !job.layoutSyncError
+      ) {
+        setStep2DebouncePending(false);
+        return;
+      }
+      setStep2DebouncePending(true);
+      step2SyncTimerRef.current = setTimeout(() => {
+        step2SyncTimerRef.current = null;
+        setStep2DebouncePending(false);
+        const base = designRef.current;
+        const nextDesign: DesignInput = { ...base };
+        if (normalized.length > 0) nextDesign.dimension_offsets = normalized;
+        else delete nextDesign.dimension_offsets;
+        void job.syncReviewedLayout(nextDesign);
+      }, STEP2_LAYOUT_SYNC_DEBOUNCE_MS);
+    },
+    [
+      job.layoutSyncError,
+      job.layoutSyncing,
+      job.renderedOffsets,
+      job.syncReviewedLayout,
+      onDimensionOffsetsChange,
+    ],
+  );
+
+  const handleDimensionOffsetsChange = useCallback(
+    (nextOffsets: DimensionOffsetOverride[]) => {
+      const nextHistory = commitDimensionEdit(
+        dimEditHistoryRef.current,
+        nextOffsets,
+      );
+      if (nextHistory === dimEditHistoryRef.current) return;
+      dimEditHistoryRef.current = nextHistory;
+      setDimEditHistory(nextHistory);
+      setStep3LayoutError(null);
+      if (job.step === 2) {
+        scheduleStep2Sync(nextHistory.present);
+      }
+    },
+    [job.step, scheduleStep2Sync],
+  );
+
+  const handleUndoDimensionOffsets = useCallback(() => {
+    const nextHistory = undoDimensionEdit(dimEditHistoryRef.current);
+    if (nextHistory === dimEditHistoryRef.current) return;
+    dimEditHistoryRef.current = nextHistory;
+    setDimEditHistory(nextHistory);
+    setStep3LayoutError(null);
+    if (job.step === 2) {
+      scheduleStep2Sync(nextHistory.present);
+    }
+  }, [job.step, scheduleStep2Sync]);
+
+  const handleResetDimensionOffsets = useCallback(() => {
+    const nextHistory = resetDimensionEdit(dimEditHistoryRef.current);
+    if (nextHistory === dimEditHistoryRef.current) return;
+    dimEditHistoryRef.current = nextHistory;
+    setDimEditHistory(nextHistory);
+    setStep3LayoutError(null);
+    if (job.step === 2) {
+      scheduleStep2Sync(nextHistory.present);
+    }
+  }, [job.step, scheduleStep2Sync]);
+
+  const handleSaveDimensionOffsets = useCallback(async () => {
+    if (job.step !== 3 || !passed || !job.jobId || savingDimensionLayout) {
+      return;
+    }
+    const taskId = job.jobId;
+    const offsetsToSave = normalizeDimensionOffsets(
+      dimEditHistoryRef.current.present,
+    );
+    saveLayoutAbortRef.current?.abort();
+    const controller = new AbortController();
+    saveLayoutAbortRef.current = controller;
+    setSavingDimensionLayout(true);
+    setStep3LayoutError(null);
+
+    try {
+      const response = await api.updateTaskDimensionLayout(
+        taskId,
+        offsetsToSave,
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      if (!response.ok || !response.release_allowed) {
+        throw new Error("正式图纸校验未通过，未覆盖已有正式图纸。");
+      }
+      job.applyLayoutUpdate(response);
+      const persistedOffsets = normalizeDimensionOffsets(
+        response.dimension_offsets ?? offsetsToSave,
+      );
+      const reconciled = reconcileDimensionEditHistory(persistedOffsets);
+      dimEditHistoryRef.current = reconciled;
+      setDimEditHistory(reconciled);
+      onDimensionOffsetsChange?.(persistedOffsets);
+      onHistoryRefresh?.();
+      toast.success("标注位置已更新并重新写入图纸");
+    } catch (failure) {
+      if (controller.signal.aborted) return;
+      const message =
+        failure instanceof Error
+          ? failure.message
+          : "标注位置更新失败，请检查标注是否重叠。";
+      setStep3LayoutError(message);
+      toast.error("保存标注位置失败", message);
+    } finally {
+      if (saveLayoutAbortRef.current === controller) {
+        saveLayoutAbortRef.current = null;
+        setSavingDimensionLayout(false);
+      }
+    }
+  }, [
+    job,
+    onDimensionOffsetsChange,
+    onHistoryRefresh,
+    passed,
+    savingDimensionLayout,
+    toast,
+  ]);
+
+  const handleGenerateClick = useCallback(() => {
+    cancelPendingStep2Sync();
+    const currentOffsets = normalizeDimensionOffsets(
+      dimEditHistoryRef.current.present,
+    );
+    const nextDesign: DesignInput = { ...designRef.current };
+    if (currentOffsets.length > 0) {
+      nextDesign.dimension_offsets = currentOffsets;
+    } else {
+      delete nextDesign.dimension_offsets;
+    }
+    void job.generate(nextDesign);
+  }, [cancelPendingStep2Sync, job]);
+
+  const editableDimensions =
+    (job.step === 2 && Boolean(validation?.scene)) ||
+    (job.step === 3 && Boolean(passed && job.jobId));
+  const dimensionEditMode: "preview" | "release" | null =
+    job.step === 2 && Boolean(validation?.scene)
+      ? "preview"
+      : job.step === 3 && Boolean(passed && job.jobId)
+        ? "release"
+        : null;
+  const hasUnsavedDimensionOffsets =
+    dimensionEditMode === "release"
+      ? !areOffsetsEqual(dimEditHistory.present, job.renderedOffsets)
+      : false;
   const inputError = job.step === 1 && Boolean(job.error);
   const files = Object.entries(progress?.result?.files ?? {}).filter(
     (entry): entry is [string, GeneratedFile] => Boolean(entry[1]),
@@ -1464,11 +1709,16 @@ export function Workbench({
 
   const backToInput = useCallback(
     (errorText?: string | null) => {
+      cancelPendingStep2Sync();
+      saveLayoutAbortRef.current?.abort();
+      saveLayoutAbortRef.current = null;
+      setSavingDimensionLayout(false);
+      setStep3LayoutError(null);
       job.invalidateReview();
       setSubmitAttempted(false);
       focusErrorField(errorText ?? job.error ?? progress?.error ?? null);
     },
-    [job, progress?.error, focusErrorField],
+    [cancelPendingStep2Sync, job, progress?.error, focusErrorField],
   );
 
   const requestBackToStep1 = useCallback(() => {
@@ -1516,7 +1766,7 @@ export function Workbench({
           handleValidateClick();
         } else if (job.step === 2 && !job.starting) {
           event.preventDefault();
-          void job.generate(design);
+          handleGenerateClick();
         }
       }}
     >
@@ -1834,6 +2084,33 @@ export function Workbench({
           generationFailed={job.step === 3 && failed}
           onNotify={handleCanvasNotify}
           onSelectRole={handleCanvasSelectRole}
+          editableDimensions={editableDimensions}
+          dimensionEditMode={dimensionEditMode}
+          dimensionOffsets={dimEditHistory.present}
+          renderedDimensionOffsets={job.renderedOffsets}
+          canUndoDimensionOffsets={dimEditHistory.past.length > 0}
+          dimensionLayoutSyncing={
+            job.step === 2 ? step2DebouncePending || job.layoutSyncing : false
+          }
+          dimensionLayoutSaving={
+            job.step === 3 ? savingDimensionLayout : false
+          }
+          dimensionLayoutError={
+            job.step === 2
+              ? job.layoutSyncError
+              : job.step === 3
+                ? step3LayoutError
+                : null
+          }
+          hasUnsavedDimensionOffsets={hasUnsavedDimensionOffsets}
+          onChangeDimensionOffsets={handleDimensionOffsetsChange}
+          onUndoDimensionOffsets={handleUndoDimensionOffsets}
+          onResetDimensionOffsets={handleResetDimensionOffsets}
+          onSaveDimensionOffsets={
+            dimensionEditMode === "release"
+              ? () => void handleSaveDimensionOffsets()
+              : undefined
+          }
         />
       </div>
       <footer className="workbench-actions">
@@ -2019,7 +2296,7 @@ export function Workbench({
               type="button"
               className="button primary with-icon-right"
               disabled={job.starting}
-              onClick={() => void job.generate(design)}
+              onClick={handleGenerateClick}
             >
               生成并校验图纸
               <ArrowRight size={15} aria-hidden="true" />

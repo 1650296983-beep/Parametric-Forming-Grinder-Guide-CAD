@@ -1569,7 +1569,8 @@ details[open] > :not(summary) {
 .cad-surface.is-measuring > svg {
   cursor: crosshair;
 }
-.cad-surface.is-panning > svg {
+.cad-surface.is-panning > svg,
+.cad-surface.is-dim-dragging > svg {
   cursor: grabbing;
 }
 .cad-source {
@@ -1739,6 +1740,162 @@ details[open] > :not(summary) {
 .cad-dwg-strip-time {
   color: var(--cad-dimensions);
   font-weight: 600;
+}
+.cad-dim-edit-bar {
+  position: absolute;
+  left: 14px;
+  bottom: 12px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  max-width: calc(100% - 290px);
+  min-height: 30px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--cad-grid) 95%, transparent);
+  background: color-mix(in srgb, var(--cad-bg-deep) 94%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+  color: var(--cad-text);
+  font-size: 11.5px;
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+  animation: geometry-enter 140ms var(--ease-out) both;
+}
+.cad-panel[data-canvas-theme="light"] .cad-dim-edit-bar {
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.1);
+}
+.cad-dim-edit-bar.has-overlap {
+  border-color: color-mix(in srgb, #f97316 62%, var(--cad-grid));
+}
+.cad-dim-edit-hint,
+.cad-dim-edit-count {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cad-dim-edit-hint strong,
+.cad-dim-edit-count strong {
+  color: var(--cad-outline);
+  font-family: var(--font-mono);
+  font-weight: 600;
+}
+.cad-dim-overlap-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, #f97316 16%, transparent);
+  color: #fb923c;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.cad-panel[data-canvas-theme="light"] .cad-dim-overlap-badge {
+  background: color-mix(in srgb, #dc2626 11%, transparent);
+  color: #c2410c;
+}
+.cad-dim-edit-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.cad-dim-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--cad-grid) 95%, transparent);
+  background: color-mix(in srgb, var(--cad-bg) 72%, transparent);
+  color: var(--cad-text);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
+}
+.cad-dim-edit-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--cad-text) 45%, transparent);
+  background: color-mix(in srgb, var(--cad-text) 10%, var(--cad-bg));
+  color: var(--cad-outline);
+}
+.cad-dim-edit-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+.cad-dim-save-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+  min-height: 22px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: var(--accent, #2563eb);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: filter 110ms ease, opacity 110ms ease;
+}
+.cad-dim-save-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+.cad-dim-save-btn:disabled {
+  opacity: 0.65;
+  cursor: progress;
+}
+.cad-dim-edit-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 210px;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cad-dim-edit-status.is-synced {
+  color: #4ade80;
+}
+.cad-panel[data-canvas-theme="light"] .cad-dim-edit-status.is-synced {
+  color: #15803d;
+}
+.cad-dim-edit-status.is-syncing {
+  color: color-mix(in srgb, var(--cad-text) 78%, transparent);
+}
+.cad-dim-edit-status.is-error {
+  color: #fb923c;
+}
+.cad-panel[data-canvas-theme="light"] .cad-dim-edit-status.is-error {
+  color: #dc2626;
+}
+.cad-primitive.is-dim-selected {
+  filter: drop-shadow(0 0 2px color-mix(in srgb, #f59e0b 45%, transparent));
+}
+.cad-primitive.is-dim-colliding {
+  filter: drop-shadow(0 0 2px color-mix(in srgb, #f97316 55%, transparent));
+}
+.cad-dim-edit-overlays {
+  pointer-events: none;
+}
+@media (max-width: 960px) {
+  .cad-dim-edit-bar {
+    bottom: 44px;
+    max-width: calc(100% - 28px);
+    flex-wrap: wrap;
+  }
 }
 .cad-layer-group {
   animation: geometry-enter 140ms ease-out both;

@@ -7,20 +7,47 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { gsap } from "gsap";
 import {
+  AlertTriangle,
   Camera,
   Check,
   Focus,
+  Loader2,
   Maximize2,
   Moon,
+  RotateCcw,
   Ruler,
+  Save,
   Sun,
+  Undo2,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
+import {
+  DIM_NUDGE_COARSE_MM,
+  DIM_NUDGE_FINE_MM,
+  DIM_NUDGE_NORMAL_MM,
+  DIM_OFFSET_SNAP_FINE_MM,
+  DIM_OFFSET_SNAP_NORMAL_MM,
+  computeVisualSvgDeltaMap,
+  extractViewDimensions,
+  findSceneDimensionOverlaps,
+  findViewDimensionOverlaps,
+  getOffsetForDimKey,
+  getOverlapsForDimKey,
+  isValidTextBounds,
+  nudgeDimensionOffset,
+  removeDimensionOffset,
+  shiftTextBounds,
+  snapOffsetValue,
+  svgDeltaToCadDelta,
+  upsertDimensionOffset,
+  type SvgDelta,
+} from "./dimensionEdit";
 import {
   SCHEME_A_TIMINGS,
   getDraftingPhaseRank,
@@ -29,6 +56,8 @@ import {
 } from "./motion";
 import { readStoredString, writeStoredString } from "./usePersistentState";
 import type {
+  DimensionAxis,
+  DimensionOffsetOverride,
   DrawingPoint2D,
   DrawingPrimitive,
   DrawingPrimitiveGroup,
@@ -52,6 +81,19 @@ export interface DrawingCanvasProps {
   ) => void;
   onSelectRole?: (role: string | null) => void;
   defaultCanvasTheme?: CanvasTheme;
+  editableDimensions?: boolean;
+  dimensionEditMode?: "preview" | "release" | null;
+  dimensionOffsets?: DimensionOffsetOverride[];
+  renderedDimensionOffsets?: DimensionOffsetOverride[];
+  canUndoDimensionOffsets?: boolean;
+  dimensionLayoutSyncing?: boolean;
+  dimensionLayoutSaving?: boolean;
+  dimensionLayoutError?: string | null;
+  hasUnsavedDimensionOffsets?: boolean;
+  onChangeDimensionOffsets?: (next: DimensionOffsetOverride[]) => void;
+  onUndoDimensionOffsets?: () => void;
+  onResetDimensionOffsets?: () => void;
+  onSaveDimensionOffsets?: () => void;
 }
 
 type Group = DrawingPrimitiveGroup;
@@ -164,6 +206,13 @@ const formatCoord = (value: number): string => {
   return clean.toFixed(2);
 };
 
+const formatSignedDelta = (value: number): string => {
+  if (!Number.isFinite(value)) return "0.0";
+  const clean = Math.abs(value) < 0.0005 ? 0 : value;
+  const sign = clean > 0 ? "+" : "";
+  return `${sign}${clean.toFixed(1)}`;
+};
+
 const viewFamily = (id: string): string => {
   if (id.startsWith("section_")) return "section";
   if (id.startsWith("side_")) return "side";
@@ -171,6 +220,7 @@ const viewFamily = (id: string): string => {
 };
 
 const primitiveInspectKey = (primitive: DrawingPrimitive): string => {
+  if (primitive.dim_key) return `dimkey:${primitive.dim_key}`;
   if (primitive.dim_handle) return `dim:${primitive.dim_handle}`;
   if (primitive.handle) return `ent:${primitive.handle}`;
   return `id:${primitive.id}`;
@@ -349,8 +399,16 @@ function clearInlineDraftStyles(svgNode: SVGSVGElement | null): void {
 function Primitive({
   primitive,
   highlighted,
+  selected = false,
+  colliding = false,
   dimmed,
   interactive,
+  editableDim = false,
+  isDraggingThis = false,
+  visualDelta = null,
+  dimAxis = null,
+  hasRadialLeaderPreview = false,
+  canvasTheme = "dark",
   centerMaskId,
   onHoverStart,
   onHoverEnd,
@@ -358,8 +416,16 @@ function Primitive({
 }: {
   primitive: DrawingPrimitive;
   highlighted: boolean;
+  selected?: boolean;
+  colliding?: boolean;
   dimmed: boolean;
   interactive: boolean;
+  editableDim?: boolean;
+  isDraggingThis?: boolean;
+  visualDelta?: SvgDelta | null;
+  dimAxis?: DimensionAxis | null;
+  hasRadialLeaderPreview?: boolean;
+  canvasTheme?: CanvasTheme;
   centerMaskId?: string;
   onHoverStart?: (primitive: DrawingPrimitive) => void;
   onHoverEnd?: () => void;
@@ -371,17 +437,48 @@ function Primitive({
     dimensions: "var(--cad-dimensions)",
     center: "var(--cad-center)",
   }[primitive.group];
-  const color = highlighted ? "var(--accent, #3b82f6)" : baseColor;
+  const selectColor = canvasTheme === "light" ? "#d97706" : "#f59e0b";
+  const warnColor = canvasTheme === "light" ? "#dc2626" : "#fb923c";
+  const color = colliding
+    ? warnColor
+    : selected
+      ? selectColor
+      : highlighted
+        ? "var(--accent, #3b82f6)"
+        : baseColor;
   const weights = STROKE_WEIGHTS[primitive.group];
-  const strokeWidth = highlighted ? weights.active : weights.normal;
-  const opacity = dimmed ? 0.32 : 1;
-  const className = `cad-primitive${highlighted ? " is-highlighted" : ""}${dimmed ? " is-dimmed" : ""}`;
+  const strokeWidth =
+    selected || colliding || highlighted ? weights.active : weights.normal;
+  const isStaleRadialPolyline =
+    primitive.kind === "polyline" &&
+    Boolean(visualDelta) &&
+    dimAxis === "radial" &&
+    hasRadialLeaderPreview;
+  const opacity = isStaleRadialPolyline ? 0.28 : dimmed ? 0.32 : 1;
+  const className = `cad-primitive${highlighted ? " is-highlighted" : ""}${selected ? " is-dim-selected" : ""}${colliding ? " is-dim-colliding" : ""}${dimmed ? " is-dimmed" : ""}`;
+  const cursorStyle = isDraggingThis
+    ? "grabbing"
+    : selected && editableDim
+      ? "grab"
+      : "pointer";
+  const dimDataAttr =
+    editableDim && primitive.dim_key
+      ? { "data-dim-key": primitive.dim_key }
+      : undefined;
 
   const hoverProps = interactive
     ? {
         onPointerEnter: () => onHoverStart?.(primitive),
-        onPointerLeave: () => onHoverEnd?.(),
-        onClick: () => onSelect?.(primitive),
+        onPointerLeave: (event: ReactPointerEvent<SVGElement>) => {
+          if (editableDim && primitive.dim_key) {
+            const nextKey = (event.relatedTarget as Element | null)
+              ?.closest?.("[data-dim-key]")
+              ?.getAttribute("data-dim-key");
+            if (nextKey === primitive.dim_key) return;
+          }
+          onHoverEnd?.();
+        },
+        onClick: editableDim ? undefined : () => onSelect?.(primitive),
       }
     : undefined;
 
@@ -398,8 +495,16 @@ function Primitive({
         : primitive.dash
           ? "7 4"
           : undefined;
+    let polyTransform: string | undefined;
+    if (visualDelta && !isStaleRadialPolyline) {
+      const tx = dimAxis === "y" ? 0 : visualDelta.svgDx;
+      const ty = dimAxis === "x" ? 0 : visualDelta.svgDy;
+      if (Math.abs(tx) > 1e-4 || Math.abs(ty) > 1e-4) {
+        polyTransform = `translate(${tx} ${ty})`;
+      }
+    }
     return (
-      <g className={className} opacity={opacity}>
+      <g className={className} opacity={opacity} transform={polyTransform}>
         <polyline
           data-cad-stroke="true"
           data-cad-group={primitive.group}
@@ -418,12 +523,13 @@ function Primitive({
         {interactive && (
           <polyline
             data-hit-target="true"
+            {...dimDataAttr}
             points={pointsAttr}
             fill="none"
             stroke="transparent"
             strokeWidth={10}
             vectorEffect="non-scaling-stroke"
-            style={{ cursor: "pointer" }}
+            style={{ cursor: cursorStyle }}
             {...hoverProps}
           />
         )}
@@ -437,10 +543,11 @@ function Primitive({
     return null;
   }
 
-  return (
+  const textElement = (
     <text
       data-cad-text="true"
       data-cad-group={primitive.group}
+      {...dimDataAttr}
       className={className}
       x={primitive.position[0]}
       y={primitive.position[1]}
@@ -451,7 +558,7 @@ function Primitive({
       strokeLinejoin="round"
       paintOrder="stroke"
       fontSize={primitive.height}
-      fontWeight={highlighted ? 600 : undefined}
+      fontWeight={selected || colliding || highlighted ? 600 : undefined}
       textAnchor={primitive.anchor ?? "start"}
       dominantBaseline={primitive.baseline ?? "alphabetic"}
       transform={
@@ -459,12 +566,25 @@ function Primitive({
           ? `rotate(${primitive.rotation} ${primitive.position[0]} ${primitive.position[1]})`
           : undefined
       }
-      style={interactive ? { cursor: "pointer" } : undefined}
+      style={interactive ? { cursor: cursorStyle } : undefined}
       {...hoverProps}
     >
       {primitive.text}
     </text>
   );
+
+  if (
+    visualDelta &&
+    (Math.abs(visualDelta.svgDx) > 1e-4 || Math.abs(visualDelta.svgDy) > 1e-4)
+  ) {
+    return (
+      <g transform={`translate(${visualDelta.svgDx} ${visualDelta.svgDy})`}>
+        {textElement}
+      </g>
+    );
+  }
+
+  return textElement;
 }
 
 export function DrawingCanvas({
@@ -478,6 +598,19 @@ export function DrawingCanvas({
   onNotify,
   onSelectRole,
   defaultCanvasTheme,
+  editableDimensions = false,
+  dimensionEditMode = null,
+  dimensionOffsets = [],
+  renderedDimensionOffsets = [],
+  canUndoDimensionOffsets = false,
+  dimensionLayoutSyncing = false,
+  dimensionLayoutSaving = false,
+  dimensionLayoutError = null,
+  hasUnsavedDimensionOffsets = false,
+  onChangeDimensionOffsets,
+  onUndoDimensionOffsets,
+  onResetDimensionOffsets,
+  onSaveDimensionOffsets,
 }: DrawingCanvasProps) {
   const [viewId, setViewId] = useState("");
   const [camera, setCamera] = useState<Camera>({ zoom: 1, x: 0, y: 0 });
@@ -490,6 +623,7 @@ export function DrawingCanvas({
     family: string;
     width: number;
     height: number;
+    box: [number, number, number, number];
   } | null>(null);
 
   const [announcement, setAnnouncement] = useState("");
@@ -519,6 +653,16 @@ export function DrawingCanvas({
   const [isPanning, setIsPanning] = useState(false);
   const [copiedPng, setCopiedPng] = useState(false);
 
+  // Zero-mode direct-manipulation dimension editing state
+  const [selectedDimKey, setSelectedDimKey] = useState<string | null>(null);
+  const [draggingDimKey, setDraggingDimKey] = useState<string | null>(null);
+  const [dimDragPreview, setDimDragPreview] = useState<{
+    dimKey: string;
+    dx: number;
+    dy: number;
+    fine: boolean;
+  } | null>(null);
+
   // Scheme A (GSAP Blueprint Pen Draft) overlay & session refs
   const [draftVisualsMounted, setDraftVisualsMounted] = useState(false);
   const [dwgElapsedSec, setDwgElapsedSec] = useState(0);
@@ -543,15 +687,35 @@ export function DrawingCanvas({
   const coordinates = useRef<HTMLOutputElement>(null);
   const copiedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDragMovedRef = useRef(false);
-  const drag = useRef<{
-    id: number;
-    button: number;
-    startX: number;
-    startY: number;
-    lastX: number;
-    lastY: number;
-    moved: boolean;
-  } | null>(null);
+  const drag = useRef<
+    | {
+        mode: "pan";
+        id: number;
+        button: number;
+        startX: number;
+        startY: number;
+        lastX: number;
+        lastY: number;
+        moved: boolean;
+        pressedDimKey: string | null;
+      }
+    | {
+        mode: "dim-drag";
+        id: number;
+        button: number;
+        startX: number;
+        startY: number;
+        moved: boolean;
+        dimKey: string;
+        startSvgX: number;
+        startSvgY: number;
+        baseCadDx: number;
+        baseCadDy: number;
+        lastCadDx: number;
+        lastCadDy: number;
+      }
+    | null
+  >(null);
 
   const gridId = useId().replace(/:/g, "");
   const view =
@@ -569,7 +733,7 @@ export function DrawingCanvas({
     [],
   );
 
-  const box = useMemo(() => {
+  const box = useMemo<[number, number, number, number]>(() => {
     const b = view?.bounds;
     if (!b || !finite(b) || b[2] <= b[0] || b[3] <= b[1]) {
       return [0, 0, 100, 80];
@@ -592,6 +756,9 @@ export function DrawingCanvas({
       setMeasureStart(null);
       setMeasureEnd(null);
       setMeasureHover(null);
+      setSelectedDimKey(null);
+      setDraggingDimKey(null);
+      setDimDragPreview(null);
       return;
     }
 
@@ -605,13 +772,39 @@ export function DrawingCanvas({
       cameraRef.current = initial;
       setCamera(initial);
     } else if (prev.id === viewKey) {
-      // Same view refreshed (e.g. preview -> debug -> release or live tweak).
+      // Same view refreshed (e.g. preview -> debug -> release or live dimension sync).
       const wRatio = prev.width > 0 ? nextWidth / prev.width : 1;
       const hRatio = prev.height > 0 ? nextHeight / prev.height : 1;
       if (wRatio < 0.35 || wRatio > 3 || hRatio < 0.35 || hRatio > 3) {
         const reset: Camera = { zoom: 1, x: 0, y: 0 };
         cameraRef.current = reset;
         setCamera(reset);
+      } else {
+        const boxChanged =
+          Math.abs(prev.box[0] - box[0]) > 1e-4 ||
+          Math.abs(prev.box[1] - box[1]) > 1e-4 ||
+          Math.abs(prev.box[2] - box[2]) > 1e-4 ||
+          Math.abs(prev.box[3] - box[3]) > 1e-4;
+        const prevCam = cameraRef.current;
+        const userMovedCamera =
+          Math.abs(prevCam.zoom - 1) > 0.001 ||
+          Math.abs(prevCam.x) > 0.01 ||
+          Math.abs(prevCam.y) > 0.01;
+        if (boxChanged && userMovedCamera && prev.width > 0) {
+          const prevCenterX = prev.box[0] + prev.box[2] / 2 + prevCam.x;
+          const prevCenterY = prev.box[1] + prev.box[3] / 2 + prevCam.y;
+          const nextZoom = Math.max(
+            0.25,
+            Math.min(12, prevCam.zoom * (nextWidth / prev.width)),
+          );
+          const stabilized: Camera = {
+            zoom: nextZoom,
+            x: prevCenterX - (box[0] + box[2] / 2),
+            y: prevCenterY - (box[1] + box[3] / 2),
+          };
+          cameraRef.current = stabilized;
+          setCamera(stabilized);
+        }
       }
     } else {
       // Switched to a different view tab: save previous camera and restore/carry intelligently.
@@ -624,6 +817,9 @@ export function DrawingCanvas({
       setMeasureStart(null);
       setMeasureEnd(null);
       setMeasureHover(null);
+      setSelectedDimKey(null);
+      setDraggingDimKey(null);
+      setDimDragPreview(null);
       const wRatio = prev.width > 0 ? nextWidth / prev.width : 1;
       const hRatio = prev.height > 0 ? nextHeight / prev.height : 1;
       const sameScale =
@@ -658,6 +854,7 @@ export function DrawingCanvas({
       family: nextFamily,
       width: nextWidth,
       height: nextHeight,
+      box,
     };
   }, [viewKey, box]);
 
@@ -680,6 +877,95 @@ export function DrawingCanvas({
       ),
     [view],
   );
+
+  const canEditDimensions = Boolean(
+    editableDimensions &&
+      !measureMode &&
+      !generationRunning &&
+      layers.dimensions &&
+      view,
+  );
+
+  const viewDimensions = useMemo(
+    () => extractViewDimensions(view),
+    [view],
+  );
+  const viewDimensionMap = useMemo(
+    () => new Map(viewDimensions.map((item) => [item.dim_key, item])),
+    [viewDimensions],
+  );
+  const representativePrimitiveByDimKey = useMemo(() => {
+    const map = new Map<string, DrawingPrimitive>();
+    if (!view) return map;
+    for (const primitive of view.primitives) {
+      if (primitive.group !== "dimensions" || !primitive.dim_key) continue;
+      if (!map.has(primitive.dim_key) || primitive.kind === "text") {
+        map.set(primitive.dim_key, primitive);
+      }
+    }
+    return map;
+  }, [view]);
+
+  // Keep selectedDimKey valid across mode/layer/view changes, while preserving it
+  // across same-view refreshes where the stable dim_key remains present.
+  useEffect(() => {
+    if (!selectedDimKey) return;
+    if (!canEditDimensions || !viewDimensionMap.has(selectedDimKey)) {
+      setSelectedDimKey(null);
+      setDraggingDimKey(null);
+      setDimDragPreview(null);
+    }
+  }, [canEditDimensions, selectedDimKey, viewDimensionMap]);
+
+  const selectedDim = useMemo(
+    () =>
+      canEditDimensions && selectedDimKey
+        ? (viewDimensionMap.get(selectedDimKey) ?? null)
+        : null,
+    [canEditDimensions, selectedDimKey, viewDimensionMap],
+  );
+
+  const visualSvgDeltaByKey = useMemo(
+    () =>
+      editableDimensions
+        ? computeVisualSvgDeltaMap(
+            dimensionOffsets,
+            renderedDimensionOffsets,
+            dimDragPreview,
+          )
+        : new Map<string, SvgDelta>(),
+    [
+      editableDimensions,
+      dimensionOffsets,
+      renderedDimensionOffsets,
+      dimDragPreview,
+    ],
+  );
+
+  const activeViewOverlaps = useMemo(
+    () =>
+      canEditDimensions
+        ? findViewDimensionOverlaps(viewDimensions, visualSvgDeltaByKey)
+        : [],
+    [canEditDimensions, viewDimensions, visualSvgDeltaByKey],
+  );
+
+  const sceneOverlaps = useMemo(
+    () =>
+      canEditDimensions
+        ? findSceneDimensionOverlaps(scene, visualSvgDeltaByKey)
+        : [],
+    [canEditDimensions, scene, visualSvgDeltaByKey],
+  );
+
+  const collidingDimKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const pair of activeViewOverlaps) {
+      keys.add(pair.firstDimKey);
+      keys.add(pair.secondDimKey);
+    }
+    return keys;
+  }, [activeViewOverlaps]);
 
   // Precompute vertex & arc-center snap candidates for Measure Tool.
   const snapCandidates = useMemo<SnapCandidate[]>(() => {
@@ -764,12 +1050,21 @@ export function DrawingCanvas({
       return false;
     };
 
+    const selectedInspectKey =
+      selectedDim ? `dimkey:${selectedDim.dim_key}` : null;
     const highlightedDefpoints: DrawingPoint2D[] = [];
     if (view && (hoveredKey || hasExternalRoleHighlight)) {
       const seenDp = new Set<string>();
       for (const primitive of view.primitives) {
         if (!primitive.defpoints?.length) continue;
         if (!isHighlighted(primitive)) continue;
+        // Selected dimensions render dedicated locked emerald green defpoints.
+        if (
+          selectedInspectKey &&
+          primitiveInspectKey(primitive) === selectedInspectKey
+        ) {
+          continue;
+        }
         for (const dp of primitive.defpoints) {
           if (!Number.isFinite(dp.x) || !Number.isFinite(dp.y)) continue;
           const k = `${Math.round(dp.x * 1000)}:${Math.round(dp.y * 1000)}`;
@@ -786,7 +1081,7 @@ export function DrawingCanvas({
       isHighlighted,
       highlightedDefpoints,
     };
-  }, [hoveredPrimitive, measureMode, highlightRole, highlightGroup, view]);
+  }, [hoveredPrimitive, measureMode, highlightRole, highlightGroup, view, selectedDim]);
 
   const zoomAt = useCallback(
     (factor: number, clientX?: number, clientY?: number) => {
@@ -900,6 +1195,12 @@ export function DrawingCanvas({
         setMeasureHover(null);
       } else {
         setHoveredPrimitive(null);
+        setSelectedDimKey(null);
+        setDraggingDimKey(null);
+        setDimDragPreview(null);
+        if (drag.current?.mode === "dim-drag") {
+          drag.current = null;
+        }
       }
       setAnnouncement(next ? "已开启两点测量工具" : "已关闭两点测量工具");
       return next;
@@ -960,8 +1261,22 @@ export function DrawingCanvas({
       clone.style.fontFamily =
         getComputedStyle(svgNode).fontFamily || "monospace, sans-serif";
       clone
-        .querySelectorAll('[data-hit-target="true"], [data-draft-overlay="true"]')
+        .querySelectorAll(
+          '[data-hit-target="true"], [data-draft-overlay="true"], [data-ui-overlay="true"]',
+        )
         .forEach((node) => node.remove());
+      clone
+        .querySelectorAll(".is-dim-selected, .is-dim-colliding")
+        .forEach((node) => {
+          node.classList.remove("is-dim-selected", "is-dim-colliding");
+          if (node.tagName.toLowerCase() === "text") {
+            node.setAttribute("fill", "var(--cad-dimensions)");
+          } else {
+            node.querySelectorAll("polyline").forEach((poly) => {
+              poly.setAttribute("stroke", "var(--cad-dimensions)");
+            });
+          }
+        });
 
       const bgRect = document.createElementNS(
         "http://www.w3.org/2000/svg",
@@ -1072,15 +1387,100 @@ export function DrawingCanvas({
     return () => node.removeEventListener("wheel", wheel);
   }, [viewKey, zoomAt]);
 
-  // Non-input canvas shortcuts: M (measure), F (fit cavity), 0 (fit all), 1-5 (views), Esc.
+  // Non-input canvas shortcuts: M (measure), F (fit cavity), 0 (fit all), 1-5 (views),
+  // plus direct-manipulation dimension micro-nudge (Arrows, Delete/Backspace, Esc, Cmd/Ctrl+Z).
   useEffect(() => {
     if (!view || !scene) return;
     const onGlobalKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) {
-        return;
-      }
+      if (event.isComposing) return;
       if (isEditableEventTarget(event.target)) return;
       if (document.querySelector("dialog[open]")) return;
+      if (document.querySelector(".task-detail-layer.is-visible")) return;
+      if (panelRef.current?.closest("[hidden]")) return;
+
+      // Cmd/Ctrl+Z: undo last dimension reposition when editable.
+      if (
+        canEditDimensions &&
+        (event.metaKey || event.ctrlKey) &&
+        !event.shiftKey &&
+        !event.altKey &&
+        event.key.toLowerCase() === "z"
+      ) {
+        if (canUndoDimensionOffsets && !dimensionLayoutSaving) {
+          event.preventDefault();
+          onUndoDimensionOffsets?.();
+          setAnnouncement("已撤销上一步标注位置调整");
+        }
+        return;
+      }
+
+      if (event.metaKey || event.ctrlKey) {
+        return;
+      }
+
+      // Keyboard micro-nudge & reset while a dimension is selected.
+      if (canEditDimensions && selectedDim && !dimensionLayoutSaving) {
+        if (
+          event.key === "ArrowLeft" ||
+          event.key === "ArrowRight" ||
+          event.key === "ArrowUp" ||
+          event.key === "ArrowDown"
+        ) {
+          event.preventDefault();
+          const step = event.altKey
+            ? DIM_NUDGE_FINE_MM
+            : event.shiftKey
+              ? DIM_NUDGE_COARSE_MM
+              : DIM_NUDGE_NORMAL_MM;
+          const stepDx =
+            event.key === "ArrowLeft"
+              ? -step
+              : event.key === "ArrowRight"
+                ? step
+                : 0;
+          const stepDy =
+            event.key === "ArrowUp"
+              ? step
+              : event.key === "ArrowDown"
+                ? -step
+                : 0;
+          const nextOffsets = nudgeDimensionOffset(
+            dimensionOffsets,
+            selectedDim,
+            stepDx,
+            stepDy,
+          );
+          onChangeDimensionOffsets?.(nextOffsets);
+          const updated = getOffsetForDimKey(nextOffsets, selectedDim.dim_key);
+          setAnnouncement(
+            `已微调标注 ${selectedDim.display_text}：ΔX ${formatSignedDelta(updated.dx)} mm，ΔY ${formatSignedDelta(updated.dy)} mm`,
+          );
+          return;
+        }
+        if (
+          (event.key === "Delete" || event.key === "Backspace") &&
+          !event.altKey
+        ) {
+          event.preventDefault();
+          const nextOffsets = removeDimensionOffset(
+            dimensionOffsets,
+            selectedDim.dim_key,
+          );
+          onChangeDimensionOffsets?.(nextOffsets);
+          setAnnouncement(`已复位标注 ${selectedDim.display_text} 位置`);
+          return;
+        }
+        if (event.key === "Escape" && !measureMode) {
+          event.preventDefault();
+          setSelectedDimKey(null);
+          setDraggingDimKey(null);
+          setDimDragPreview(null);
+          setAnnouncement("已取消选中标注");
+          return;
+        }
+      }
+
+      if (event.altKey) return;
 
       const lower = event.key.toLowerCase();
       if (lower === "m") {
@@ -1122,13 +1522,20 @@ export function DrawingCanvas({
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, [
+    canEditDimensions,
+    canUndoDimensionOffsets,
     clearMeasurement,
+    dimensionLayoutSaving,
+    dimensionOffsets,
     fit,
     fitCavity,
     measureEnd,
     measureMode,
     measureStart,
+    onChangeDimensionOffsets,
+    onUndoDimensionOffsets,
     scene,
+    selectedDim,
     toggleMeasureMode,
     view,
   ]);
@@ -1187,13 +1594,102 @@ export function DrawingCanvas({
     };
   }, [measureStart, activeMeasureTarget, measureEnd]);
 
-  const inspectSummary = useMemo(
-    () =>
-      hoveredPrimitive && !measureMode
-        ? buildInspectSummary(hoveredPrimitive)
-        : null,
-    [hoveredPrimitive, measureMode],
-  );
+  const inspectSummary = useMemo<{
+    title: string;
+    detail: string | null;
+    auditOk: boolean | null;
+    auditTitle: string | null;
+    warning?: string | null;
+  } | null>(() => {
+    if (measureMode) return null;
+
+    if (canEditDimensions && dimDragPreview) {
+      const dim = viewDimensionMap.get(dimDragPreview.dimKey);
+      if (dim) {
+        const roleLabel = dim.role
+          ? (ROLE_LABELS[dim.role] ?? dim.role)
+          : null;
+        const overlaps = getOverlapsForDimKey(activeViewOverlaps, dim.dim_key);
+        const warning =
+          overlaps.length > 0 ? `与 ${overlaps[0].otherText} 重叠` : null;
+        const deltaText = `ΔX ${formatSignedDelta(dimDragPreview.dx)} · ΔY ${formatSignedDelta(dimDragPreview.dy)} mm${dimDragPreview.fine ? " (0.1mm)" : ""}`;
+        return {
+          title: roleLabel ?? dim.display_text,
+          detail: roleLabel ? `${dim.display_text} · ${deltaText}` : deltaText,
+          auditOk: dim.audit_ok,
+          auditTitle:
+            dim.point_error !== null
+              ? `定义点偏差 ${dim.point_error.toFixed(4)} mm`
+              : null,
+          warning,
+        };
+      }
+    }
+
+    if (
+      canEditDimensions &&
+      hoveredPrimitive &&
+      hoveredPrimitive.group === "dimensions" &&
+      hoveredPrimitive.dim_key
+    ) {
+      const dim = viewDimensionMap.get(hoveredPrimitive.dim_key);
+      if (dim) {
+        const roleLabel = dim.role
+          ? (ROLE_LABELS[dim.role] ?? dim.role)
+          : null;
+        const overlaps = getOverlapsForDimKey(activeViewOverlaps, dim.dim_key);
+        const warning =
+          overlaps.length > 0 ? `与 ${overlaps[0].otherText} 重叠` : null;
+        const hint =
+          dim.dim_key === selectedDimKey ? "拖动微调位置" : "点击选中微调";
+        return {
+          title: roleLabel ?? "尺寸",
+          detail: [dim.display_text, warning ? null : hint]
+            .filter(Boolean)
+            .join(" · "),
+          auditOk: dim.audit_ok,
+          auditTitle:
+            dim.point_error !== null
+              ? `定义点偏差 ${dim.point_error.toFixed(4)} mm`
+              : null,
+          warning,
+        };
+      }
+    }
+
+    if (canEditDimensions && selectedDim) {
+      const selectedOverlaps = getOverlapsForDimKey(
+        activeViewOverlaps,
+        selectedDim.dim_key,
+      );
+      if (selectedOverlaps.length > 0) {
+        const roleLabel = selectedDim.role
+          ? (ROLE_LABELS[selectedDim.role] ?? selectedDim.role)
+          : null;
+        return {
+          title: roleLabel ?? selectedDim.display_text,
+          detail: roleLabel ? selectedDim.display_text : null,
+          auditOk: selectedDim.audit_ok,
+          auditTitle:
+            selectedDim.point_error !== null
+              ? `定义点偏差 ${selectedDim.point_error.toFixed(4)} mm`
+              : null,
+          warning: `与 ${selectedOverlaps[0].otherText} 重叠`,
+        };
+      }
+    }
+
+    return hoveredPrimitive ? buildInspectSummary(hoveredPrimitive) : null;
+  }, [
+    activeViewOverlaps,
+    canEditDimensions,
+    dimDragPreview,
+    hoveredPrimitive,
+    measureMode,
+    selectedDim,
+    selectedDimKey,
+    viewDimensionMap,
+  ]);
 
   const markerUnit = Math.max(visible[2] / 160, 0.02);
   const visibleRef = useRef(visible);
@@ -1882,6 +2378,24 @@ export function DrawingCanvas({
     [],
   );
 
+  const selectionStroke = canvasTheme === "light" ? "#d97706" : "#f59e0b";
+  const warnStroke = canvasTheme === "light" ? "#dc2626" : "#fb923c";
+  const lockStroke = canvasTheme === "light" ? "#16a34a" : "#22c55e";
+  const editedCount = dimensionOffsets.length;
+  const selectedDimOverlaps = selectedDim
+    ? getOverlapsForDimKey(activeViewOverlaps, selectedDim.dim_key)
+    : [];
+  const showDimEditBar =
+    canEditDimensions &&
+    (selectedDim !== null ||
+      editedCount > 0 ||
+      hasUnsavedDimensionOffsets ||
+      Boolean(dimensionLayoutError));
+  const modKeyLabel =
+    typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.userAgent)
+      ? "⌘"
+      : "Ctrl+";
+
   return (
     <section
       ref={panelRef}
@@ -2005,7 +2519,7 @@ export function DrawingCanvas({
       </div>
 
       <div
-        className={`cad-surface${measureMode ? " is-measuring" : ""}${isPanning ? " is-panning" : ""}`}
+        className={`cad-surface${measureMode ? " is-measuring" : ""}${isPanning ? " is-panning" : ""}${draggingDimKey ? " is-dim-dragging" : ""}`}
       >
         {scene && sourceMeta && (
           <div
@@ -2081,7 +2595,7 @@ export function DrawingCanvas({
 
         {inspectSummary && (
           <div
-            className="cad-inspect-hud"
+            className={`cad-inspect-hud${inspectSummary.warning ? " is-warning" : ""}`}
             aria-live="polite"
             style={{
               position: "absolute",
@@ -2091,11 +2605,15 @@ export function DrawingCanvas({
               display: "inline-flex",
               alignItems: "center",
               gap: "6px",
-              maxWidth: "min(340px, calc(100% - 140px))",
+              maxWidth: "min(380px, calc(100% - 140px))",
               padding: "4px 9px",
               borderRadius: "4px",
-              border: "1px solid color-mix(in srgb, var(--cad-grid) 90%, transparent)",
-              background: "color-mix(in srgb, var(--cad-bg-deep) 90%, transparent)",
+              border: `1px solid ${
+                inspectSummary.warning
+                  ? warnStroke
+                  : "color-mix(in srgb, var(--cad-grid) 90%, transparent)"
+              }`,
+              background: "color-mix(in srgb, var(--cad-bg-deep) 92%, transparent)",
               color: "var(--cad-text)",
               fontFamily: "var(--font-mono)",
               fontSize: "11px",
@@ -2108,11 +2626,19 @@ export function DrawingCanvas({
           >
             <strong>{inspectSummary.title}</strong>
             {inspectSummary.detail && (
-              <span className="cad-inspect-badge" style={{ opacity: 0.8 }}>
+              <span className="cad-inspect-badge" style={{ opacity: 0.82 }}>
                 · {inspectSummary.detail}
               </span>
             )}
-            {inspectSummary.auditOk !== null && (
+            {inspectSummary.warning && (
+              <span
+                className="cad-inspect-warning"
+                style={{ color: warnStroke, fontWeight: 600 }}
+              >
+                · {inspectSummary.warning}
+              </span>
+            )}
+            {inspectSummary.auditOk !== null && !inspectSummary.warning && (
               <span
                 className={`cad-inspect-audit ${inspectSummary.auditOk ? "is-ok" : "is-fail"}`}
                 title={inspectSummary.auditTitle ?? undefined}
@@ -2205,6 +2731,150 @@ export function DrawingCanvas({
           </div>
         )}
 
+        {showDimEditBar && (
+          <div
+            className={`cad-dim-edit-bar${sceneOverlaps.length > 0 ? " has-overlap" : ""}`}
+            role="region"
+            aria-label="标注位置微调"
+          >
+            {editedCount === 0 && !hasUnsavedDimensionOffsets && !dimensionLayoutError && selectedDim ? (
+              <>
+                <span className="cad-dim-edit-hint">
+                  已选 <strong>{selectedDim.display_text}</strong> · 拖动或方向键微调（Alt 精细 · Esc 取消）
+                </span>
+                {selectedDimOverlaps.length > 0 && (
+                  <span className="cad-dim-overlap-badge">
+                    <AlertTriangle size={12} aria-hidden="true" />
+                    与 {selectedDimOverlaps[0].otherText} 重叠
+                  </span>
+                )}
+              </>
+            ) : (
+              <>
+                <span className="cad-dim-edit-count">
+                  {editedCount > 0 ? (
+                    <>
+                      已微调 <strong>{editedCount}</strong> 处
+                    </>
+                  ) : (
+                    "已重置为默认布局"
+                  )}
+                </span>
+                {sceneOverlaps.length > 0 && (
+                  <span
+                    className="cad-dim-overlap-badge"
+                    title={sceneOverlaps
+                      .map((item) => `${item.firstText} 与 ${item.secondText} 重叠`)
+                      .join("；")}
+                  >
+                    <AlertTriangle size={12} aria-hidden="true" />
+                    {selectedDimOverlaps.length > 0
+                      ? `与 ${selectedDimOverlaps[0].otherText} 重叠`
+                      : sceneOverlaps.length === 1
+                        ? `${sceneOverlaps[0].firstText} 与 ${sceneOverlaps[0].secondText} 重叠`
+                        : `${sceneOverlaps.length} 处标注文字重叠`}
+                  </span>
+                )}
+                <div className="cad-dim-edit-actions">
+                  <button
+                    type="button"
+                    className="cad-dim-edit-btn is-static"
+                    disabled={!canUndoDimensionOffsets || dimensionLayoutSaving}
+                    title={`撤销上一步（${modKeyLabel}Z）`}
+                    onClick={() => onUndoDimensionOffsets?.()}
+                  >
+                    <Undo2 size={12} aria-hidden="true" />
+                    <span>撤销</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="cad-dim-edit-btn is-static"
+                    disabled={
+                      (editedCount === 0 && !hasUnsavedDimensionOffsets) ||
+                      dimensionLayoutSaving
+                    }
+                    title="重置全部标注位置"
+                    onClick={() => {
+                      onResetDimensionOffsets?.();
+                      setAnnouncement("已重置全部标注位置");
+                    }}
+                  >
+                    <RotateCcw size={12} aria-hidden="true" />
+                    <span>重置</span>
+                  </button>
+                </div>
+                {dimensionEditMode === "preview" && (
+                  <span
+                    className={`cad-dim-edit-status${
+                      dimensionLayoutError
+                        ? " is-error"
+                        : dimensionLayoutSyncing
+                          ? " is-syncing"
+                          : " is-synced"
+                    }`}
+                    title={dimensionLayoutError ?? undefined}
+                  >
+                    {dimensionLayoutSyncing ? (
+                      <>
+                        <Loader2 className="spin" size={12} aria-hidden="true" />
+                        同步中…
+                      </>
+                    ) : dimensionLayoutError ? (
+                      <>
+                        <AlertTriangle size={12} aria-hidden="true" />
+                        {dimensionLayoutError}
+                      </>
+                    ) : (
+                      <>
+                        <Check size={12} aria-hidden="true" />
+                        已同步，生成时生效
+                      </>
+                    )}
+                  </span>
+                )}
+                {dimensionEditMode === "release" && (
+                  <>
+                    {hasUnsavedDimensionOffsets ? (
+                      <button
+                        type="button"
+                        className="cad-dim-save-btn is-static"
+                        disabled={dimensionLayoutSaving}
+                        onClick={() => onSaveDimensionOffsets?.()}
+                      >
+                        {dimensionLayoutSaving ? (
+                          <>
+                            <Loader2 className="spin" size={12} aria-hidden="true" />
+                            <span>保存中…</span>
+                          </>
+                        ) : (
+                          <>
+                            <Save size={12} aria-hidden="true" />
+                            <span>保存并更新图纸</span>
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <span className="cad-dim-edit-status is-synced">
+                        <Check size={12} aria-hidden="true" />
+                        已写入图纸
+                      </span>
+                    )}
+                    {dimensionLayoutError && !dimensionLayoutSaving && (
+                      <span
+                        className="cad-dim-edit-status is-error"
+                        title={dimensionLayoutError}
+                      >
+                        <AlertTriangle size={12} aria-hidden="true" />
+                        {dimensionLayoutError}
+                      </span>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
         {view && (
           <div className="cad-readout" aria-hidden="true">
             <output ref={coordinates}>—</output>
@@ -2221,13 +2891,27 @@ export function DrawingCanvas({
             aria-label={`${view.label}，单位毫米，可拖动平移、方向键微调、滚轮缩放，按 M 测量，双击适应画布`}
             tabIndex={0}
             style={{
-              cursor: isPanning
-                ? "grabbing"
-                : measureMode
-                  ? "crosshair"
-                  : "grab",
+              cursor:
+                isPanning || draggingDimKey
+                  ? "grabbing"
+                  : measureMode
+                    ? "crosshair"
+                    : "grab",
             }}
             onKeyDown={(event) => {
+              if (
+                canEditDimensions &&
+                selectedDimKey &&
+                (event.key === "ArrowLeft" ||
+                  event.key === "ArrowRight" ||
+                  event.key === "ArrowUp" ||
+                  event.key === "ArrowDown" ||
+                  event.key === "Escape" ||
+                  event.key === "Delete" ||
+                  event.key === "Backspace")
+              ) {
+                return;
+              }
               const stepFraction = event.shiftKey ? 0.04 : 0.12;
               if (event.key === "ArrowLeft") {
                 event.preventDefault();
@@ -2256,14 +2940,64 @@ export function DrawingCanvas({
                 setHoveredPrimitive(null);
               }
             }}
-            onDoubleClick={() => {
-              if (!measureMode) fit();
+            onDoubleClick={(event) => {
+              const hitDim =
+                canEditDimensions &&
+                Boolean(
+                  (event.target as Element | null)?.closest("[data-dim-key]"),
+                );
+              if (!measureMode && !hitDim) fit();
             }}
             onPointerDown={(event) => {
               if (drag.current) return;
               if (event.button !== 0 && event.button !== 1) return;
               if (event.button === 1) event.preventDefault();
+
+              const pressedDimKey =
+                event.button === 0 &&
+                canEditDimensions &&
+                !dimensionLayoutSaving
+                  ? ((event.target as Element | null)
+                      ?.closest("[data-dim-key]")
+                      ?.getAttribute("data-dim-key") ?? null)
+                  : null;
+
+              if (
+                pressedDimKey &&
+                pressedDimKey === selectedDimKey &&
+                svg.current
+              ) {
+                const matrix = svg.current.getScreenCTM();
+                if (matrix) {
+                  const point = new DOMPoint(
+                    event.clientX,
+                    event.clientY,
+                  ).matrixTransform(matrix.inverse());
+                  const baseOffset = getOffsetForDimKey(
+                    dimensionOffsets,
+                    pressedDimKey,
+                  );
+                  drag.current = {
+                    mode: "dim-drag",
+                    id: event.pointerId,
+                    button: event.button,
+                    startX: event.clientX,
+                    startY: event.clientY,
+                    moved: false,
+                    dimKey: pressedDimKey,
+                    startSvgX: point.x,
+                    startSvgY: point.y,
+                    baseCadDx: baseOffset.dx,
+                    baseCadDy: baseOffset.dy,
+                    lastCadDx: baseOffset.dx,
+                    lastCadDy: baseOffset.dy,
+                  };
+                  return;
+                }
+              }
+
               drag.current = {
+                mode: "pan",
                 id: event.pointerId,
                 button: event.button,
                 startX: event.clientX,
@@ -2271,6 +3005,7 @@ export function DrawingCanvas({
                 lastX: event.clientX,
                 lastY: event.clientY,
                 moved: false,
+                pressedDimKey,
               };
             }}
             onPointerMove={(event) => {
@@ -2291,6 +3026,50 @@ export function DrawingCanvas({
 
               const d = drag.current;
               if (d && d.id === event.pointerId) {
+                if (d.mode === "dim-drag") {
+                  if (!d.moved) {
+                    const distPx = Math.hypot(
+                      event.clientX - d.startX,
+                      event.clientY - d.startY,
+                    );
+                    if (distPx < DRAG_SLOP_PX) return;
+                    d.moved = true;
+                    setDraggingDimKey(d.dimKey);
+                    try {
+                      event.currentTarget.setPointerCapture(event.pointerId);
+                    } catch {
+                      // Pointer capture may fail in synthetic test events.
+                    }
+                  }
+                  const rawSvgDx = point.x - d.startSvgX;
+                  const rawSvgDy = point.y - d.startSvgY;
+                  const rawCad = svgDeltaToCadDelta(rawSvgDx, rawSvgDy);
+                  const step = event.altKey
+                    ? DIM_OFFSET_SNAP_FINE_MM
+                    : DIM_OFFSET_SNAP_NORMAL_MM;
+                  const nextCadDx = snapOffsetValue(
+                    d.baseCadDx + rawCad.dx,
+                    step,
+                  );
+                  const nextCadDy = snapOffsetValue(
+                    d.baseCadDy + rawCad.dy,
+                    step,
+                  );
+                  d.lastCadDx = nextCadDx;
+                  d.lastCadDy = nextCadDy;
+                  const fine = event.altKey;
+                  setDimDragPreview((prev) =>
+                    prev &&
+                    prev.dimKey === d.dimKey &&
+                    prev.dx === nextCadDx &&
+                    prev.dy === nextCadDy &&
+                    prev.fine === fine
+                      ? prev
+                      : { dimKey: d.dimKey, dx: nextCadDx, dy: nextCadDy, fine },
+                  );
+                  return;
+                }
+
                 if (!d.moved) {
                   const distPx = Math.hypot(
                     event.clientX - d.startX,
@@ -2333,7 +3112,9 @@ export function DrawingCanvas({
             }}
             onPointerLeave={() => {
               if (coordinates.current) coordinates.current.value = "—";
-              setHoveredPrimitive(null);
+              if (!draggingDimKey) {
+                setHoveredPrimitive(null);
+              }
               if (measureMode && !measureEnd) {
                 setMeasureHover(null);
               }
@@ -2345,10 +3126,33 @@ export function DrawingCanvas({
               const button = d.button;
               lastDragMovedRef.current = wasMoved;
               drag.current = null;
-              setIsPanning(false);
               if (event.currentTarget.hasPointerCapture(event.pointerId)) {
                 event.currentTarget.releasePointerCapture(event.pointerId);
               }
+
+              if (d.mode === "dim-drag") {
+                setDraggingDimKey(null);
+                setDimDragPreview(null);
+                const dim = viewDimensionMap.get(d.dimKey);
+                if (wasMoved) {
+                  const nextOffsets = upsertDimensionOffset(dimensionOffsets, {
+                    dim_key: d.dimKey,
+                    handle: dim?.handle,
+                    role: dim?.role,
+                    dx: d.lastCadDx,
+                    dy: d.lastCadDy,
+                  });
+                  onChangeDimensionOffsets?.(nextOffsets);
+                  setAnnouncement(
+                    `已调整标注 ${dim?.display_text ?? ""}：ΔX ${formatSignedDelta(d.lastCadDx)} mm，ΔY ${formatSignedDelta(d.lastCadDy)} mm`,
+                  );
+                } else if (dim?.role && onSelectRole) {
+                  onSelectRole(dim.role);
+                }
+                return;
+              }
+
+              setIsPanning(false);
               if (!wasMoved && button === 0 && measureMode && svg.current) {
                 const matrix = svg.current.getScreenCTM();
                 if (matrix) {
@@ -2371,12 +3175,31 @@ export function DrawingCanvas({
                     );
                   }
                 }
+                return;
+              }
+
+              if (!wasMoved && button === 0 && canEditDimensions) {
+                if (d.pressedDimKey) {
+                  setSelectedDimKey(d.pressedDimKey);
+                  const dim = viewDimensionMap.get(d.pressedDimKey);
+                  if (dim?.role && onSelectRole) {
+                    onSelectRole(dim.role);
+                  }
+                  setAnnouncement(
+                    `已选中标注 ${dim?.display_text ?? ""}，可直接拖动或按方向键微调`,
+                  );
+                } else if (selectedDimKey !== null) {
+                  setSelectedDimKey(null);
+                  setAnnouncement("已取消选中标注");
+                }
               }
             }}
             onPointerCancel={(event) => {
               if (drag.current?.id === event.pointerId) {
                 drag.current = null;
                 setIsPanning(false);
+                setDraggingDimKey(null);
+                setDimDragPreview(null);
                 if (event.currentTarget.hasPointerCapture(event.pointerId)) {
                   event.currentTarget.releasePointerCapture(event.pointerId);
                 }
@@ -2385,6 +3208,8 @@ export function DrawingCanvas({
             onLostPointerCapture={() => {
               drag.current = null;
               setIsPanning(false);
+              setDraggingDimKey(null);
+              setDimDragPreview(null);
             }}
           >
             <defs>
@@ -2454,19 +3279,59 @@ export function DrawingCanvas({
                 >
                   {primitives.map((primitive) => {
                     const highlighted = highlightState.isHighlighted(primitive);
+                    const dimKey =
+                      primitive.group === "dimensions"
+                        ? primitive.dim_key
+                        : undefined;
+                    const isEditableDim = Boolean(canEditDimensions && dimKey);
+                    const isSelectedDim = Boolean(
+                      isEditableDim && dimKey === selectedDimKey,
+                    );
+                    const isCollidingDim = Boolean(
+                      isEditableDim && dimKey && collidingDimKeys.has(dimKey),
+                    );
+                    const dimItem = dimKey
+                      ? viewDimensionMap.get(dimKey)
+                      : undefined;
+                    const visualDelta = dimKey
+                      ? (visualSvgDeltaByKey.get(dimKey) ?? null)
+                      : null;
+                    const hasRadialLeaderPreview = Boolean(
+                      visualDelta &&
+                        dimItem?.dim_axis === "radial" &&
+                        dimItem.defpoints.length > 0 &&
+                        isValidTextBounds(dimItem.text_bounds),
+                    );
+                    // Keep neighboring dimensions crisp & legible while repositioning a selected dimension.
                     const dimmed =
                       highlightState.hasHighlight &&
                       !highlighted &&
+                      !isSelectedDim &&
+                      !isCollidingDim &&
+                      !(selectedDimKey && group === "dimensions") &&
                       group !== "center";
                     const canInteract =
-                      !measureMode && !isPanning && isInspectable(primitive);
+                      !measureMode &&
+                      !isPanning &&
+                      !draggingDimKey &&
+                      isInspectable(primitive);
                     return (
                       <Primitive
                         key={primitive.id}
                         primitive={primitive}
                         highlighted={highlighted}
+                        selected={isSelectedDim}
+                        colliding={isCollidingDim}
                         dimmed={dimmed}
                         interactive={canInteract}
+                        editableDim={isEditableDim}
+                        isDraggingThis={Boolean(
+                          dimKey && draggingDimKey === dimKey,
+                        )}
+                        visualDelta={visualDelta}
+                        dimAxis={dimItem?.dim_axis ?? primitive.dim_axis ?? null}
+                        hasRadialLeaderPreview={hasRadialLeaderPreview}
+                        canvasTheme={canvasTheme}
                         centerMaskId={
                           group === "center"
                             ? centerMaskEntries.idMap.get(primitive.id)
@@ -2486,6 +3351,217 @@ export function DrawingCanvas({
                 </g>
               );
             })}
+
+            {canEditDimensions && !isPanning && viewDimensions.length > 0 && (
+              <g className="cad-dim-hit-layer" data-hit-target="true">
+                {[...viewDimensions]
+                  .sort((a, b) =>
+                    a.dim_key === selectedDimKey
+                      ? 1
+                      : b.dim_key === selectedDimKey
+                        ? -1
+                        : 0,
+                  )
+                  .map((dim) => {
+                    if (!isValidTextBounds(dim.text_bounds)) return null;
+                    const delta = visualSvgDeltaByKey.get(dim.dim_key);
+                    const bounds = delta
+                      ? shiftTextBounds(dim.text_bounds, delta.svgDx, delta.svgDy)
+                      : dim.text_bounds;
+                    const pad = Math.max(markerUnit * 0.45, 0.35);
+                    const isSelected = dim.dim_key === selectedDimKey;
+                    const rep = representativePrimitiveByDimKey.get(dim.dim_key);
+                    return (
+                      <rect
+                        key={`hit-${dim.dim_key}`}
+                        data-hit-target="true"
+                        data-dim-key={dim.dim_key}
+                        x={bounds.min_x - pad}
+                        y={bounds.min_y - pad}
+                        width={Math.max(bounds.max_x - bounds.min_x + pad * 2, 0.5)}
+                        height={Math.max(bounds.max_y - bounds.min_y + pad * 2, 0.5)}
+                        fill="transparent"
+                        style={{
+                          cursor:
+                            draggingDimKey === dim.dim_key
+                              ? "grabbing"
+                              : isSelected
+                                ? "grab"
+                                : "pointer",
+                        }}
+                        onPointerEnter={() => {
+                          if (!draggingDimKey && rep) {
+                            setHoveredPrimitive(rep);
+                          }
+                        }}
+                        onPointerLeave={(event) => {
+                          const nextKey = (event.relatedTarget as Element | null)
+                            ?.closest?.("[data-dim-key]")
+                            ?.getAttribute("data-dim-key");
+                          if (nextKey === dim.dim_key) return;
+                          if (!draggingDimKey) {
+                            setHoveredPrimitive(null);
+                          }
+                        }}
+                      />
+                    );
+                  })}
+              </g>
+            )}
+
+            {canEditDimensions && (
+              <g
+                className="cad-dim-edit-overlays"
+                data-ui-overlay="true"
+                pointerEvents="none"
+              >
+                {viewDimensions.map((dim) => {
+                  if (
+                    dim.dim_axis !== "radial" ||
+                    !dim.defpoints.length ||
+                    !isValidTextBounds(dim.text_bounds)
+                  ) {
+                    return null;
+                  }
+                  const delta = visualSvgDeltaByKey.get(dim.dim_key);
+                  if (!delta) return null;
+                  const shifted = shiftTextBounds(
+                    dim.text_bounds,
+                    delta.svgDx,
+                    delta.svgDy,
+                  );
+                  const anchor = dim.defpoints[1] ?? dim.defpoints[0];
+                  const targetX =
+                    anchor.x < shifted.min_x
+                      ? shifted.min_x
+                      : anchor.x > shifted.max_x
+                        ? shifted.max_x
+                        : (shifted.min_x + shifted.max_x) / 2;
+                  const targetY = (shifted.min_y + shifted.max_y) / 2;
+                  const stroke = collidingDimKeys.has(dim.dim_key)
+                    ? warnStroke
+                    : dim.dim_key === selectedDimKey
+                      ? selectionStroke
+                      : "var(--cad-dimensions)";
+                  return (
+                    <line
+                      key={`radial-preview-${dim.dim_key}`}
+                      x1={anchor.x}
+                      y1={anchor.y}
+                      x2={targetX}
+                      y2={targetY}
+                      stroke={stroke}
+                      strokeWidth="1.2"
+                      strokeDasharray="4 3"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  );
+                })}
+
+                {viewDimensions.map((dim) => {
+                  if (
+                    !collidingDimKeys.has(dim.dim_key) ||
+                    !isValidTextBounds(dim.text_bounds)
+                  ) {
+                    return null;
+                  }
+                  if (dim.dim_key === selectedDimKey) return null;
+                  const delta = visualSvgDeltaByKey.get(dim.dim_key);
+                  const bounds = delta
+                    ? shiftTextBounds(dim.text_bounds, delta.svgDx, delta.svgDy)
+                    : dim.text_bounds;
+                  const pad = Math.max(markerUnit * 0.42, 0.32);
+                  return (
+                    <rect
+                      key={`overlap-${dim.dim_key}`}
+                      className="cad-dim-overlap-box"
+                      x={bounds.min_x - pad}
+                      y={bounds.min_y - pad}
+                      width={Math.max(bounds.max_x - bounds.min_x + pad * 2, 0.5)}
+                      height={Math.max(bounds.max_y - bounds.min_y + pad * 2, 0.5)}
+                      rx={markerUnit * 0.22}
+                      fill={warnStroke}
+                      fillOpacity={0.14}
+                      stroke={warnStroke}
+                      strokeWidth="1.4"
+                      strokeDasharray="4 2"
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  );
+                })}
+
+                {selectedDim && (
+                  <>
+                    {isValidTextBounds(selectedDim.text_bounds) && (() => {
+                      const delta = visualSvgDeltaByKey.get(selectedDim.dim_key);
+                      const bounds = delta
+                        ? shiftTextBounds(
+                            selectedDim.text_bounds,
+                            delta.svgDx,
+                            delta.svgDy,
+                          )
+                        : selectedDim.text_bounds;
+                      const pad = Math.max(markerUnit * 0.5, 0.4);
+                      const isColliding = collidingDimKeys.has(
+                        selectedDim.dim_key,
+                      );
+                      const ringColor = isColliding ? warnStroke : selectionStroke;
+                      return (
+                        <rect
+                          className="cad-dim-select-ring"
+                          x={bounds.min_x - pad}
+                          y={bounds.min_y - pad}
+                          width={Math.max(
+                            bounds.max_x - bounds.min_x + pad * 2,
+                            0.5,
+                          )}
+                          height={Math.max(
+                            bounds.max_y - bounds.min_y + pad * 2,
+                            0.5,
+                          )}
+                          rx={markerUnit * 0.25}
+                          fill={ringColor}
+                          fillOpacity={
+                            draggingDimKey === selectedDim.dim_key ? 0.17 : 0.1
+                          }
+                          stroke={ringColor}
+                          strokeWidth={
+                            draggingDimKey === selectedDim.dim_key ? 1.8 : 1.5
+                          }
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      );
+                    })()}
+                    {selectedDim.defpoints.map((dp, idx) => (
+                      <g
+                        key={`locked-dp-${dp.x}-${dp.y}-${idx}`}
+                        className="cad-dim-locked-defpoint"
+                      >
+                        <circle
+                          cx={dp.x}
+                          cy={dp.y}
+                          r={markerUnit * 1.15}
+                          fill="none"
+                          stroke={lockStroke}
+                          strokeWidth="1.2"
+                          strokeOpacity={0.85}
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <circle
+                          cx={dp.x}
+                          cy={dp.y}
+                          r={markerUnit * 0.56}
+                          fill={lockStroke}
+                          stroke="var(--cad-bg)"
+                          strokeWidth="1.2"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      </g>
+                    ))}
+                  </>
+                )}
+              </g>
+            )}
 
             {draftVisualsMounted && (
               <>

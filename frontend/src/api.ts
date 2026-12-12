@@ -5,6 +5,8 @@ import type {
   DesignInput,
   DesktopSettings,
   DesktopSettingsUpdate,
+  DimensionLayoutUpdateResponse,
+  DimensionOffsetOverride,
   EngineStatus,
   GenerationProgress,
   GenerationResult,
@@ -83,6 +85,7 @@ const FIELD_LABELS: Record<string, string> = {
   product_shape_before: "成型磨前形态",
   relief: "侧部避空",
   wheel_radius: "砂轮半径",
+  dimension_offsets: "标注偏移",
   autocad_core_console: "AutoCAD 路径",
   storage_mode: "存储模式",
   task_ids: "任务列表",
@@ -173,14 +176,57 @@ function expandSymmetricSpecTolerances(spec: string): string {
   );
 }
 
+function sanitizeDimensionOffsets(
+  offsets?: readonly DimensionOffsetOverride[] | null,
+): DimensionOffsetOverride[] {
+  if (!offsets || offsets.length === 0) return [];
+  const byKey = new Map<string, DimensionOffsetOverride>();
+  for (const item of offsets) {
+    if (!item || typeof item.dim_key !== "string") continue;
+    const key = item.dim_key.trim();
+    if (!key) continue;
+    const clamp = (v: number) => {
+      if (!Number.isFinite(v)) return 0;
+      const c = Math.max(-60, Math.min(60, v));
+      const r = Math.round(c * 10000) / 10000;
+      return Math.abs(r) < 1e-9 ? 0 : r;
+    };
+    const dx = clamp(item.dx);
+    const dy = clamp(item.dy);
+    if (Math.abs(dx) < 1e-4 && Math.abs(dy) < 1e-4) {
+      byKey.delete(key);
+      continue;
+    }
+    const clean: DimensionOffsetOverride = { dim_key: key, dx, dy };
+    if (typeof item.handle === "string" && item.handle.trim()) {
+      clean.handle = item.handle.trim();
+    }
+    if (item.role !== undefined && item.role !== null && String(item.role).trim()) {
+      clean.role = String(item.role).trim();
+    }
+    byKey.set(key, clean);
+  }
+  return Array.from(byKey.values()).sort((a, b) =>
+    a.dim_key.localeCompare(b.dim_key),
+  );
+}
+
 export const canonicalDesignPayload = (
   design: DesignInput,
 ): Omit<DesignInput, "tolerance"> => {
-  const { tolerance: _legacyTolerance, ...payload } = design;
+  const {
+    tolerance: _legacyTolerance,
+    dimension_offsets: rawOffsets,
+    ...payload
+  } = design;
+  const normalizedOffsets = sanitizeDimensionOffsets(rawOffsets);
   return {
     ...payload,
     finished_spec: expandSymmetricSpecTolerances(payload.finished_spec),
     pre_grinding_spec: expandSymmetricSpecTolerances(payload.pre_grinding_spec),
+    ...(normalizedOffsets.length > 0
+      ? { dimension_offsets: normalizedOffsets }
+      : {}),
   };
 };
 
@@ -341,7 +387,23 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ design: canonicalDesignPayload(design) }),
     }).then(withAbsoluteFileUrls),
+  updateTaskDimensionLayout: (
+    taskId: string,
+    dimensionOffsets: DimensionOffsetOverride[],
+    signal?: AbortSignal,
+  ) =>
+    request<DimensionLayoutUpdateResponse>(
+      `/api/tasks/${encodeURIComponent(taskId)}/dimension-layout`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          dimension_offsets: sanitizeDimensionOffsets(dimensionOffsets),
+        }),
+        signal,
+      },
+    ).then(withAbsoluteFileUrls),
 };
 
 export const validateDesign = api.validate;
 export const cancelTask = api.cancelTask;
+export const updateTaskDimensionLayout = api.updateTaskDimensionLayout;
