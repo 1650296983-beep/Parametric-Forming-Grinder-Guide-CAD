@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import re
+import sys
 
 import ezdxf
 
@@ -44,6 +45,11 @@ class ReleaseValidationError(ValueError):
 
 
 def main() -> int:
+    # Captured streams on English Windows default to cp1252. Reconfigure to
+    # UTF-8 so Chinese output filenames printed after validation never crash.
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(description="Generate one machine-specific CAD validation output.")
     parser.add_argument("--machine-id", required=True)
     parser.add_argument("--spec", default=None)

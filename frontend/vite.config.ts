@@ -5,7 +5,7 @@ import react from "@vitejs/plugin-react";
 const packageJson = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf8"),
 ) as { version?: string };
-const appVersion = packageJson.version ?? "1.3.2";
+const appVersion = packageJson.version ?? "1.3.3";
 
 export default defineConfig(({ mode }) => ({
   plugins: [react()],

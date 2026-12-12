@@ -27,7 +27,7 @@ _EXCLUDED_UVICORN_TOKENS = (
 
 
 def _keep_matplotlib_data(dest_path: str) -> bool:
-    """Keep Agg runtime assets, DejaVuSans*.ttf, and STIXGeneral.ttf; drop bulky unused data."""
+    """Keep Agg runtime assets, DejaVuSans*.ttf, STIXGeneral.ttf, and LastResort*.ttf."""
     norm = dest_path.replace("\\", "/")
     for prefix in _DROPPED_MATPLOTLIB_PREFIXES:
         if norm == prefix or norm.startswith(f"{prefix}/"):
@@ -37,8 +37,9 @@ def _keep_matplotlib_data(dest_path: str) -> bool:
         filename = norm[len(ttf_prefix) :]
         return (
             (filename.startswith("DejaVuSans") and filename.endswith(".ttf"))
+            or (filename.startswith("LastResort") and filename.endswith(".ttf"))
             or filename == "STIXGeneral.ttf"
-            or filename in {"LICENSE_DEJAVU", "LICENSE_STIX"}
+            or filename.startswith("LICENSE_")
         )
     return True
 

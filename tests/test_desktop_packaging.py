@@ -327,3 +327,24 @@ def test_latest_json_requires_a_signed_installer(tmp_path: Path) -> None:
         "https://example-1250000000.cos.ap-shanghai.myqcloud.com/"
         f"updates/releases/v1.0.0/{installer.name}"
     )
+
+
+def test_pyinstaller_spec_preserves_matplotlib_last_resort_fallback_font() -> None:
+    spec_text = (
+        ROOT / "packaging" / "pyinstaller" / "forming_grinder_cad.spec"
+    ).read_text(encoding="utf-8")
+    namespace: dict[str, object] = {"Path": Path, "sys": sys}
+    helper_block = spec_text.split("matplotlib_datas = [", 1)[0]
+    helper_block = "\n".join(
+        line
+        for line in helper_block.splitlines()
+        if "PyInstaller" not in line and "SPECPATH" not in line
+    )
+    exec(helper_block, namespace)
+    keep_mpl = namespace["_keep_matplotlib_data"]
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LastResortHE-Regular.ttf") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_LASTRESORT") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/STIXGeneral.ttf") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_DEJAVU") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_STIX") is True

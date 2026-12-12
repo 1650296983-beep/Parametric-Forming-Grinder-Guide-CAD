@@ -656,6 +656,10 @@ def test_tier1_slimming_config_and_frontend_font_preservation() -> None:
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/DejaVuSans.ttf") is True
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/DejaVuSans-Bold.ttf") is True
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/STIXGeneral.ttf") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LastResortHE-Regular.ttf") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_DEJAVU") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_STIX") is True
+    assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_LASTRESORT") is True
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/DejaVuSerif.ttf") is False
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/cmr10.ttf") is False
     assert keep_mpl("matplotlib/mpl-data/sample_data/grace_hopper.jpg") is False

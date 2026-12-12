@@ -958,6 +958,8 @@ def test_step2_validate_and_cli_dimension_offsets_json(tmp_path: Path) -> None:
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
