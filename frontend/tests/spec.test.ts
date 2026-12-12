@@ -11,6 +11,8 @@ import {
   parseTolerance,
   specHint,
   splitTopLevel,
+  validateReliefInput,
+  validateShapeCombination,
   validateSpecInput,
   validateToleranceBounds,
 } from "../src/spec.ts";
@@ -347,4 +349,102 @@ test("exampleSpec produces valid length-compatible pairs across all shape combin
 test("formatToleranceValue formats upper and lower tolerances", () => {
   assert.equal(formatToleranceValue(0.01, -0.02), "+0.01 / -0.02");
   assert.equal(formatToleranceValue(null, null), "—");
+});
+
+test("P1 #17 parity: parseRelief and validateReliefInput enforce count === 4", () => {
+  assert.deepEqual(parseRelief("4-1"), { count: 4, diameter: 1, radius: 0.5 });
+  assert.deepEqual(parseRelief("４－０.６"), { count: 4, diameter: 0.6, radius: 0.3 });
+  assert.equal(parseRelief("2-1"), null);
+  assert.equal(parseRelief("6-1"), null);
+  assert.equal(parseRelief("8-0.5"), null);
+  assert.equal(parseRelief("0-1"), null);
+
+  assert.equal(validateReliefInput("4-1"), null);
+  assert.match(validateReliefInput("2-1") ?? "", /避空数量必须为 4/);
+  assert.match(validateReliefInput("6-0.8") ?? "", /避空数量必须为 4/);
+  assert.match(validateReliefInput("4-0") ?? "", /大于 0/);
+  assert.match(validateReliefInput("invalid") ?? "", /数量-直径/);
+});
+
+test("P1 #17 parity: parseSpec blocks disallowed tolerances on bread finished and tile R/length", () => {
+  // Bread finished spec rejects tolerances on any segment (blocking error, not just warning)
+  const breadWithTol = parseSpec(
+    "R9.6*42.6*8.6(±0.01)*2.1",
+    "finished",
+    "bread_shape",
+  );
+  assert.ok(breadWithTol.error);
+  assert.match(breadWithTol.error, /馒头型成品规格不支持带公差/);
+
+  const breadRadiusTol = parseSpec(
+    "R9.6(+0.01/-0.01)*42.6*8.6*2.1",
+    "finished",
+    "bread_shape",
+  );
+  assert.ok(breadRadiusTol.error);
+
+  // Tile finished & same_r_tile reject tolerances on R_outer, R_inner, and length
+  const tileOuterRTol = parseSpec(
+    "R30(±0.05)*R28*17.4*23.5*3.95",
+    "finished",
+    "tile_shape",
+  );
+  assert.match(tileOuterRTol.error ?? "", /R 外不支持带公差/);
+
+  const tileInnerRTol = parseSpec(
+    "R30*R28(+0.02/-0.02)*17.4*23.5*3.95",
+    "finished",
+    "tile_shape",
+  );
+  assert.match(tileInnerRTol.error ?? "", /R 内不支持带公差/);
+
+  const tileLengthTol = parseSpec(
+    "R30*R28*17.4*23.5(±0.05)*3.95",
+    "finished",
+    "tile_shape",
+  );
+  assert.match(tileLengthTol.error ?? "", /长度不支持带公差/);
+
+  const sameRLengthTol = parseSpec(
+    "R30*R30*17.4(±0.02)*23.5(±0.05)*3.95",
+    "preform",
+    "same_r_tile",
+  );
+  assert.match(sameRLengthTol.error ?? "", /长度不支持带公差/);
+
+  const sameRRadiusTol = parseSpec(
+    "R30(±0.02)*R30*17.4(±0.02)*23.5*3.95",
+    "preform",
+    "same_r_tile",
+  );
+  assert.match(sameRRadiusTol.error ?? "", /R不支持带公差/);
+
+  // Chord width and thickness tolerances remain valid on tile_shape / same_r_tile
+  assert.equal(
+    parseSpec("R30*R28*17.4(±0.02)*23.5*3.95(+/-0.01)", "finished", "tile_shape").error,
+    null,
+  );
+  assert.equal(
+    parseSpec("R30*R30*17.4(+/-0.02)*23.5*3.95(±0.01)", "preform", "same_r_tile").error,
+    null,
+  );
+  // Leading '+' on nominal values is rejected to match backend regex
+  assert.match(
+    parseSpec("R9.6*+42.6*8.6*2.1", "finished", "bread_shape").error ?? "",
+    /\+ 号/,
+  );
+  // (+/-t) expands identically to (+t/-t)
+  assert.equal(
+    expandSymmetricTolerances("42.6*8.6(+/-0.01)*2.1"),
+    "42.6*8.6(+0.01/-0.01)*2.1",
+  );
+});
+
+test("P1 #17 parity: validateShapeCombination rejects bread_shape + same_r_tile with Chinese guidance", () => {
+  assert.equal(validateShapeCombination("bread_shape", "rectangular_block"), null);
+  assert.equal(validateShapeCombination("tile_shape", "rectangular_block"), null);
+  assert.equal(validateShapeCombination("tile_shape", "same_r_tile"), null);
+  const invalidMsg = validateShapeCombination("bread_shape", "same_r_tile");
+  assert.ok(invalidMsg);
+  assert.match(invalidMsg, /馒头型.*同 R 瓦型/);
 });

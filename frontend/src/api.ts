@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { expandSymmetricTolerances, normalizeSpec } from "./spec.ts";
 import type {
   BulkDeleteResult,
   CancelTaskResult,
@@ -163,17 +164,14 @@ export function formatApiErrorDetail(detail: unknown, status?: number): string {
   return "本地服务暂时不可用。";
 }
 
-function expandSymmetricSpecTolerances(spec: string): string {
+function normalizeSpecForPayload(spec: string): string {
   if (!spec) return spec;
-  const fullwidthNormalized = spec
-    .replace(/（/g, "(")
-    .replace(/）/g, ")")
-    .replace(/[−–—―﹣－]/g, "-")
-    .replace(/[＋]/g, "+");
-  return fullwidthNormalized.replace(
-    /\(\s*(?:±|\+-|-\+)\s*(\d+(?:\.\d+)?)\s*\)/g,
-    "(+$1/-$1)",
-  );
+  return expandSymmetricTolerances(spec);
+}
+
+function normalizeReliefForPayload(relief: string): string {
+  if (!relief) return relief;
+  return normalizeSpec(relief);
 }
 
 function sanitizeDimensionOffsets(
@@ -222,8 +220,9 @@ export const canonicalDesignPayload = (
   const normalizedOffsets = sanitizeDimensionOffsets(rawOffsets);
   return {
     ...payload,
-    finished_spec: expandSymmetricSpecTolerances(payload.finished_spec),
-    pre_grinding_spec: expandSymmetricSpecTolerances(payload.pre_grinding_spec),
+    finished_spec: normalizeSpecForPayload(payload.finished_spec),
+    pre_grinding_spec: normalizeSpecForPayload(payload.pre_grinding_spec),
+    relief: normalizeReliefForPayload(payload.relief),
     ...(normalizedOffsets.length > 0
       ? { dimension_offsets: normalizedOffsets }
       : {}),

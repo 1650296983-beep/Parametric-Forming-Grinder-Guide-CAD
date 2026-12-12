@@ -46,6 +46,13 @@ export interface DesignInput {
 
 export type DimensionAxis = "x" | "y" | "radial";
 
+export type RadialDimensionStyle = "aligned_arc_extension" | "dogleg";
+
+export interface RadialArcSpan {
+  start_angle_deg: number;
+  end_angle_deg: number;
+}
+
 export interface DimensionTextBounds {
   min_x: number;
   min_y: number;
@@ -328,6 +335,9 @@ export interface DrawingPrimitiveMeta {
   radial_center?: DrawingPoint2D;
   radial_target?: DrawingPoint2D;
   radial_opposite?: DrawingPoint2D;
+  radial_style?: RadialDimensionStyle;
+  arc_span?: RadialArcSpan | null;
+  base_text_position?: [number, number] | null;
   text_height?: number;
 }
 

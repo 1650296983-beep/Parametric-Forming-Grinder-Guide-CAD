@@ -10,10 +10,14 @@ import {
   cadDeltaToSvgDelta,
   clampOffsetValue,
   commitDimensionEdit,
+  computeAlignedRadialPreview,
   computeConstrainedDragOffset,
   computeDoglegLeaderPreview,
+  computeEffectiveSvgOffsetMap,
   computeLinearExtensionPreview,
+  computeViewDimensionAlignedRadialPreview,
   computeViewDimensionDoglegPreview,
+  computeViewDimensionRadialPreview,
   computeVisualSvgDeltaMap,
   createDimensionEditHistory,
   extractViewDimensions,
@@ -22,12 +26,15 @@ import {
   getEffectiveDimensionTextBounds,
   getOffsetForDimKey,
   getOverlapsForDimKey,
+  isAngleInsideCcwArc,
   isLinearExtensionLinePrimitive,
   normalizeDimensionOffsets,
+  normalizeReadableDeg,
   nudgeDimensionOffset,
   reconcileDimensionEditHistory,
   removeDimensionOffset,
   resetDimensionEdit,
+  resolveRadialStyle,
   shiftTextBounds,
   snapOffsetValue,
   svgDeltaToCadDelta,
@@ -866,4 +873,399 @@ test("live 1.2mm overlap detection evaluates against horizontal dogleg textBound
   assert.deepEqual(getOverlapsForDimKey(overlaps, "dim:radial:80.00"), [
     { otherDimKey: "dim:y:24.00", otherText: "24.00" },
   ]);
+});
+
+test("normalizeReadableDeg maps all quadrants into GB/T 4458.4 (-90, +90] range", () => {
+  assert.equal(normalizeReadableDeg(0), 0);
+  assert.equal(normalizeReadableDeg(68), 68);
+  assert.equal(normalizeReadableDeg(90), 90);
+  assert.equal(normalizeReadableDeg(97.64), -82.36);
+  assert.equal(normalizeReadableDeg(104.07), -75.93);
+  assert.equal(normalizeReadableDeg(180), 0);
+  assert.equal(normalizeReadableDeg(225), 45);
+  assert.equal(normalizeReadableDeg(270), 90);
+  assert.equal(normalizeReadableDeg(-90), 90);
+  assert.equal(normalizeReadableDeg(315), -45);
+  for (const deg of [-270, -180, -90, -45, 0, 45, 90, 90.5, 135, 180, 225, 270, 315, 360]) {
+    const r = normalizeReadableDeg(deg);
+    assert.ok(r > -90 && r <= 90, `Expected ${deg} -> ${r} in (-90, +90]`);
+  }
+});
+
+test("computeAlignedRadialPreview (Image 3: inside physical arc) omits extension arc and aligns concave radial line", () => {
+  // R80.00 wheel arc spanning 60..120 deg in CAD Y-up; center = (100, -50) CAD -> (100, 50) SVG
+  const centerSvg = { x: 100, y: 50 };
+  const R = 80;
+  const initAngleRad = (76 * Math.PI) / 180;
+  const targetSvg = {
+    x: centerSvg.x + R * Math.cos(initAngleRad),
+    y: centerSvg.y - R * Math.sin(initAngleRad),
+  };
+  // Drag inside the physical arc at theta = 104 deg, radius 55 mm from center (concave side)
+  const dragAngleRad = (104 * Math.PI) / 180;
+  const cursorSvg = {
+    x: centerSvg.x + 55 * Math.cos(dragAngleRad),
+    y: centerSvg.y - 55 * Math.sin(dragAngleRad),
+  };
+
+  const preview = computeAlignedRadialPreview({
+    radialCenter: centerSvg,
+    radialTarget: targetSvg,
+    targetTextCenter: cursorSvg,
+    text: "R80.00",
+    arcSpan: { start_angle_deg: 60, end_angle_deg: 120 },
+    textHeight: 3.5,
+  });
+
+  assert.equal(preview.style, "aligned_arc_extension");
+  assert.equal(preview.isInsideArc, true);
+  assert.equal(preview.extensionArcPoints, null);
+  assert.equal(preview.extensionArcStartDeg, null);
+  assert.equal(preview.extensionArcEndDeg, null);
+  assert.ok(Math.abs(preview.angleDeg - 104) < 1e-2);
+
+  // Arrow tip locked at dp4 on circle of radius R, pointing outward (+u)
+  const dp4Dist = Math.hypot(
+    preview.attachPoint.x - centerSvg.x,
+    preview.attachPoint.y - centerSvg.y,
+  );
+  assert.ok(Math.abs(dp4Dist - R) < 1e-2);
+  assert.ok(
+    Math.hypot(
+      preview.arrow.tip.x - preview.attachPoint.x,
+      preview.arrow.tip.y - preview.attachPoint.y,
+    ) < 1e-3,
+  );
+  // Arrow base lies inward (closer to center than tip)
+  const baseMidX = (preview.arrow.base1.x + preview.arrow.base2.x) / 2;
+  const baseMidY = (preview.arrow.base1.y + preview.arrow.base2.y) / 2;
+  const baseDist = Math.hypot(baseMidX - centerSvg.x, baseMidY - centerSvg.y);
+  assert.ok(baseDist < R - 1.5 && baseDist > R - 2.5);
+
+  // Shortened concave radial line starts at arrow base and stays strictly between dp4 and center
+  assert.ok(
+    Math.hypot(
+      preview.radialSegment[0].x - baseMidX,
+      preview.radialSegment[0].y - baseMidY,
+    ) < 1e-2,
+  );
+  const endDist = Math.hypot(
+    preview.radialSegment[1].x - centerSvg.x,
+    preview.radialSegment[1].y - centerSvg.y,
+  );
+  assert.ok(endDist > 0.5 && endDist < baseDist, `Expected 0 < endDist(${endDist}) < baseDist(${baseDist})`);
+
+  // Aligned text rotation in (-90, +90] matching 104 - 180 = -76 deg CAD (+76 deg SVG)
+  assert.ok(Math.abs(preview.textRotationDeg - -76) < 1e-2);
+  assert.ok(Math.abs(preview.svgTextRotationDeg - 76) < 1e-2);
+  assert.equal("shelfSegment" in preview, false);
+});
+
+test("computeAlignedRadialPreview (Image 2: outside physical arc) builds concentric extension arc on shorter path with dimexe/R overshoot", () => {
+  // Real double_head_up_up R27.03 physical upper arc: 85.45..87.31 deg, center CAD (0, -283.172) -> SVG (0, 283.172)
+  const centerSvg = { x: 0, y: 283.172 };
+  const R = 27.03;
+  const initRad = (86.4 * Math.PI) / 180;
+  const targetSvg = {
+    x: centerSvg.x + R * Math.cos(initRad),
+    y: centerSvg.y - R * Math.sin(initRad),
+  };
+
+  // Drag right to theta = 68 deg (outside 85.45..87.31, nearer to start=85.45)
+  const thetaRightRad = (68 * Math.PI) / 180;
+  const cursorRightSvg = {
+    x: centerSvg.x + 22 * Math.cos(thetaRightRad),
+    y: centerSvg.y - 22 * Math.sin(thetaRightRad),
+  };
+  const rightPreview = computeAlignedRadialPreview({
+    radialCenter: centerSvg,
+    radialTarget: targetSvg,
+    targetTextCenter: cursorRightSvg,
+    text: "R27.03",
+    arcSpan: { start_angle_deg: 85.45, end_angle_deg: 87.31 },
+    textHeight: 2.5,
+    dimExe: 2.0,
+  });
+
+  assert.equal(rightPreview.isInsideArc, false);
+  assert.ok(rightPreview.extensionArcPoints && rightPreview.extensionArcPoints.length >= 9);
+  // Matches AutoCAD 2024 native overshoot: 68 - (2.0 / 27.03) * 180/pi = 63.76 deg .. 85.45 deg
+  const expectedOvershootDeg = (2.0 / R) * (180 / Math.PI);
+  assert.ok(
+    Math.abs((rightPreview.extensionArcStartDeg ?? 0) - (68 - expectedOvershootDeg)) < 0.05,
+  );
+  assert.ok(Math.abs((rightPreview.extensionArcEndDeg ?? 0) - 85.45) < 0.05);
+  // Every sampled extension arc point lies on the concentric circle of radius R
+  for (const [px, py] of rightPreview.extensionArcPoints) {
+    const rErr = Math.abs(Math.hypot(px - centerSvg.x, py - centerSvg.y) - R);
+    assert.ok(rErr < 1e-2, `Extension arc point drifted ${rErr} mm from R=${R}`);
+  }
+  // Aligned readable rotation = +68 deg CAD (-68 deg SVG)
+  assert.ok(Math.abs(rightPreview.textRotationDeg - 68) < 1e-2);
+  assert.ok(Math.abs(rightPreview.svgTextRotationDeg - -68) < 1e-2);
+  // Shortened concave radial line stays strictly inside the circle (never crossing center)
+  const rightLineEndDist = Math.hypot(
+    rightPreview.radialSegment[1].x - centerSvg.x,
+    rightPreview.radialSegment[1].y - centerSvg.y,
+  );
+  assert.ok(rightLineEndDist > 0.5 && rightLineEndDist < R - 2.0);
+
+  // Drag left to theta = 105 deg (outside 85.45..87.31, nearer to end=87.31)
+  const thetaLeftRad = (105 * Math.PI) / 180;
+  const cursorLeftSvg = {
+    x: centerSvg.x + 22 * Math.cos(thetaLeftRad),
+    y: centerSvg.y - 22 * Math.sin(thetaLeftRad),
+  };
+  const leftPreview = computeAlignedRadialPreview({
+    radialCenter: centerSvg,
+    radialTarget: targetSvg,
+    targetTextCenter: cursorLeftSvg,
+    text: "R27.03",
+    arcSpan: { start_angle_deg: 85.45, end_angle_deg: 87.31 },
+    textHeight: 2.5,
+    dimExe: 2.0,
+  });
+  assert.equal(leftPreview.isInsideArc, false);
+  assert.ok(leftPreview.extensionArcPoints && leftPreview.extensionArcPoints.length >= 9);
+  assert.ok(Math.abs((leftPreview.extensionArcStartDeg ?? 0) - 87.31) < 0.05);
+  assert.ok(
+    Math.abs((leftPreview.extensionArcEndDeg ?? 0) - (105 + expectedOvershootDeg)) < 0.05,
+  );
+  assert.ok(Math.abs(leftPreview.textRotationDeg - -75) < 1e-2);
+
+  // Wrap-around across 0/360 deg: physical arc [350..20]
+  assert.equal(isAngleInsideCcwArc(5, { start_angle_deg: 350, end_angle_deg: 20 }), true);
+  assert.equal(isAngleInsideCcwArc(355, { start_angle_deg: 350, end_angle_deg: 20 }), true);
+  assert.equal(isAngleInsideCcwArc(340, { start_angle_deg: 350, end_angle_deg: 20 }), false);
+  assert.equal(isAngleInsideCcwArc(35, { start_angle_deg: 350, end_angle_deg: 20 }), false);
+});
+
+test("computeViewDimensionRadialPreview dispatches aligned_arc_extension vs dogleg cleanly", () => {
+  const view: DrawingView = {
+    id: "section_1",
+    label: "导轨截面",
+    bounds: [-40, -60, 40, 20],
+    primitives: [
+      {
+        id: "rform-text",
+        group: "dimensions",
+        color: "#62e0e8",
+        kind: "text",
+        position: [2, -25],
+        text: "R27.03",
+        height: 2.5,
+        anchor: "middle",
+        baseline: "central",
+        dim_key: "r_form:radial:27.03",
+        dim_axis: "radial",
+        role: "R_form",
+        display_text: "R27.03",
+        is_diameter: false,
+        radial_center: { x: 0, y: 2.03 },
+        radial_target: { x: 1.7, y: -24.95 },
+        arc_span: { start_angle_deg: 85.45, end_angle_deg: 87.31 },
+        base_text_position: [2, -25],
+        text_height: 2.5,
+      },
+      {
+        id: "relief-text",
+        group: "dimensions",
+        color: "#62e0e8",
+        kind: "text",
+        position: [14, -18],
+        text: "4-Ø1.00",
+        height: 2.5,
+        anchor: "middle",
+        baseline: "central",
+        dim_key: "relief:radial:1.00",
+        dim_axis: "radial",
+        role: "relief_diameter",
+        display_text: "4-Ø1.00",
+        is_diameter: true,
+        radial_style: "dogleg",
+        radial_center: { x: 10, y: -15 },
+        radial_target: { x: 10.5, y: -15 },
+        radial_opposite: { x: 9.5, y: -15 },
+        base_text_position: [14, -18],
+        text_height: 2.5,
+      },
+    ],
+  };
+
+  const dims = extractViewDimensions(view);
+  const rForm = dims.find((d) => d.dim_key === "r_form:radial:27.03")!;
+  const relief = dims.find((d) => d.dim_key === "relief:radial:1.00")!;
+
+  // Fallback heuristic selects aligned_arc_extension for R_form when arc_span is present
+  assert.equal(resolveRadialStyle(rForm), "aligned_arc_extension");
+  assert.equal(resolveRadialStyle(relief), "dogleg");
+
+  const rFormPreview = computeViewDimensionRadialPreview(
+    rForm,
+    { svgDx: 8, svgDy: 3 },
+    true,
+    { svgDx: 8, svgDy: 3 },
+  );
+  assert.ok(rFormPreview && rFormPreview.style === "aligned_arc_extension");
+  assert.equal(rFormPreview.isInsideArc, false);
+  assert.ok(rFormPreview.extensionArcPoints && rFormPreview.extensionArcPoints.length >= 9);
+
+  const reliefPreview = computeViewDimensionRadialPreview(
+    relief,
+    { svgDx: 4, svgDy: -2 },
+    true,
+    { svgDx: 4, svgDy: -2 },
+  );
+  assert.ok(reliefPreview && reliefPreview.style === "dogleg");
+  assert.ok(reliefPreview.shelfSegment);
+});
+
+test("P1 #16: base_text_position prevents 2nd-drag jump and ratchet drift on both dogleg and aligned radial dims", () => {
+  // 1. Dogleg 2nd-drag non-drift (reproduces bed_618 R15 clamp scenario):
+  // Original un-offset base_text_position = (50, -30).
+  // Drag #1 applied offset (-2, 0), backend clamped rendered text_position to (42.4, -30).
+  // Drag #2 moves +8mm right -> effective offset = (+6, 0), visualDelta = (+8, 0).
+  const baseView: DrawingView = {
+    id: "section_1",
+    label: "截面图",
+    bounds: [0, -80, 100, 20],
+    primitives: [
+      {
+        id: "r15-text",
+        group: "dimensions",
+        color: "#62e0e8",
+        kind: "text",
+        position: [42.4, -30], // Already clamped rendered position from Drag #1!
+        text: "R15.00",
+        height: 2.5,
+        anchor: "middle",
+        baseline: "central",
+        dim_key: "r15:radial",
+        dim_axis: "radial",
+        radial_style: "dogleg",
+        radial_center: { x: 50, y: -15 },
+        radial_target: { x: 50, y: -30 },
+        base_text_position: [50, -30], // Un-offset original base
+        text_height: 2.5,
+      },
+    ],
+  };
+
+  const [r15] = extractViewDimensions(baseView);
+  assert.deepEqual(r15.base_text_position, { x: 50, y: -30 });
+  assert.deepEqual(r15.text_position, { x: 42.4, y: -30 });
+
+  const renderedOffsets = [{ dim_key: "r15:radial", dx: -2, dy: 0 }];
+  const drag2Active = { dimKey: "r15:radial", dx: 6, dy: 0 };
+  const visualDeltaMap = computeVisualSvgDeltaMap(
+    renderedOffsets,
+    renderedOffsets,
+    drag2Active,
+  );
+  const effectiveMap = computeEffectiveSvgOffsetMap(renderedOffsets, drag2Active);
+
+  // Preview during Drag #2 using base_text_position + effectiveOffset (+6, 0)
+  const drag2Preview = computeViewDimensionDoglegPreview(
+    r15,
+    visualDeltaMap.get("r15:radial"),
+    true,
+    effectiveMap.get("r15:radial") ?? null,
+  );
+  // Backend computes directly from original un-offset base (50, -30) + (+6, 0)
+  const backendReference = computeDoglegLeaderPreview({
+    isDiameter: false,
+    radialCenter: { x: 50, y: -15 },
+    radialTarget: { x: 50, y: -30 },
+    targetTextCenter: { x: 56, y: -30 },
+    text: "R15.00",
+    textHeight: 2.5,
+  });
+  assert.ok(drag2Preview);
+  assert.deepEqual(drag2Preview.textAnchor, backendReference.textAnchor);
+  assert.deepEqual(drag2Preview.shelfSegment, backendReference.shelfSegment);
+
+  // Reset before backend sync (draft=[], rendered=[dx=-2]): effectiveOffset=null -> previews at base (50, -30)!
+  const resetVisualMap = computeVisualSvgDeltaMap([], renderedOffsets);
+  const resetEffectiveMap = computeEffectiveSvgOffsetMap([]);
+  const resetPreview = computeViewDimensionDoglegPreview(
+    r15,
+    resetVisualMap.get("r15:radial"),
+    false,
+    resetEffectiveMap.get("r15:radial") ?? null,
+  );
+  const unoffsetReference = computeDoglegLeaderPreview({
+    isDiameter: false,
+    radialCenter: { x: 50, y: -15 },
+    radialTarget: { x: 50, y: -30 },
+    targetTextCenter: { x: 50, y: -30 },
+    text: "R15.00",
+    textHeight: 2.5,
+  });
+  assert.ok(resetPreview);
+  assert.deepEqual(resetPreview.textAnchor, unoffsetReference.textAnchor);
+
+  // 2. Aligned radial 2nd-drag non-ratchet:
+  // Drag #1 placed cursor at 68 deg (offset from base), backend rendered text_position shifted
+  // perpendicular to the radial line by dimgap + 0.5*h.
+  const centerSvg = { x: 0, y: 283.172 };
+  const basePosSvg: [number, number] = [1.5, 283.172 - 22];
+  const drag1Cad = { dx: 6.741, dy: -1.602 }; // lands near 68 deg, r=22
+  const drag1Svg = cadDeltaToSvgDelta(drag1Cad.dx, drag1Cad.dy);
+  const drag1Out = computeAlignedRadialPreview({
+    radialCenter: centerSvg,
+    radialTarget: { x: 1.7, y: 283.172 - 26.976 },
+    targetTextCenter: {
+      x: basePosSvg[0] + drag1Svg.svgDx,
+      y: basePosSvg[1] + drag1Svg.svgDy,
+    },
+    text: "R27.03",
+    arcSpan: { start_angle_deg: 85.45, end_angle_deg: 87.31 },
+    textHeight: 2.5,
+  });
+  // Simulated scene returned after Drag #1 sync: text_position is perpendicular-offset textAnchor!
+  const syncedAlignedView: DrawingView = {
+    id: "section_1",
+    label: "截面图",
+    bounds: [-40, 220, 40, 300],
+    primitives: [
+      {
+        id: "r27-text",
+        group: "dimensions",
+        color: "#62e0e8",
+        kind: "text",
+        position: [drag1Out.textAnchor.x, drag1Out.textAnchor.y],
+        text: "R27.03",
+        height: 2.5,
+        anchor: "middle",
+        baseline: "central",
+        dim_key: "r27:radial",
+        dim_axis: "radial",
+        radial_style: "aligned_arc_extension",
+        radial_center: centerSvg,
+        radial_target: drag1Out.attachPoint,
+        arc_span: { start_angle_deg: 85.45, end_angle_deg: 87.31 },
+        base_text_position: basePosSvg,
+        text_height: 2.5,
+      },
+    ],
+  };
+  const [r27] = extractViewDimensions(syncedAlignedView);
+  const drag2StartEffective = computeEffectiveSvgOffsetMap([
+    { dim_key: "r27:radial", dx: drag1Cad.dx, dy: drag1Cad.dy },
+  ]);
+  const drag2StartPreview = computeViewDimensionAlignedRadialPreview(
+    r27,
+    undefined,
+    true,
+    drag2StartEffective.get("r27:radial") ?? null,
+  );
+  assert.ok(drag2StartPreview);
+  // Angle and anchor match Drag #1 identically (< 1e-3) — ZERO +8 deg ratchet!
+  assert.ok(Math.abs(drag2StartPreview.angleDeg - drag1Out.angleDeg) < 1e-3);
+  assert.ok(
+    Math.hypot(
+      drag2StartPreview.textAnchor.x - drag1Out.textAnchor.x,
+      drag2StartPreview.textAnchor.y - drag1Out.textAnchor.y,
+    ) < 1e-3,
+  );
 });

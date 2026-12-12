@@ -6,6 +6,8 @@ import type {
   DrawingPrimitive,
   DrawingScene,
   DrawingView,
+  RadialArcSpan,
+  RadialDimensionStyle,
 } from "./types";
 
 export const DIM_OFFSET_MIN_MM = -60;
@@ -55,6 +57,10 @@ export interface ViewDimensionItem {
   radial_center: DrawingPoint2D | null;
   radial_target: DrawingPoint2D | null;
   radial_opposite: DrawingPoint2D | null;
+  radial_style: RadialDimensionStyle | null;
+  arc_span: RadialArcSpan | null;
+  base_text_position: DrawingPoint2D | null;
+  radius: number | null;
   text_height: number | null;
   text_position: DrawingPoint2D | null;
   dim_line_coord: number | null;
@@ -109,6 +115,43 @@ export interface DoglegLeaderPreview {
   shelfSegment: [DrawingPoint2D, DrawingPoint2D];
   arrows: DoglegArrowPolygon[];
 }
+
+export interface AlignedRadialPreviewInput {
+  radialCenter: DrawingPoint2D;
+  radialTarget: DrawingPoint2D;
+  targetTextCenter: DrawingPoint2D;
+  text: string;
+  arcSpan?: RadialArcSpan | null;
+  radius?: number | null;
+  textHeight?: number | null;
+  arrowLength?: number | null;
+  arrowHalfWidth?: number | null;
+  dimExe?: number | null;
+  dimGap?: number | null;
+}
+
+export interface AlignedRadialPreview {
+  style: "aligned_arc_extension";
+  center: DrawingPoint2D;
+  radius: number;
+  angleDeg: number;
+  attachPoint: DrawingPoint2D;
+  radialSegment: [DrawingPoint2D, DrawingPoint2D];
+  extensionArcPoints: [number, number][] | null;
+  extensionArcStartDeg: number | null;
+  extensionArcEndDeg: number | null;
+  isInsideArc: boolean;
+  arrow: DoglegArrowPolygon;
+  textAnchor: DrawingPoint2D;
+  textHeight: number;
+  textRotationDeg: number;
+  svgTextRotationDeg: number;
+  textBounds: DimensionTextBounds;
+}
+
+export type RadialPreview =
+  | ({ style: "dogleg" } & DoglegLeaderPreview)
+  | AlignedRadialPreview;
 
 export interface DimensionOverlap {
   firstDimKey: string;
@@ -461,6 +504,329 @@ export function computeDoglegLeaderPreview(
     leaderSegment: [attachSvg, elbowSvg],
     shelfSegment: [elbowSvg, shelfEndSvg],
     arrows,
+  };
+}
+
+function normalizeAngle360(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  const mod = deg % 360;
+  return mod < 0 ? mod + 360 : mod;
+}
+
+/**
+ * Normalize a CAD CCW angle (degrees) into GB/T 4458.4 readable range (-90, +90],
+ * so text always reads left-to-right or bottom-to-top.
+ */
+export function normalizeReadableDeg(angleDeg: number): number {
+  if (!Number.isFinite(angleDeg)) return 0;
+  let angle = normalizeAngle360(angleDeg);
+  if (angle > 180) angle -= 360;
+  if (angle > 90 + 1e-6) angle -= 180;
+  else if (angle <= -90 + 1e-6) angle += 180;
+  return cleanFloat(angle);
+}
+
+export function isValidArcSpan(
+  span: RadialArcSpan | null | undefined,
+): span is RadialArcSpan {
+  return Boolean(
+    span &&
+      Number.isFinite(span.start_angle_deg) &&
+      Number.isFinite(span.end_angle_deg),
+  );
+}
+
+/**
+ * Return whether CAD CCW angleDeg lies inside the physical CCW arc [start, end].
+ */
+export function isAngleInsideCcwArc(
+  angleDeg: number,
+  arcSpan: RadialArcSpan,
+): boolean {
+  const rawSpan = arcSpan.end_angle_deg - arcSpan.start_angle_deg;
+  if (Math.abs(rawSpan) >= 360 - 1e-6) return true;
+  const start = normalizeAngle360(arcSpan.start_angle_deg);
+  const end = normalizeAngle360(arcSpan.end_angle_deg);
+  const sweep = normalizeAngle360(end - start);
+  const offset = normalizeAngle360(angleDeg - start);
+  return offset <= sweep + 1e-6 || offset >= 360 - 1e-6;
+}
+
+export function resolveRadialStyle(
+  dim: Pick<
+    ViewDimensionItem,
+    "is_diameter" | "radial_style" | "role" | "arc_span"
+  >,
+): RadialDimensionStyle {
+  if (dim.is_diameter) return "dogleg";
+  if (
+    dim.radial_style === "aligned_arc_extension" ||
+    dim.radial_style === "dogleg"
+  ) {
+    return dim.radial_style;
+  }
+  const normalizedRole = (dim.role ?? "").trim().toLowerCase();
+  if (
+    isValidArcSpan(dim.arc_span) &&
+    (normalizedRole === "r_form" ||
+      normalizedRole === "wheel_radius" ||
+      normalizedRole === "wheel_r80")
+  ) {
+    return "aligned_arc_extension";
+  }
+  return "dogleg";
+}
+
+/**
+ * Compute GB/T 4458.4 + ISO 129-1 aligned-radial preview with optional concentric
+ * extension arc (matching AutoCAD ACAD_DSTYLE_DIMRADIAL_EXTENSION):
+ * - Shortened concave radial line starting at arrow base (dp4 - dimasz*u), bounded
+ *   strictly between dp4 and center (never crossing through center).
+ * - Outward-pointing SOLID arrowhead locked at dp4 on the concentric circle.
+ * - Concentric extension ARC polyline bridging the shorter angular path from the
+ *   nearer physical arc endpoint to theta + overshoot (dimexe / R) whenever theta
+ *   lies outside the physical CCW arc span.
+ * - Aligned MTEXT rotated to (-90, +90] on the readable "above" side by
+ *   dimgap + 0.5*textHeight — zero horizontal dogleg shelf.
+ */
+export function computeAlignedRadialPreview(
+  input: AlignedRadialPreviewInput,
+): AlignedRadialPreview {
+  const h =
+    typeof input.textHeight === "number" &&
+    Number.isFinite(input.textHeight) &&
+    input.textHeight > 0.1
+      ? input.textHeight
+      : 2.5;
+  const requestedArrowLen =
+    typeof input.arrowLength === "number" &&
+    Number.isFinite(input.arrowLength) &&
+    input.arrowLength > 0.1
+      ? input.arrowLength
+      : 2.0;
+  const dimExe =
+    typeof input.dimExe === "number" &&
+    Number.isFinite(input.dimExe) &&
+    input.dimExe >= 0
+      ? input.dimExe
+      : 2.0;
+  const dimGap =
+    typeof input.dimGap === "number" &&
+    Number.isFinite(input.dimGap) &&
+    input.dimGap >= 0
+      ? input.dimGap
+      : Math.max(0.55, Math.min(1.5, h * (1.5 / 3.5)));
+
+  const centerCad = svgPointToCad(input.radialCenter);
+  const initialTargetCad = svgPointToCad(input.radialTarget);
+  const cursorCad = svgPointToCad(input.targetTextCenter);
+
+  const inferredRadius = Math.hypot(
+    initialTargetCad.x - centerCad.x,
+    initialTargetCad.y - centerCad.y,
+  );
+  const radius =
+    typeof input.radius === "number" &&
+    Number.isFinite(input.radius) &&
+    input.radius > 1e-6
+      ? input.radius
+      : inferredRadius > 1e-6
+        ? inferredRadius
+        : 1.0;
+
+  const arrowLen = Math.min(requestedArrowLen, Math.max(0.4, radius * 0.45));
+  const arrowHalfW =
+    typeof input.arrowHalfWidth === "number" &&
+    Number.isFinite(input.arrowHalfWidth) &&
+    input.arrowHalfWidth > 0.05
+      ? input.arrowHalfWidth
+      : arrowLen * (0.42 / 2.5);
+
+  const vx = cursorCad.x - centerCad.x;
+  const vy = cursorCad.y - centerCad.y;
+  const distP = Math.hypot(vx, vy);
+  let thetaRad: number;
+  if (distP > 1e-6) {
+    thetaRad = Math.atan2(vy, vx);
+  } else if (inferredRadius > 1e-6) {
+    thetaRad = Math.atan2(
+      initialTargetCad.y - centerCad.y,
+      initialTargetCad.x - centerCad.x,
+    );
+  } else {
+    thetaRad = Math.PI / 2;
+  }
+
+  const thetaDeg = cleanFloat(normalizeAngle360((thetaRad * 180) / Math.PI));
+  const u: DrawingPoint2D = {
+    x: Math.cos(thetaRad),
+    y: Math.sin(thetaRad),
+  };
+  const dp4Cad: DrawingPoint2D = {
+    x: centerCad.x + radius * u.x,
+    y: centerCad.y + radius * u.y,
+  };
+
+  let isInsideArc = true;
+  let extensionArcPoints: [number, number][] | null = null;
+  let extensionArcStartDeg: number | null = null;
+  let extensionArcEndDeg: number | null = null;
+
+  if (isValidArcSpan(input.arcSpan)) {
+    isInsideArc = isAngleInsideCcwArc(thetaDeg, input.arcSpan);
+    if (!isInsideArc) {
+      const start = normalizeAngle360(input.arcSpan.start_angle_deg);
+      const end = normalizeAngle360(input.arcSpan.end_angle_deg);
+      const arcSweep = normalizeAngle360(end - start);
+      const gapSweep = Math.max(0, 360 - arcSweep);
+      const cwFromStart = normalizeAngle360(start - thetaDeg);
+      const ccwFromEnd = normalizeAngle360(thetaDeg - end);
+      const rawOvershootDeg =
+        radius > 1e-6 ? (dimExe / radius) * (180 / Math.PI) : 0;
+
+      let sampleStartDeg: number;
+      let sampleSweepDeg: number;
+      if (cwFromStart <= ccwFromEnd) {
+        const overshootDeg = Math.min(
+          rawOvershootDeg,
+          25,
+          Math.max(0, gapSweep - cwFromStart - 0.5),
+        );
+        sampleStartDeg = thetaDeg - overshootDeg;
+        sampleSweepDeg = cwFromStart + overshootDeg;
+        extensionArcStartDeg = cleanFloat(normalizeAngle360(sampleStartDeg));
+        extensionArcEndDeg = cleanFloat(start);
+      } else {
+        const overshootDeg = Math.min(
+          rawOvershootDeg,
+          25,
+          Math.max(0, gapSweep - ccwFromEnd - 0.5),
+        );
+        sampleStartDeg = end;
+        sampleSweepDeg = ccwFromEnd + overshootDeg;
+        extensionArcStartDeg = cleanFloat(end);
+        extensionArcEndDeg = cleanFloat(
+          normalizeAngle360(thetaDeg + overshootDeg),
+        );
+      }
+
+      const segments = Math.max(
+        8,
+        Math.min(96, Math.ceil(Math.abs(sampleSweepDeg) / 2.5)),
+      );
+      const arcPts: [number, number][] = [];
+      for (let i = 0; i <= segments; i += 1) {
+        const angleRad =
+          ((sampleStartDeg + (sampleSweepDeg * i) / segments) * Math.PI) / 180;
+        const ptSvg = cadPointToSvg({
+          x: centerCad.x + radius * Math.cos(angleRad),
+          y: centerCad.y + radius * Math.sin(angleRad),
+        });
+        arcPts.push([ptSvg.x, ptSvg.y]);
+      }
+      extensionArcPoints = arcPts;
+    }
+  }
+
+  const cleanText = input.text.trim();
+  const textWidth = Math.max(Math.max(cleanText.length, 1) * h * 0.65, h * 2.2);
+  const textPad = Math.max(0.6, h * 0.25);
+  const tailPad = Math.max(0.8, h * 0.3);
+
+  const sStart = arrowLen;
+  const centerMargin = Math.min(1.5, radius * 0.1);
+  const sMaxLine = Math.min(
+    radius * 0.95,
+    Math.max(sStart + 0.25, radius - centerMargin),
+  );
+  const sTextMin = sStart + textPad + textWidth * 0.5;
+  const sTextMax = sMaxLine - textWidth * 0.5 - tailPad;
+  const sCursor = radius - distP;
+
+  let sText: number;
+  let sEnd: number;
+  if (sTextMin <= sTextMax) {
+    sText = Math.max(sTextMin, Math.min(sTextMax, sCursor));
+    sEnd = Math.min(
+      sMaxLine,
+      Math.max(sStart + 0.5, sText + textWidth * 0.5 + tailPad),
+    );
+  } else {
+    sEnd = sMaxLine;
+    sText = (sStart + sEnd) / 2;
+  }
+
+  const lineStartCad: DrawingPoint2D = {
+    x: dp4Cad.x - sStart * u.x,
+    y: dp4Cad.y - sStart * u.y,
+  };
+  const lineEndCad: DrawingPoint2D = {
+    x: dp4Cad.x - sEnd * u.x,
+    y: dp4Cad.y - sEnd * u.y,
+  };
+
+  // SOLID arrowhead pointing outward (+u) with tip locked at dp4, base inward (-u).
+  const arrow = makeCadArrowPolygon(
+    dp4Cad,
+    { x: -u.x, y: -u.y },
+    arrowLen,
+    arrowHalfW,
+  );
+
+  // Aligned MTEXT rotated into (-90, +90], offset to readable "above" side.
+  const textRotationDeg = normalizeReadableDeg(thetaDeg);
+  const svgTextRotationDeg = cleanFloat(-textRotationDeg);
+  const rotRad = (textRotationDeg * Math.PI) / 180;
+  const nAboveCad: DrawingPoint2D = {
+    x: -Math.sin(rotRad),
+    y: Math.cos(rotRad),
+  };
+  const perpOffset = dimGap + 0.5 * h;
+  const textOnLineCad: DrawingPoint2D = {
+    x: dp4Cad.x - sText * u.x,
+    y: dp4Cad.y - sText * u.y,
+  };
+  const textAnchorCad: DrawingPoint2D = {
+    x: textOnLineCad.x + nAboveCad.x * perpOffset,
+    y: textOnLineCad.y + nAboveCad.y * perpOffset,
+  };
+
+  const centerSvg = cadPointToSvg(centerCad);
+  const attachSvg = cadPointToSvg(dp4Cad);
+  const lineStartSvg = cadPointToSvg(lineStartCad);
+  const lineEndSvg = cadPointToSvg(lineEndCad);
+  const textAnchorSvg = cadPointToSvg(textAnchorCad);
+
+  const halfW = textWidth / 2;
+  const halfH = h / 2;
+  const absCos = Math.abs(Math.cos(rotRad));
+  const absSin = Math.abs(Math.sin(rotRad));
+  const boundHalfX = halfW * absCos + halfH * absSin;
+  const boundHalfY = halfW * absSin + halfH * absCos;
+  const textBounds: DimensionTextBounds = {
+    min_x: cleanFloat(textAnchorSvg.x - boundHalfX),
+    min_y: cleanFloat(textAnchorSvg.y - boundHalfY),
+    max_x: cleanFloat(textAnchorSvg.x + boundHalfX),
+    max_y: cleanFloat(textAnchorSvg.y + boundHalfY),
+  };
+
+  return {
+    style: "aligned_arc_extension",
+    center: centerSvg,
+    radius: cleanFloat(radius),
+    angleDeg: thetaDeg,
+    attachPoint: attachSvg,
+    radialSegment: [lineStartSvg, lineEndSvg],
+    extensionArcPoints,
+    extensionArcStartDeg,
+    extensionArcEndDeg,
+    isInsideArc,
+    arrow,
+    textAnchor: textAnchorSvg,
+    textHeight: cleanFloat(h),
+    textRotationDeg,
+    svgTextRotationDeg,
+    textBounds,
   };
 }
 
@@ -828,6 +1194,26 @@ function inferIsDiameter(
   return /[Ø∅Φφ]|%%c/i.test(displayText);
 }
 
+function parseBaseTextPosition(
+  raw: [number, number] | DrawingPoint2D | null | undefined,
+): DrawingPoint2D | null {
+  if (!raw) return null;
+  if (Array.isArray(raw)) {
+    if (
+      raw.length >= 2 &&
+      Number.isFinite(raw[0]) &&
+      Number.isFinite(raw[1])
+    ) {
+      return { x: raw[0], y: raw[1] };
+    }
+    return null;
+  }
+  if (isFinitePoint(raw)) {
+    return { x: raw.x, y: raw.y };
+  }
+  return null;
+}
+
 export function extractViewDimensions(
   view: DrawingView | null | undefined,
 ): ViewDimensionItem[] {
@@ -852,6 +1238,10 @@ export function extractViewDimensions(
       radial_center: DrawingPoint2D | null;
       radial_target: DrawingPoint2D | null;
       radial_opposite: DrawingPoint2D | null;
+      radial_style: RadialDimensionStyle | null;
+      arc_span: RadialArcSpan | null;
+      base_text_position: DrawingPoint2D | null;
+      radius: number | null;
       text_height: number | null;
       fallback_text_height: number | null;
       text_position: DrawingPoint2D | null;
@@ -900,6 +1290,24 @@ export function extractViewDimensions(
         radial_opposite: isFinitePoint(primitive.radial_opposite)
           ? { x: primitive.radial_opposite.x, y: primitive.radial_opposite.y }
           : null,
+        radial_style:
+          primitive.radial_style === "aligned_arc_extension" ||
+          primitive.radial_style === "dogleg"
+            ? primitive.radial_style
+            : null,
+        arc_span: isValidArcSpan(primitive.arc_span)
+          ? {
+              start_angle_deg: primitive.arc_span.start_angle_deg,
+              end_angle_deg: primitive.arc_span.end_angle_deg,
+            }
+          : null,
+        base_text_position: parseBaseTextPosition(primitive.base_text_position),
+        radius:
+          typeof primitive.radius === "number" &&
+          Number.isFinite(primitive.radius) &&
+          primitive.radius > 0
+            ? primitive.radius
+            : null,
         text_height:
           typeof primitive.text_height === "number" &&
           Number.isFinite(primitive.text_height) &&
@@ -948,6 +1356,33 @@ export function extractViewDimensions(
         x: primitive.radial_opposite.x,
         y: primitive.radial_opposite.y,
       };
+    }
+    if (
+      !entry.radial_style &&
+      (primitive.radial_style === "aligned_arc_extension" ||
+        primitive.radial_style === "dogleg")
+    ) {
+      entry.radial_style = primitive.radial_style;
+    }
+    if (!entry.arc_span && isValidArcSpan(primitive.arc_span)) {
+      entry.arc_span = {
+        start_angle_deg: primitive.arc_span.start_angle_deg,
+        end_angle_deg: primitive.arc_span.end_angle_deg,
+      };
+    }
+    if (!entry.base_text_position) {
+      const parsedBase = parseBaseTextPosition(primitive.base_text_position);
+      if (parsedBase) {
+        entry.base_text_position = parsedBase;
+      }
+    }
+    if (
+      entry.radius === null &&
+      typeof primitive.radius === "number" &&
+      Number.isFinite(primitive.radius) &&
+      primitive.radius > 0
+    ) {
+      entry.radius = primitive.radius;
     }
     if (
       entry.text_height === null &&
@@ -1156,6 +1591,10 @@ export function extractViewDimensions(
       radial_center: radialCenter,
       radial_target: radialTarget,
       radial_opposite: radialOpposite,
+      radial_style: entry.radial_style,
+      arc_span: entry.arc_span,
+      base_text_position: entry.base_text_position,
+      radius: entry.radius,
       text_height: entry.text_height ?? entry.fallback_text_height,
       text_position:
         entry.text_position ??
@@ -1173,18 +1612,28 @@ export function extractViewDimensions(
 }
 
 /**
- * Compute live dogleg leader preview for a radial/diameter ViewDimensionItem
- * when it has a visual SVG delta (or is actively being dragged).
+ * Resolve the target cursor/text point for a radial dimension drag preview.
+ * When backend provides un-offset `base_text_position`, offsets are always applied
+ * relative to `base_text_position` (never the already-clamped rendered `text_position`)
+ * so 2nd-drag and subsequent drags never jump or drift relative to backend output.
  */
-export function computeViewDimensionDoglegPreview(
-  dim: ViewDimensionItem,
+export function resolveRadialTargetTextCenter(
+  dim: Pick<
+    ViewDimensionItem,
+    "base_text_position" | "text_position" | "text_bounds"
+  >,
   visualDelta: SvgDelta | null | undefined,
-  forcePreview = false,
-): DoglegLeaderPreview | null {
-  if (dim.dim_axis !== "radial") return null;
-  if (!forcePreview && !visualDelta) return null;
-  if (!isFinitePoint(dim.radial_center) || !isFinitePoint(dim.radial_target)) {
-    return null;
+  effectiveSvgOffset?: SvgDelta | null,
+): DrawingPoint2D | null {
+  if (isFinitePoint(dim.base_text_position)) {
+    const applied =
+      effectiveSvgOffset !== undefined
+        ? (effectiveSvgOffset ?? { svgDx: 0, svgDy: 0 })
+        : (visualDelta ?? { svgDx: 0, svgDy: 0 });
+    return {
+      x: cleanFloat(dim.base_text_position.x + applied.svgDx),
+      y: cleanFloat(dim.base_text_position.y + applied.svgDy),
+    };
   }
   const baseCenter = isFinitePoint(dim.text_position)
     ? dim.text_position
@@ -1195,11 +1644,33 @@ export function computeViewDimensionDoglegPreview(
         }
       : null;
   if (!baseCenter) return null;
-
-  const targetTextCenter: DrawingPoint2D = {
-    x: baseCenter.x + (visualDelta?.svgDx ?? 0),
-    y: baseCenter.y + (visualDelta?.svgDy ?? 0),
+  return {
+    x: cleanFloat(baseCenter.x + (visualDelta?.svgDx ?? 0)),
+    y: cleanFloat(baseCenter.y + (visualDelta?.svgDy ?? 0)),
   };
+}
+
+/**
+ * Compute live dogleg leader preview for a radial/diameter ViewDimensionItem
+ * when it has a visual SVG delta (or is actively being dragged).
+ */
+export function computeViewDimensionDoglegPreview(
+  dim: ViewDimensionItem,
+  visualDelta: SvgDelta | null | undefined,
+  forcePreview = false,
+  effectiveSvgOffset?: SvgDelta | null,
+): DoglegLeaderPreview | null {
+  if (dim.dim_axis !== "radial") return null;
+  if (!forcePreview && !visualDelta) return null;
+  if (!isFinitePoint(dim.radial_center) || !isFinitePoint(dim.radial_target)) {
+    return null;
+  }
+  const targetTextCenter = resolveRadialTargetTextCenter(
+    dim,
+    visualDelta,
+    effectiveSvgOffset,
+  );
+  if (!targetTextCenter) return null;
 
   return computeDoglegLeaderPreview({
     isDiameter: dim.is_diameter,
@@ -1213,26 +1684,122 @@ export function computeViewDimensionDoglegPreview(
 }
 
 /**
+ * Compute live GB/ISO aligned-radial + concentric arc extension preview for a
+ * radial ViewDimensionItem when dragged or offset.
+ */
+export function computeViewDimensionAlignedRadialPreview(
+  dim: ViewDimensionItem,
+  visualDelta: SvgDelta | null | undefined,
+  forcePreview = false,
+  effectiveSvgOffset?: SvgDelta | null,
+): AlignedRadialPreview | null {
+  if (dim.dim_axis !== "radial" || dim.is_diameter) return null;
+  if (!forcePreview && !visualDelta) return null;
+  if (!isFinitePoint(dim.radial_center) || !isFinitePoint(dim.radial_target)) {
+    return null;
+  }
+  const targetTextCenter = resolveRadialTargetTextCenter(
+    dim,
+    visualDelta,
+    effectiveSvgOffset,
+  );
+  if (!targetTextCenter) return null;
+
+  return computeAlignedRadialPreview({
+    radialCenter: dim.radial_center,
+    radialTarget: dim.radial_target,
+    targetTextCenter,
+    text: dim.display_text,
+    arcSpan: dim.arc_span,
+    radius: dim.radius,
+    textHeight: dim.text_height,
+  });
+}
+
+/**
+ * Unified radial preview dispatcher: selects GB/ISO aligned-radial (+ optional
+ * concentric extension arc) vs classic horizontal dogleg leader by metadata.
+ */
+export function computeViewDimensionRadialPreview(
+  dim: ViewDimensionItem,
+  visualDelta: SvgDelta | null | undefined,
+  forcePreview = false,
+  effectiveSvgOffset?: SvgDelta | null,
+): RadialPreview | null {
+  if (dim.dim_axis !== "radial") return null;
+  if (!forcePreview && !visualDelta) return null;
+  const style = resolveRadialStyle(dim);
+  if (style === "aligned_arc_extension") {
+    return computeViewDimensionAlignedRadialPreview(
+      dim,
+      visualDelta,
+      forcePreview,
+      effectiveSvgOffset,
+    );
+  }
+  const dogleg = computeViewDimensionDoglegPreview(
+    dim,
+    visualDelta,
+    forcePreview,
+    effectiveSvgOffset,
+  );
+  return dogleg ? { style: "dogleg", ...dogleg } : null;
+}
+
+/**
  * Compute the effective SVG text bounding box for a dimension, accounting for
- * the live horizontal dogleg text box when a radial/diameter dim is dragged.
+ * the live aligned-radial or dogleg text box when a radial/diameter dim is dragged.
  */
 export function getEffectiveDimensionTextBounds(
   dim: ViewDimensionItem,
   visualDelta: SvgDelta | null | undefined,
-  forceDoglegPreview = false,
+  forceRadialPreview = false,
+  effectiveSvgOffset?: SvgDelta | null,
 ): DimensionTextBounds | null {
   if (dim.dim_axis === "radial") {
-    const dogleg = computeViewDimensionDoglegPreview(
+    const radial = computeViewDimensionRadialPreview(
       dim,
       visualDelta,
-      forceDoglegPreview,
+      forceRadialPreview,
+      effectiveSvgOffset,
     );
-    if (dogleg) return dogleg.textBounds;
+    if (radial) return radial.textBounds;
   }
   if (!isValidTextBounds(dim.text_bounds)) return null;
   return visualDelta
     ? shiftTextBounds(dim.text_bounds, visualDelta.svgDx, visualDelta.svgDy)
     : dim.text_bounds;
+}
+
+/**
+ * Compute per-dimension cumulative SVG offset (effectiveDraft from un-offset base).
+ * Used together with `base_text_position` to prevent 2nd-drag jump on clamped dims.
+ */
+export function computeEffectiveSvgOffsetMap(
+  draftOffsets: readonly DimensionOffsetOverride[],
+  activeDrag?: { dimKey: string; dx: number; dy: number } | null,
+): Map<string, SvgDelta> {
+  const result = new Map<string, SvgDelta>();
+  for (const item of draftOffsets) {
+    if (!item || typeof item.dim_key !== "string") continue;
+    const key = item.dim_key.trim();
+    if (!key) continue;
+    const dx = clampOffsetValue(item.dx);
+    const dy = clampOffsetValue(item.dy);
+    if (!isNearZeroOffset(dx, dy)) {
+      result.set(key, cadDeltaToSvgDelta(dx, dy));
+    }
+  }
+  if (activeDrag) {
+    const dx = clampOffsetValue(activeDrag.dx);
+    const dy = clampOffsetValue(activeDrag.dy);
+    if (isNearZeroOffset(dx, dy)) {
+      result.delete(activeDrag.dimKey);
+    } else {
+      result.set(activeDrag.dimKey, cadDeltaToSvgDelta(dx, dy));
+    }
+  }
+  return result;
 }
 
 /**
@@ -1269,6 +1836,7 @@ export function findViewDimensionOverlaps(
   visualSvgDeltaByKey: ReadonlyMap<string, SvgDelta>,
   margin = TEXT_OVERLAP_MARGIN_MM,
   activeDraggingDimKey?: string | null,
+  effectiveSvgOffsetByKey?: ReadonlyMap<string, SvgDelta>,
 ): DimensionOverlap[] {
   const positioned: Array<{
     dim_key: string;
@@ -1278,10 +1846,14 @@ export function findViewDimensionOverlaps(
 
   for (const dim of dimensions) {
     const delta = visualSvgDeltaByKey.get(dim.dim_key);
+    const effectiveOffset = effectiveSvgOffsetByKey
+      ? (effectiveSvgOffsetByKey.get(dim.dim_key) ?? null)
+      : undefined;
     const bounds = getEffectiveDimensionTextBounds(
       dim,
       delta,
       activeDraggingDimKey === dim.dim_key,
+      effectiveOffset,
     );
     if (!bounds) continue;
     positioned.push({
@@ -1312,6 +1884,7 @@ export function findSceneDimensionOverlaps(
   visualSvgDeltaByKey: ReadonlyMap<string, SvgDelta>,
   margin = TEXT_OVERLAP_MARGIN_MM,
   activeDraggingDimKey?: string | null,
+  effectiveSvgOffsetByKey?: ReadonlyMap<string, SvgDelta>,
 ): DimensionOverlap[] {
   if (!scene) return [];
   const all: DimensionOverlap[] = [];
@@ -1323,6 +1896,7 @@ export function findSceneDimensionOverlaps(
         visualSvgDeltaByKey,
         margin,
         activeDraggingDimKey,
+        effectiveSvgOffsetByKey,
       ),
     );
   }

@@ -489,7 +489,15 @@ export default function App() {
   const copyTask = (input: DesignInput) => {
     job.invalidate();
     setDraftNotice(false);
-    setDesign(JSON.parse(JSON.stringify(input)));
+    const cloned = JSON.parse(JSON.stringify(input)) as DesignInput;
+    if (
+      typeof cloned.wheel_radius !== "number" ||
+      !Number.isFinite(cloned.wheel_radius) ||
+      cloned.wheel_radius <= 0
+    ) {
+      cloned.wheel_radius = initialDesign.wheel_radius;
+    }
+    setDesign(cloned);
     setDesignEpoch((value) => value + 1);
     setHistorySelectedTaskId(null);
     setPage("workspace");
@@ -1864,7 +1872,8 @@ function TaskDetailContent({
             </dd>
             <dt>避空 / 砂轮半径</dt>
             <dd>
-              {detail.input.relief} / R{detail.input.wheel_radius.toFixed(2)}
+              {detail.input.relief || "—"} /{" "}
+              {formatWheelRadius(detail.input.wheel_radius)}
             </dd>
           </dl>
         </div>
@@ -1934,8 +1943,16 @@ function shapeLabel(shape: string) {
   );
 }
 
-function formatMillimeter(value: number | null) {
-  return value === null ? "—" : `${value.toFixed(2)} mm`;
+function formatMillimeter(value: number | null | undefined) {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `${value.toFixed(2)} mm`
+    : "—";
+}
+
+function formatWheelRadius(value: number | null | undefined) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? `R${value.toFixed(2)}`
+    : "—";
 }
 
 function auditLabel(passed: boolean) {

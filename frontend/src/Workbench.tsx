@@ -45,6 +45,8 @@ import {
   shapeLabel,
   specHint,
   splitTopLevel,
+  validateReliefInput,
+  validateShapeCombination,
   type ProductShape,
   type SpecKind,
   type SpecShape,
@@ -811,6 +813,11 @@ function InputRail({
   onRetryMachines: () => void;
 }) {
   const relief = parseRelief(design.relief);
+  const reliefError = validateReliefInput(design.relief);
+  const shapeCombinationError = validateShapeCombination(
+    design.product_shape_after,
+    design.product_shape_before,
+  );
   const [reliefTouched, setReliefTouched] = useState(false);
   const [wheelTouched, setWheelTouched] = useState(false);
 
@@ -935,6 +942,7 @@ function InputRail({
           <select
             id="preform-shape"
             value={design.product_shape_before}
+            aria-invalid={Boolean(shapeCombinationError)}
             onChange={(event) =>
               onUpdate(
                 "product_shape_before",
@@ -943,9 +951,37 @@ function InputRail({
             }
           >
             <option value="rectangular_block">方块</option>
-            <option value="same_r_tile">同 R 瓦型</option>
+            <option
+              value="same_r_tile"
+              disabled={design.product_shape_after === "bread_shape"}
+            >
+              {design.product_shape_after === "bread_shape"
+                ? "同 R 瓦型（仅限瓦型成品）"
+                : "同 R 瓦型"}
+            </option>
           </select>
         </label>
+        {shapeCombinationError && (
+          <div className="shape-recovery" role="alert">
+            <span>{shapeCombinationError}</span>
+            <button
+              type="button"
+              className="shape-recovery-btn"
+              onClick={() =>
+                onUpdate("product_shape_before", "rectangular_block")
+              }
+            >
+              改磨前为方块
+            </button>
+            <button
+              type="button"
+              className="shape-recovery-btn"
+              onClick={() => onUpdate("product_shape_after", "tile_shape")}
+            >
+              改成品为瓦型
+            </button>
+          </div>
+        )}
         <SpecField
           id="preform-spec"
           label="成型磨前规格"
@@ -1010,7 +1046,7 @@ function InputRail({
         {showReliefError && (
           <p className="field-error" role="alert">
             <AlertTriangle size={13} aria-hidden="true" />
-            避空格式应为“数量-直径”，例如 4-1。
+            {reliefError ?? "避空格式应为“数量-直径”，例如 4-1 或 4-0.6。"}
           </p>
         )}
         {showWheelError && (
@@ -1634,6 +1670,10 @@ export function Workbench({
     [design.pre_grinding_spec, design.product_shape_before],
   );
   const reliefValid = Boolean(parseRelief(design.relief));
+  const shapeCombinationError = validateShapeCombination(
+    design.product_shape_after,
+    design.product_shape_before,
+  );
 
   const inputsSyntacticallyValid =
     Boolean(selectedMachine?.supported_by_web_generation) &&
@@ -1641,6 +1681,7 @@ export function Workbench({
     Boolean(design.pre_grinding_spec.trim()) &&
     !finishedPreview.error &&
     !preformPreview.error &&
+    !shapeCombinationError &&
     reliefValid &&
     wheelRadiusValid;
 

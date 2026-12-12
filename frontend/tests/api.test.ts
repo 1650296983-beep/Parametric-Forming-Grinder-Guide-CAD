@@ -51,7 +51,7 @@ test("formatApiErrorDetail formats FastAPI 422 arrays without [object Object]", 
   assert.match(formatApiErrorDetail(null, 503), /繁忙/);
 });
 
-test("canonicalDesignPayload strips legacy tolerance and expands symmetric tolerances", () => {
+test("canonicalDesignPayload strips legacy tolerance, normalizes fullwidth specs/relief, and expands symmetric tolerances", () => {
   const payload = canonicalDesignPayload(sampleDesign);
   assert.equal("tolerance" in payload, false);
   assert.equal(
@@ -59,6 +59,21 @@ test("canonicalDesignPayload strips legacy tolerance and expands symmetric toler
     "42.6*8.6(+0.01/-0.01)*2.1(+0.02/-0.02)",
   );
   assert.equal(payload.finished_spec, "R9.6*42.6*8.6*2.1");
+  assert.equal(payload.relief, "4-1");
+
+  // Unblurred full-width / pasted CAD symbols (Cmd+Enter path) must normalize cleanly before hitting FastAPI
+  const fullwidthPayload = canonicalDesignPayload({
+    ...sampleDesign,
+    finished_spec: " Ｒ２７.０３＊ｒ２３.５３×５.２４ｘ４０＊３.５ ",
+    pre_grinding_spec: " ４０＊５.２４（±０.０１）＊３.６５（＋／－０.０２） ",
+    relief: " ４－０.６ ",
+  });
+  assert.equal(fullwidthPayload.finished_spec, "R27.03*R23.53*5.24*40*3.5");
+  assert.equal(
+    fullwidthPayload.pre_grinding_spec,
+    "40*5.24(+0.01/-0.01)*3.65(+0.02/-0.02)",
+  );
+  assert.equal(fullwidthPayload.relief, "4-0.6");
 });
 
 test("createLatestRequestGuard aborts superseded requests", () => {

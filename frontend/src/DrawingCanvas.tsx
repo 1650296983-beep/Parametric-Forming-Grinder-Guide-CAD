@@ -9,6 +9,8 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { save } from "@tauri-apps/plugin-dialog";
+import { writeFile } from "@tauri-apps/plugin-fs";
 import { gsap } from "gsap";
 import {
   AlertTriangle,
@@ -35,8 +37,9 @@ import {
   DIM_OFFSET_SNAP_NORMAL_MM,
   TEXT_OVERLAP_MARGIN_MM,
   computeConstrainedDragOffset,
+  computeEffectiveSvgOffsetMap,
   computeLinearExtensionPreview,
-  computeViewDimensionDoglegPreview,
+  computeViewDimensionRadialPreview,
   computeVisualSvgDeltaMap,
   extractViewDimensions,
   findSceneDimensionOverlaps,
@@ -47,9 +50,10 @@ import {
   isLinearExtensionLinePrimitive,
   nudgeDimensionOffset,
   removeDimensionOffset,
+  resolveRadialStyle,
   svgDeltaToCadDelta,
   upsertDimensionOffset,
-  type DoglegLeaderPreview,
+  type RadialPreview,
   type SvgDelta,
 } from "./dimensionEdit";
 import {
@@ -58,6 +62,11 @@ import {
   mapGenerationStageToDraftingPhase,
   prefersReducedMotion,
 } from "./motion";
+import {
+  deliverPngExport,
+  loadSvgImageFromDataUri,
+  resolveSvgCssVars,
+} from "./svgExport";
 import { readStoredString, writeStoredString } from "./usePersistentState";
 import type {
   DimensionAxis,
@@ -949,23 +958,39 @@ export function DrawingCanvas({
     ],
   );
 
-  const radialDoglegPreviewByKey = useMemo(() => {
-    const map = new Map<string, DoglegLeaderPreview>();
+  const effectiveSvgOffsetByKey = useMemo(
+    () =>
+      editableDimensions
+        ? computeEffectiveSvgOffsetMap(dimensionOffsets, dimDragPreview)
+        : new Map<string, SvgDelta>(),
+    [editableDimensions, dimensionOffsets, dimDragPreview],
+  );
+
+  const radialPreviewByKey = useMemo(() => {
+    const map = new Map<string, RadialPreview>();
     if (!canEditDimensions) return map;
     for (const dim of viewDimensions) {
       if (dim.dim_axis !== "radial") continue;
       const delta = visualSvgDeltaByKey.get(dim.dim_key);
-      const preview = computeViewDimensionDoglegPreview(
+      const effectiveOffset = effectiveSvgOffsetByKey.get(dim.dim_key) ?? null;
+      const preview = computeViewDimensionRadialPreview(
         dim,
         delta,
         draggingDimKey === dim.dim_key,
+        effectiveOffset,
       );
       if (preview) {
         map.set(dim.dim_key, preview);
       }
     }
     return map;
-  }, [canEditDimensions, viewDimensions, visualSvgDeltaByKey, draggingDimKey]);
+  }, [
+    canEditDimensions,
+    viewDimensions,
+    visualSvgDeltaByKey,
+    effectiveSvgOffsetByKey,
+    draggingDimKey,
+  ]);
 
   const activeViewOverlaps = useMemo(
     () =>
@@ -975,9 +1000,16 @@ export function DrawingCanvas({
             visualSvgDeltaByKey,
             TEXT_OVERLAP_MARGIN_MM,
             draggingDimKey,
+            effectiveSvgOffsetByKey,
           )
         : [],
-    [canEditDimensions, viewDimensions, visualSvgDeltaByKey, draggingDimKey],
+    [
+      canEditDimensions,
+      viewDimensions,
+      visualSvgDeltaByKey,
+      draggingDimKey,
+      effectiveSvgOffsetByKey,
+    ],
   );
 
   const sceneOverlaps = useMemo(
@@ -988,9 +1020,16 @@ export function DrawingCanvas({
             visualSvgDeltaByKey,
             TEXT_OVERLAP_MARGIN_MM,
             draggingDimKey,
+            effectiveSvgOffsetByKey,
           )
         : [],
-    [canEditDimensions, scene, visualSvgDeltaByKey, draggingDimKey],
+    [
+      canEditDimensions,
+      scene,
+      visualSvgDeltaByKey,
+      draggingDimKey,
+      effectiveSvgOffsetByKey,
+    ],
   );
 
   const collidingDimKeys = useMemo(() => {
@@ -1324,78 +1363,64 @@ export function DrawingCanvas({
       bgRect.setAttribute("fill", bgFill);
       clone.insertBefore(bgRect, clone.firstChild);
 
-      let serialized = new XMLSerializer().serializeToString(clone);
-      serialized = serialized.replace(
-        /var\((--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\)/gi,
-        (_match, name: string, fallback?: string) =>
-          resolvedTokens.get(name) ?? fallback?.trim() ?? "#e8f1f8",
+      const serialized = resolveSvgCssVars(
+        new XMLSerializer().serializeToString(clone),
+        resolvedTokens,
       );
+      const image = await loadSvgImageFromDataUri(serialized);
 
-      const svgBlob = new Blob([serialized], {
-        type: "image/svg+xml;charset=utf-8",
+      const canvas = document.createElement("canvas");
+      canvas.width = outWidth;
+      canvas.height = outHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("画布上下文不可用");
+      ctx.fillStyle = bgFill;
+      ctx.fillRect(0, 0, outWidth, outHeight);
+      ctx.drawImage(image, 0, 0, outWidth, outHeight);
+
+      const pngBlob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (blob) =>
+            blob ? resolve(blob) : reject(new Error("PNG 编码失败")),
+          "image/png",
+        );
       });
-      const url = URL.createObjectURL(svgBlob);
-      try {
-        const image = await new Promise<HTMLImageElement>((resolve, reject) => {
-          const img = new Image();
-          img.onload = () => resolve(img);
-          img.onerror = () => reject(new Error("SVG 渲染失败"));
-          img.src = url;
-        });
 
-        const canvas = document.createElement("canvas");
-        canvas.width = outWidth;
-        canvas.height = outHeight;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw new Error("画布上下文不可用");
-        ctx.fillStyle = bgFill;
-        ctx.fillRect(0, 0, outWidth, outHeight);
-        ctx.drawImage(image, 0, 0, outWidth, outHeight);
+      const filename = `guide-${taskId ?? "preview"}-${view.id}.png`;
+      const isTauriEnv =
+        typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+      const delivery = await deliverPngExport({
+        pngBlob,
+        filename,
+        getPngDataUrl: () => canvas.toDataURL("image/png"),
+        nativeSave: isTauriEnv
+          ? async (defaultPath, bytes) => {
+              const target = await save({
+                defaultPath,
+                filters: [{ name: "PNG 图像", extensions: ["png"] }],
+              });
+              if (!target) return false;
+              await writeFile(target, bytes);
+              return true;
+            }
+          : undefined,
+      });
 
-        const pngBlob = await new Promise<Blob>((resolve, reject) => {
-          canvas.toBlob(
-            (blob) =>
-              blob ? resolve(blob) : reject(new Error("PNG 编码失败")),
-            "image/png",
-          );
-        });
-
-        let copiedToClipboard = false;
-        if (
-          typeof navigator !== "undefined" &&
-          navigator.clipboard?.write &&
-          typeof ClipboardItem !== "undefined"
-        ) {
-          try {
-            await navigator.clipboard.write([
-              new ClipboardItem({ "image/png": pngBlob }),
-            ]);
-            copiedToClipboard = true;
-          } catch {
-            copiedToClipboard = false;
-          }
-        }
-
-        if (!copiedToClipboard) {
-          const dlUrl = URL.createObjectURL(pngBlob);
-          const anchor = document.createElement("a");
-          anchor.href = dlUrl;
-          anchor.download = `guide-${taskId ?? "preview"}-${view.id}.png`;
-          document.body.appendChild(anchor);
-          anchor.click();
-          anchor.remove();
-          setTimeout(() => URL.revokeObjectURL(dlUrl), 1000);
-        }
-
-        const msg = copiedToClipboard ? "已复制视图 PNG" : "已下载视图 PNG";
-        setCopiedPng(true);
-        if (copiedTimer.current) clearTimeout(copiedTimer.current);
-        copiedTimer.current = setTimeout(() => setCopiedPng(false), 1500);
-        setAnnouncement(msg);
-        onNotify?.(msg, "success");
-      } finally {
-        URL.revokeObjectURL(url);
+      if (delivery === "cancelled") {
+        return;
       }
+
+      const msg =
+        delivery === "clipboard"
+          ? "已复制视图 PNG"
+          : delivery === "saved"
+            ? "已保存视图 PNG"
+            : "已下载视图 PNG";
+      setCopiedPng(true);
+      if (copiedTimer.current) clearTimeout(copiedTimer.current);
+      copiedTimer.current = setTimeout(() => setCopiedPng(false), 1500);
+      setAnnouncement(msg);
+      onNotify?.(msg, "success");
     } catch {
       const msg = "导出视图 PNG 失败";
       setAnnouncement(msg);
@@ -3266,7 +3291,9 @@ export function DrawingCanvas({
                   onSelectRole?.(dim?.role ?? null);
                   setAnnouncement(
                     dim?.dim_axis === "radial"
-                      ? `已选中标注 ${dim.display_text}，可拖动折线引出位置`
+                      ? resolveRadialStyle(dim) === "aligned_arc_extension"
+                        ? `已选中标注 ${dim.display_text}，可沿圆弧方向拖动调整位置`
+                        : `已选中标注 ${dim.display_text}，可拖动折线引出位置`
                       : `已选中标注 ${dim?.display_text ?? ""}，可拖动调远近，按住 Shift 可滑动文字`,
                   );
                 } else if (
@@ -3390,7 +3417,7 @@ export function DrawingCanvas({
                       dimKey && draggingDimKey === dimKey,
                     );
                     const isDimmedByDoglegPreview = Boolean(
-                      dimKey && radialDoglegPreviewByKey.has(dimKey),
+                      dimKey && radialPreviewByKey.has(dimKey),
                     );
                     const hasPerpLinearShift = Boolean(
                       visualDelta &&
@@ -3480,6 +3507,7 @@ export function DrawingCanvas({
                       dim,
                       delta,
                       draggingDimKey === dim.dim_key,
+                      effectiveSvgOffsetByKey.get(dim.dim_key) ?? null,
                     );
                     if (!bounds) return null;
                     const pad = Math.max(markerUnit * 0.45, 0.35);
@@ -3587,7 +3615,7 @@ export function DrawingCanvas({
 
                 {viewDimensions.map((dim) => {
                   if (dim.dim_axis !== "radial") return null;
-                  const preview = radialDoglegPreviewByKey.get(dim.dim_key);
+                  const preview = radialPreviewByKey.get(dim.dim_key);
                   if (!preview) return null;
                   const isSelected = dim.dim_key === selectedDimKey;
                   const isColliding = collidingDimKeys.has(dim.dim_key);
@@ -3596,6 +3624,68 @@ export function DrawingCanvas({
                     : isSelected
                       ? selectionStroke
                       : "var(--cad-dimensions)";
+                  if (preview.style === "aligned_arc_extension") {
+                    const extArcAttr = preview.extensionArcPoints
+                      ?.map((pt) => `${pt[0]},${pt[1]}`)
+                      .join(" ");
+                    return (
+                      <g
+                        key={`radial-aligned-preview-${dim.dim_key}`}
+                        className="cad-dim-aligned-radial-preview"
+                        data-ui-overlay="true"
+                      >
+                        {extArcAttr && (
+                          <polyline
+                            points={extArcAttr}
+                            fill="none"
+                            stroke={stroke}
+                            strokeWidth="1.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        )}
+                        <line
+                          x1={preview.radialSegment[0].x}
+                          y1={preview.radialSegment[0].y}
+                          x2={preview.radialSegment[1].x}
+                          y2={preview.radialSegment[1].y}
+                          stroke={stroke}
+                          strokeWidth="1.35"
+                          strokeLinecap="round"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <polygon
+                          points={`${preview.arrow.tip.x},${preview.arrow.tip.y} ${preview.arrow.base1.x},${preview.arrow.base1.y} ${preview.arrow.base2.x},${preview.arrow.base2.y}`}
+                          fill={stroke}
+                          stroke={stroke}
+                          strokeWidth="0.45"
+                          strokeLinejoin="round"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        <text
+                          x={preview.textAnchor.x}
+                          y={preview.textAnchor.y}
+                          fill={stroke}
+                          stroke="var(--cad-bg)"
+                          strokeWidth={preview.textHeight * 0.16}
+                          strokeLinejoin="round"
+                          paintOrder="stroke"
+                          fontSize={preview.textHeight}
+                          fontWeight={isSelected || isColliding ? 600 : undefined}
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          transform={
+                            preview.svgTextRotationDeg
+                              ? `rotate(${preview.svgTextRotationDeg} ${preview.textAnchor.x} ${preview.textAnchor.y})`
+                              : undefined
+                          }
+                        >
+                          {dim.display_text}
+                        </text>
+                      </g>
+                    );
+                  }
                   return (
                     <g
                       key={`radial-dogleg-preview-${dim.dim_key}`}
@@ -3674,6 +3764,7 @@ export function DrawingCanvas({
                     dim,
                     delta,
                     draggingDimKey === dim.dim_key,
+                    effectiveSvgOffsetByKey.get(dim.dim_key) ?? null,
                   );
                   if (!bounds) return null;
                   const pad = Math.max(markerUnit * 0.42, 0.32);
@@ -3704,6 +3795,7 @@ export function DrawingCanvas({
                         selectedDim,
                         delta,
                         draggingDimKey === selectedDim.dim_key,
+                        effectiveSvgOffsetByKey.get(selectedDim.dim_key) ?? null,
                       );
                       if (!bounds) return null;
                       const pad = Math.max(markerUnit * 0.5, 0.4);

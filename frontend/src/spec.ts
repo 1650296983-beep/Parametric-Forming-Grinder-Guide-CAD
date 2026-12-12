@@ -68,6 +68,13 @@ const REQUIRED_TOLERANCE_INDEX: Record<string, number> = {
   "preform:same_r_tile": 2,
 };
 
+const ALLOWED_TOLERANCE_INDICES: Record<string, ReadonlySet<number>> = {
+  "finished:bread_shape": new Set<number>(),
+  "finished:tile_shape": new Set<number>([2, 4]),
+  "preform:rectangular_block": new Set<number>([0, 1, 2]),
+  "preform:same_r_tile": new Set<number>([2, 4]),
+};
+
 const FULLWIDTH_FROM = 0xff01;
 const FULLWIDTH_TO = 0xff5e;
 const ASCII_OFFSET = 0xfee0;
@@ -98,17 +105,17 @@ export function normalizeSpec(input: string): string {
     .replace(/[xX]/g, "*")
     .replace(/[rｒ]/g, "R")
     .replace(SPACES, "")
-    .replace(/\((?:\+-|-\+)(\d+(?:\.\d+)?)\)/g, "(±$1)")
+    .replace(/\((?:\+\/?-|-\+)(\d+(?:\.\d+)?)\)/g, "(±$1)")
     .replace(/±/g, "±");
 }
 
 /**
- * Expand symmetric tolerance shorthand `(±t)` / `(+-t)` into explicit `(+t/-t)`
+ * Expand symmetric tolerance shorthand `(±t)` / `(+-t)` / `(+/-t)` into explicit `(+t/-t)`
  * so backend parsers and filename formatters receive canonical upper/lower pairs.
  */
 export function expandSymmetricTolerances(input: string): string {
   return normalizeSpec(input).replace(
-    /\((?:±|\+-|-\+)(\d+(?:\.\d+)?)\)/g,
+    /\((?:±|\+\/?-|-\+)(\d+(?:\.\d+)?)\)/g,
     "(+$1/-$1)",
   );
 }
@@ -154,7 +161,7 @@ export function parseTolerance(raw: string): ParsedTolerance | null {
   const compact = normalizeSpec(raw);
   if (!compact) return null;
 
-  const symmetricMatch = compact.match(/^(?:±|\+-|-\+)(\d+(?:\.\d+)?)$/);
+  const symmetricMatch = compact.match(/^(?:±|\+\/?-|-\+)(\d+(?:\.\d+)?)$/);
   if (symmetricMatch) {
     const magnitude = Number(symmetricMatch[1]);
     if (!Number.isFinite(magnitude)) return null;
@@ -325,7 +332,9 @@ export function parseSpec(
   const tokens: SpecToken[] = [];
   const errors: string[] = [];
   const warnings: string[] = [];
-  const requiredTolIndex = REQUIRED_TOLERANCE_INDEX[key(kind, shape)];
+  const specKey = key(kind, shape);
+  const requiredTolIndex = REQUIRED_TOLERANCE_INDEX[specKey];
+  const allowedTolIndices = ALLOWED_TOLERANCE_INDICES[specKey];
 
   parts.forEach((part, index) => {
     const label = labels[index] ?? `第 ${index + 1} 段`;
@@ -362,6 +371,8 @@ export function parseSpec(
     const validPositive = Number.isFinite(value) && value > 0;
     if (!validPositive) {
       errors.push(`${label}必须是大于 0 的数值。`);
+    } else if (match[2].startsWith("+")) {
+      errors.push(`${label}名义值不应包含 + 号。`);
     }
 
     const expectsRadius = label.startsWith("R");
@@ -375,8 +386,17 @@ export function parseSpec(
     const rawTolerance = match[3];
     let parsedTolerance: ParsedTolerance | null = null;
     if (rawTolerance !== undefined) {
+      const toleranceAllowed = allowedTolIndices
+        ? allowedTolIndices.has(index)
+        : true;
       parsedTolerance = parseTolerance(rawTolerance);
-      if (!parsedTolerance) {
+      if (!toleranceAllowed) {
+        if (kind === "finished" && shape === "bread_shape") {
+          errors.push("馒头型成品规格不支持带公差，公差请写在成型磨前规格中。");
+        } else {
+          errors.push(`${label}不支持带公差，公差仅可写在弦宽或厚度上。`);
+        }
+      } else if (!parsedTolerance) {
         errors.push(
           `${label}的公差“${rawTolerance}”格式无效，请写成 +0.01/-0.01 或 ±0.01。`,
         );
@@ -388,9 +408,6 @@ export function parseSpec(
         );
         if (boundsError) {
           errors.push(boundsError);
-        }
-        if (kind === "finished" && shape === "bread_shape") {
-          warnings.push("馒头型成品规格通常不带公差，公差请写在成型磨前规格中。");
         }
       }
     } else if (requiredTolIndex === index) {
@@ -454,8 +471,7 @@ export function parseRelief(input: string): ReliefPreview | null {
   const diameter = Number(match[2]);
   if (
     !Number.isInteger(count) ||
-    count < 1 ||
-    count > 8 ||
+    count !== 4 ||
     !Number.isFinite(diameter) ||
     diameter <= 0
   ) {
@@ -466,6 +482,34 @@ export function parseRelief(input: string): ReliefPreview | null {
     diameter,
     radius: diameter / 2,
   };
+}
+
+export function validateReliefInput(input: string): string | null {
+  const normalized = normalizeSpec(input);
+  if (!normalized) return null;
+  const match = normalized.match(/^(\d+)-(\d+(?:\.\d+)?)$/);
+  if (!match) {
+    return "避空格式应为“数量-直径”，例如 4-1 或 4-0.6。";
+  }
+  const count = Number(match[1]);
+  const diameter = Number(match[2]);
+  if (!Number.isInteger(count) || count !== 4) {
+    return `避空数量必须为 4（四处侧部避空 + 中心固定 2-R0.50），当前为 ${match[1]}；请使用 4-1 或 4-0.6 等格式。`;
+  }
+  if (!Number.isFinite(diameter) || diameter <= 0) {
+    return "避空直径必须大于 0。";
+  }
+  return null;
+}
+
+export function validateShapeCombination(
+  finishedShape: "bread_shape" | "tile_shape",
+  preformShape: "rectangular_block" | "same_r_tile",
+): string | null {
+  if (finishedShape === "bread_shape" && preformShape === "same_r_tile") {
+    return "馒头型（单 R）成品不支持搭配“同 R 瓦型”成型磨前形态；请将成型磨前形态改为“方块”，或将成品形态改为“瓦型（双 R）”。";
+  }
+  return null;
 }
 
 export function formatToleranceValue(
