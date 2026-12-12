@@ -7,15 +7,23 @@ and ``report.json`` when the metadata file does not exist.
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 from pathlib import Path
 import shutil
+import time
 from typing import Any, Literal
 
 from desktop.runtime_paths import StorageMode, atomic_write_text, read_text_with_retry
+
+
+_LOGGER = logging.getLogger(__name__)
+_DELETE_RETRY_ATTEMPTS = 3
+_DELETE_RETRY_BASE_DELAY_SECONDS = 0.02
 
 
 TaskStatus = Literal["running", "passed", "failed"]
@@ -184,19 +192,42 @@ class WebTaskRepository:
             return None
         return self._read_task(task_dir)
 
-    def delete(self, task_id: str) -> bool:
-        """Delete one validated task directory without following symlinks."""
+    def delete(self, task_id: str, *, raise_on_error: bool = False) -> bool:
+        """Delete one validated task directory without following symlinks.
+
+        Retries transient Windows PermissionError locks and by default skips
+        persistently locked directories with a warning instead of crashing callers.
+        """
         record = self.get(task_id)
         if record is None:
             return False
-        shutil.rmtree(record.task_dir)
-        return True
+        for attempt in range(_DELETE_RETRY_ATTEMPTS):
+            try:
+                shutil.rmtree(record.task_dir)
+                return True
+            except FileNotFoundError:
+                return False
+            except PermissionError as error:
+                if attempt < _DELETE_RETRY_ATTEMPTS - 1:
+                    time.sleep(_DELETE_RETRY_BASE_DELAY_SECONDS * (2**attempt))
+                    continue
+                _LOGGER.warning("Skipping deletion of locked task %s: %s", task_id, error)
+                if raise_on_error:
+                    raise
+                return False
+            except OSError as error:
+                _LOGGER.warning("Failed to delete task %s: %s", task_id, error)
+                if raise_on_error:
+                    raise
+                return False
+        return False
 
     def prune_expired(
         self,
         retention_days: int,
         *,
         now: datetime | None = None,
+        exclude_task_ids: Collection[str] | None = None,
     ) -> tuple[list[StoredWebTask], list[str]]:
         """List once, delete expired completed tasks, and return (remaining, deleted_ids)."""
         if retention_days < 1:
@@ -205,17 +236,27 @@ class WebTaskRepository:
         if reference_time.tzinfo is None:
             reference_time = reference_time.replace(tzinfo=timezone.utc)
         cutoff = reference_time - timedelta(days=retention_days)
+        excluded = set(exclude_task_ids) if exclude_task_ids else set()
         remaining: list[StoredWebTask] = []
         deleted: list[str] = []
         for record in self.list():
-            if record.status == "running":
+            if record.status == "running" or record.task_id in excluded:
                 remaining.append(record)
                 continue
             created_at = _parse_utc_timestamp(record.created_at)
             if created_at > cutoff:
                 remaining.append(record)
                 continue
-            if self.delete(record.task_id):
+            try:
+                removed = self.delete(record.task_id)
+            except (PermissionError, OSError) as error:
+                _LOGGER.warning(
+                    "Skipping expired task %s due to filesystem error: %s",
+                    record.task_id,
+                    error,
+                )
+                removed = False
+            if removed:
                 deleted.append(record.task_id)
             else:
                 remaining.append(record)
@@ -226,9 +267,14 @@ class WebTaskRepository:
         retention_days: int,
         *,
         now: datetime | None = None,
+        exclude_task_ids: Collection[str] | None = None,
     ) -> list[str]:
         """Delete completed tasks whose creation time is outside retention."""
-        _, deleted = self.prune_expired(retention_days, now=now)
+        _, deleted = self.prune_expired(
+            retention_days,
+            now=now,
+            exclude_task_ids=exclude_task_ids,
+        )
         return deleted
 
     def _read_task(self, task_dir: Path) -> StoredWebTask | None:
@@ -733,6 +779,7 @@ def compact_existing_tasks(
     exclude_task_ids: Collection[str] | None = None,
     remove_debug_dxf: bool = True,
     remove_release_dxf_when_dwg_ready: bool = True,
+    task_lock: Callable[[str], AbstractContextManager[bool]] | None = None,
 ) -> StorageCompactionSummary:
     """Idempotently compact all eligible passed tasks below output_root."""
     if not output_root.is_dir():
@@ -749,11 +796,21 @@ def compact_existing_tasks(
         tasks_scanned += 1
         if entry.name in excluded:
             continue
-        result = compact_task_artifacts(
-            entry,
-            remove_debug_dxf=remove_debug_dxf,
-            remove_release_dxf_when_dwg_ready=remove_release_dxf_when_dwg_ready,
-        )
+        if task_lock is not None:
+            with task_lock(entry.name) as acquired:
+                if not acquired:
+                    continue
+                result = compact_task_artifacts(
+                    entry,
+                    remove_debug_dxf=remove_debug_dxf,
+                    remove_release_dxf_when_dwg_ready=remove_release_dxf_when_dwg_ready,
+                )
+        else:
+            result = compact_task_artifacts(
+                entry,
+                remove_debug_dxf=remove_debug_dxf,
+                remove_release_dxf_when_dwg_ready=remove_release_dxf_when_dwg_ready,
+            )
         if result.files_removed > 0:
             tasks_compacted += 1
             files_removed += result.files_removed

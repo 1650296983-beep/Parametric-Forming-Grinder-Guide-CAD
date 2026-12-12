@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import threading
 import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -105,6 +104,33 @@ def get_runtime_paths(*, create: bool = True, migrate: bool = True) -> RuntimePa
     return paths
 
 
+def make_short_temp_path(target: Path) -> Path:
+    """Build a compact fixed-length temp filename in target's parent directory.
+
+    Avoids duplicating long target filenames that can exceed Windows MAX_PATH
+    (260) or POSIX NAME_MAX (255 bytes).
+    """
+    return target.with_name(f".cadtmp.{os.getpid()}.{uuid4().hex[:12]}.tmp")
+
+
+def replace_with_retry(
+    source: Path,
+    target: Path,
+    *,
+    max_attempts: int = _ATOMIC_REPLACE_ATTEMPTS,
+    base_delay: float = _RETRY_BASE_DELAY_SECONDS,
+) -> None:
+    """Atomically replace target with source, retrying transient Windows locks."""
+    for attempt in range(max(1, max_attempts)):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt >= max_attempts - 1:
+                raise
+            time.sleep(min(base_delay * (2**attempt), _RETRY_MAX_DELAY_SECONDS))
+
+
 def atomic_write_text(
     target: Path,
     content: str,
@@ -113,21 +139,17 @@ def atomic_write_text(
     max_attempts: int = _ATOMIC_REPLACE_ATTEMPTS,
     base_delay: float = _RETRY_BASE_DELAY_SECONDS,
 ) -> None:
-    """Atomically write text using a unique temp file and bounded Windows retry."""
+    """Atomically write text using a short unique temp file and bounded Windows retry."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(
-        f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid4().hex}.tmp"
-    )
+    temporary = make_short_temp_path(target)
     try:
         temporary.write_text(content, encoding=encoding)
-        for attempt in range(max(1, max_attempts)):
-            try:
-                os.replace(temporary, target)
-                return
-            except PermissionError:
-                if attempt >= max_attempts - 1:
-                    raise
-                time.sleep(min(base_delay * (2**attempt), _RETRY_MAX_DELAY_SECONDS))
+        replace_with_retry(
+            temporary,
+            target,
+            max_attempts=max_attempts,
+            base_delay=base_delay,
+        )
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)

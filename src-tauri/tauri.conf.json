@@ -11,7 +11,7 @@
   },
   "app": {
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* https://forming-grinder-guide-cad-1424134622.cos.ap-shanghai.myqcloud.com https://github.com https://objects.githubusercontent.com; img-src 'self' asset: http://127.0.0.1:* data:; style-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* https://forming-grinder-guide-cad-1424134622.cos.ap-shanghai.myqcloud.com https://github.com https://objects.githubusercontent.com; img-src 'self' asset: http://127.0.0.1:* data: blob:; style-src 'self' 'unsafe-inline'"
     },
     "windows": [
       {

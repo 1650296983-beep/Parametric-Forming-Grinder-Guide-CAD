@@ -14,9 +14,12 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 from typing import Iterable
-from uuid import uuid4
 
-from desktop.runtime_paths import read_settings
+from desktop.runtime_paths import (
+    make_short_temp_path,
+    read_settings,
+    replace_with_retry,
+)
 
 
 AUTOCAD_2007_DWG_VERSION = "AC1021"
@@ -325,7 +328,7 @@ def _modelspace_audit_script(audit_filename: str) -> str:
             '(setvar "FILEDIA" 0)',
             *_modelspace_audit_lisp(audit_filename),
             "_.QUIT",
-            "_N",
+            "_Y",
             "",
         )
     )
@@ -368,19 +371,10 @@ def _read_modelspace_entity_count(path: Path, *, artifact_label: str) -> int:
 def _atomic_copy_into_destination(source: Path, destination: Path) -> None:
     """Copy a verified DWG into destination's directory and atomically replace it."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(
-        f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp"
-    )
+    temporary = make_short_temp_path(destination)
     try:
         shutil.copy2(source, temporary)
-        for attempt in range(8):
-            try:
-                os.replace(temporary, destination)
-                return
-            except PermissionError:
-                if attempt >= 7:
-                    raise
-                time.sleep(min(0.015 * (2**attempt), 0.2))
+        replace_with_retry(temporary, destination)
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)
@@ -584,6 +578,215 @@ def _is_dxf_version_newer(source_version: str, target_version: str) -> bool:
         ) from error
 
 
+_COMPATIBLE_HEADER_VARS = (
+    "$INSUNITS",
+    "$MEASUREMENT",
+    "$LUNITS",
+    "$LUPREC",
+    "$AUNITS",
+    "$AUPREC",
+    "$LTSCALE",
+    "$CELTSCALE",
+    "$PSLTSCALE",
+    "$DWGCODEPAGE",
+    "$DIMSCALE",
+    "$DIMLFAC",
+    "$DIMTXT",
+    "$DIMASZ",
+    "$LIMMIN",
+    "$LIMMAX",
+    "$EXTMIN",
+    "$EXTMAX",
+    "$PDMODE",
+    "$PDSIZE",
+    "$TILEMODE",
+    "$FILLMODE",
+    "$MIRRTEXT",
+)
+_STANDARD_STYLE_ATTRS = (
+    "font",
+    "bigfont",
+    "height",
+    "width",
+    "oblique",
+    "generation_flags",
+    "last_height",
+)
+_ACTIVE_VPORT_ATTRS = (
+    "lower_left",
+    "upper_right",
+    "center",
+    "snap_base",
+    "snap_spacing",
+    "grid_spacing",
+    "direction",
+    "target",
+    "height",
+    "aspect_ratio",
+    "focal_length",
+    "front_clipping",
+    "back_clipping",
+    "snap_rotation",
+    "view_twist",
+    "view_mode",
+    "circle_sides",
+    "fast_zoom",
+    "ucs_icon",
+    "snap_on",
+    "grid_on",
+    "elevation",
+)
+_ACIS_ENTITY_TYPES = frozenset({"REGION", "3DSOLID", "BODY", "SURFACE"})
+
+
+def _is_binary_acis_entity(entity: object) -> bool:
+    return (
+        entity.dxftype() in _ACIS_ENTITY_TYPES  # type: ignore[attr-defined]
+        and bool(getattr(entity, "has_binary_data", False))
+    )
+
+
+def _sync_standard_tables(source_doc: object, target_doc: object) -> None:
+    """Restore source Standard text/dim styles overwritten by ezdxf.new()."""
+    if "Standard" in source_doc.styles and "Standard" in target_doc.styles:  # type: ignore[attr-defined]
+        source_style = source_doc.styles.get("Standard")  # type: ignore[attr-defined]
+        target_style = target_doc.styles.get("Standard")  # type: ignore[attr-defined]
+        for attr in _STANDARD_STYLE_ATTRS:
+            if source_style.dxf.hasattr(attr):
+                target_style.dxf.set(attr, source_style.dxf.get(attr))
+
+    if "Standard" in source_doc.dimstyles and "Standard" in target_doc.dimstyles:  # type: ignore[attr-defined]
+        source_dimstyle = source_doc.dimstyles.get("Standard")  # type: ignore[attr-defined]
+        target_dimstyle = target_doc.dimstyles.get("Standard")  # type: ignore[attr-defined]
+        skip_attrs = {"handle", "owner", "name", "dimtxsty_handle", "dimblk_handle", "dimblk1_handle", "dimblk2_handle", "dimldrblk_handle"}
+        for attr, value in source_dimstyle.dxfattribs().items():
+            if attr in skip_attrs or attr.endswith("_handle"):
+                continue
+            if attr == "dimtxsty" and value not in target_doc.styles:  # type: ignore[attr-defined]
+                continue
+            if attr in {"dimblk", "dimblk1", "dimblk2", "dimldrblk"} and value and value not in target_doc.blocks:  # type: ignore[attr-defined]
+                continue
+            try:
+                target_dimstyle.dxf.set(attr, value)
+            except Exception:
+                continue
+
+
+def _sync_headers_and_active_vport(source_doc: object, target_doc: object) -> None:
+    """Copy critical display/unit/codepage headers and *Active VPORT framing."""
+    source_encoding = getattr(source_doc, "encoding", None)
+    if source_encoding:
+        target_doc.encoding = source_encoding  # type: ignore[attr-defined]
+
+    for header_name in _COMPATIBLE_HEADER_VARS:
+        if header_name in source_doc.header:  # type: ignore[attr-defined]
+            target_doc.header[header_name] = source_doc.header[header_name]  # type: ignore[attr-defined]
+
+    table_headers = (
+        ("$DIMSTYLE", target_doc.dimstyles),  # type: ignore[attr-defined]
+        ("$TEXTSTYLE", target_doc.styles),  # type: ignore[attr-defined]
+        ("$CLAYER", target_doc.layers),  # type: ignore[attr-defined]
+        ("$CELTYPE", target_doc.linetypes),  # type: ignore[attr-defined]
+    )
+    for header_name, target_table in table_headers:
+        if header_name in source_doc.header:  # type: ignore[attr-defined]
+            value = source_doc.header[header_name]  # type: ignore[attr-defined]
+            if value in target_table:
+                target_doc.header[header_name] = value  # type: ignore[attr-defined]
+
+    src_active = source_doc.viewports.get_config("*Active")  # type: ignore[attr-defined]
+    if src_active:
+        dst_active_list = target_doc.viewports.get_config("*Active")  # type: ignore[attr-defined]
+        dst_active = (
+            dst_active_list[0]
+            if dst_active_list
+            else target_doc.viewports.new("*Active")  # type: ignore[attr-defined]
+        )
+        source_vp = src_active[0]
+        for attr in _ACTIVE_VPORT_ATTRS:
+            if source_vp.dxf.hasattr(attr):
+                dst_active.dxf.set(attr, source_vp.dxf.get(attr))
+
+
+def _ensure_layer_exists(source_doc: object, target_doc: object, layer_name: str) -> None:
+    if layer_name in target_doc.layers:  # type: ignore[attr-defined]
+        return
+    if layer_name in source_doc.layers:  # type: ignore[attr-defined]
+        source_layer = source_doc.layers.get(layer_name)  # type: ignore[attr-defined]
+        attribs: dict[str, object] = {}
+        if source_layer.dxf.hasattr("color"):
+            attribs["color"] = source_layer.dxf.color
+        if (
+            source_layer.dxf.hasattr("linetype")
+            and source_layer.dxf.linetype in target_doc.linetypes  # type: ignore[attr-defined]
+        ):
+            attribs["linetype"] = source_layer.dxf.linetype
+        target_doc.layers.add(layer_name, dxfattribs=attribs)  # type: ignore[attr-defined]
+
+
+def _rebuild_binary_acis_entities_as_sat(
+    source_doc: object,
+    target_doc: object,
+    entities: list[object],
+) -> int:
+    """Convert AC1027+ binary SAB ACIS entities to SAT for AC1021/AC1024 DXF."""
+    from ezdxf.acis import api as acis
+
+    rebuilt = 0
+    msp = target_doc.modelspace()  # type: ignore[attr-defined]
+    builders = {
+        "REGION": msp.add_region,
+        "3DSOLID": msp.add_3dsolid,
+        "BODY": msp.add_body,
+        "SURFACE": msp.add_surface,
+    }
+    for entity in entities:
+        dxftype = entity.dxftype()  # type: ignore[attr-defined]
+        builder = builders.get(dxftype)
+        if builder is None:
+            continue
+        bodies = acis.load_dxf(entity)  # type: ignore[arg-type]
+        if not bodies:
+            continue
+        layer_name = str(entity.dxf.get("layer", "0"))  # type: ignore[attr-defined]
+        _ensure_layer_exists(source_doc, target_doc, layer_name)
+        dxfattribs: dict[str, object] = {
+            "layer": layer_name,
+            "color": entity.dxf.get("color", 256),  # type: ignore[attr-defined]
+        }
+        for optional_attr in ("linetype", "lineweight", "true_color"):
+            if entity.dxf.hasattr(optional_attr):  # type: ignore[attr-defined]
+                value = entity.dxf.get(optional_attr)  # type: ignore[attr-defined]
+                if optional_attr == "linetype" and value not in target_doc.linetypes:  # type: ignore[attr-defined]
+                    continue
+                dxfattribs[optional_attr] = value
+        rebuilt_entity = builder(dxfattribs=dxfattribs)
+        acis.export_dxf(rebuilt_entity, bodies)
+        rebuilt += 1
+    return rebuilt
+
+
+def _normalize_polyline_vertex_attributes(modelspace: object) -> None:
+    """Ensure 2D/3D POLYLINE vertices inherit owner color/layer for clean AutoCAD AUDIT."""
+    for polyline in modelspace.query("POLYLINE"):  # type: ignore[attr-defined]
+        owner_color = polyline.dxf.get("color", 256)
+        owner_layer = polyline.dxf.get("layer", "0")
+        owner_linetype = polyline.dxf.get("linetype", None)
+        owner_true_color = polyline.dxf.get("true_color", None)
+        for vertex in polyline.vertices:
+            vertex.dxf.layer = owner_layer
+            vertex.dxf.color = owner_color
+            if owner_true_color is not None:
+                vertex.dxf.true_color = owner_true_color
+            elif vertex.dxf.hasattr("true_color"):
+                vertex.dxf.discard("true_color")
+            if owner_linetype is not None:
+                vertex.dxf.linetype = owner_linetype
+        if polyline.seqend is not None:
+            polyline.seqend.dxf.layer = owner_layer
+            polyline.seqend.dxf.color = owner_color
+
+
 def _write_compatible_dxf(
     source_doc: object,
     destination: Path,
@@ -602,20 +805,60 @@ def _write_compatible_dxf(
     if release_name is None:
         raise DwgConversionError(f"不支持生成兼容 DXF：{target_version}。")
 
-    target_doc = ezdxf.new(release_name, setup=True)
-    loader = xref.Loader(source_doc, target_doc)
+    # Use setup=False to avoid injecting ~24 unused TTF styles and clobbering
+    # template SHX bigfont configuration.
+    target_doc = ezdxf.new(release_name, setup=False)
+    if getattr(source_doc, "encoding", None):
+        target_doc.encoding = source_doc.encoding  # type: ignore[attr-defined]
+
+    needs_sat_conversion = target_version in {"AC1021", "AC1024"}
+    binary_acis_entities = (
+        [
+            entity
+            for entity in source_doc.modelspace()  # type: ignore[attr-defined]
+            if _is_binary_acis_entity(entity)
+        ]
+        if needs_sat_conversion
+        else []
+    )
+    binary_acis_handles = {
+        entity.dxf.handle  # type: ignore[attr-defined]
+        for entity in binary_acis_entities
+    }
+    source_non_proxy_count = sum(
+        1
+        for entity in source_doc.modelspace()  # type: ignore[attr-defined]
+        if entity.dxftype() != "ACAD_PROXY_ENTITY"
+    )
+
+    loader = xref.Loader(source_doc, target_doc)  # type: ignore[arg-type]
     loader.load_modelspace(
-        filter_fn=lambda entity: entity.dxftype() != "ACAD_PROXY_ENTITY"
+        filter_fn=lambda entity: (
+            entity.dxftype() != "ACAD_PROXY_ENTITY"
+            and entity.dxf.handle not in binary_acis_handles
+        )
     )
     try:
         loader.execute()
     except Exception as error:
         raise DwgConversionError("无法重建旧版 AutoCAD 兼容 DXF。") from error
 
-    proxy_graphics = []
-    for proxy in source_doc.modelspace().query("ACAD_PROXY_ENTITY"):
+    _sync_standard_tables(source_doc, target_doc)
+
+    if binary_acis_entities:
         try:
-            proxy_graphic = ProxyGraphic(proxy.proxy_graphic or b"", source_doc)
+            _rebuild_binary_acis_entities_as_sat(
+                source_doc,
+                target_doc,
+                binary_acis_entities,
+            )
+        except Exception as error:
+            raise DwgConversionError("ACIS 实体兼容转换失败，已拒绝输出可能缺图的 DWG。") from error
+
+    proxy_graphics = []
+    for proxy in source_doc.modelspace().query("ACAD_PROXY_ENTITY"):  # type: ignore[attr-defined]
+        try:
+            proxy_graphic = ProxyGraphic(proxy.proxy_graphic or b"", source_doc)  # type: ignore[arg-type]
             virtual_entities = list(proxy.virtual_entities())
             contains_visible_geometry = _proxy_contains_visible_geometry(proxy_graphic)
         except Exception as error:
@@ -631,7 +874,7 @@ def _write_compatible_dxf(
         proxy_graphics.extend(virtual_entities)
 
     if proxy_graphics:
-        importer = Importer(source_doc, target_doc)
+        importer = Importer(source_doc, target_doc)  # type: ignore[arg-type]
         before_count = len(list(target_doc.modelspace()))
         importer.import_entities(proxy_graphics, target_doc.modelspace())
         importer.finalize()
@@ -643,16 +886,9 @@ def _write_compatible_dxf(
                 "已拒绝输出。"
             )
 
-    for header_name in (
-        "$INSUNITS",
-        "$MEASUREMENT",
-        "$LUNITS",
-        "$LUPREC",
-        "$AUNITS",
-        "$AUPREC",
-    ):
-        if header_name in source_doc.header:
-            target_doc.header[header_name] = source_doc.header[header_name]
+    _normalize_polyline_vertex_attributes(target_doc.modelspace())
+    _sync_headers_and_active_vport(source_doc, target_doc)
+
     try:
         target_doc.saveas(destination)
         roundtrip = ezdxf.readfile(destination)
@@ -664,8 +900,15 @@ def _write_compatible_dxf(
             f"实际 {roundtrip.dxfversion}。"
         )
     staged_entity_count = len(list(roundtrip.modelspace()))
+    expected_entity_count = source_non_proxy_count + len(proxy_graphics)
     if staged_entity_count <= 0:
         raise DwgConversionError("兼容 DXF 模型空间为空，已拒绝输出。")
+    if staged_entity_count != expected_entity_count:
+        raise DwgConversionError(
+            "兼容 DXF 模型空间实体数与源图不一致"
+            f"（期望={expected_entity_count}，实际={staged_entity_count}），"
+            "已拒绝输出。"
+        )
     return staged_entity_count, len(proxy_graphics)
 
 
