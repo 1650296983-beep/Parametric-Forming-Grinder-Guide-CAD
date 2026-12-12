@@ -25,7 +25,9 @@ _FILENAME_TRANSLATION = str.maketrans(
     }
 )
 _MAX_ARTIFACT_SUFFIX_BYTES = len("_dimension_definition_point_audit.json".encode("utf-8"))
-_MAX_FILENAME_BYTES = 255 - _MAX_ARTIFACT_SUFFIX_BYTES
+_FILENAME_HEADROOM_BYTES = 37
+_MAX_FILENAME_BYTES = 255 - _MAX_ARTIFACT_SUFFIX_BYTES - _FILENAME_HEADROOM_BYTES
+_MAX_FILENAME_CHARS = 105
 _TOLERANCE_ANNOTATION = re.compile(r"[（(][^（）()]*[+-]\s*(?:\d|\.)[^（）()]*[）)]")
 
 
@@ -54,7 +56,7 @@ def build_machine_output_stem(
     )
     machine = _normalize_component(machine_name, "机台类型")
     stem = f"{finished}（{calculated}）{machine}"
-    if len(stem.encode("utf-8")) > _MAX_FILENAME_BYTES:
+    if len(stem.encode("utf-8")) > _MAX_FILENAME_BYTES or len(stem) > _MAX_FILENAME_CHARS:
         raise ValueError("输出文件名过长，请缩短成品规格或机台类型。")
     return stem
 

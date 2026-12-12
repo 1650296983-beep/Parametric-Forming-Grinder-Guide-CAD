@@ -7,8 +7,9 @@ the existing Python domain modules.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait as wait_futures
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime
@@ -37,8 +38,10 @@ from desktop.runtime_paths import (
     get_runtime_paths,
     get_storage_mode,
     is_desktop_mode,
+    make_short_temp_path,
     read_settings,
     read_text_with_retry,
+    replace_with_retry,
     resource_root,
     write_settings,
 )
@@ -117,7 +120,9 @@ _ACTIVE_JOBS: set[tuple[str, str]] = set()
 _JOB_CANCEL_EVENTS: dict[tuple[str, str], Event] = {}
 _JOB_FUTURES: dict[tuple[str, str], Future[Any]] = {}
 _JOBS_LOCK = Lock()
+_ACTIVE_LAYOUT_UPDATES: set[tuple[str, str]] = set()
 _LAYOUT_UPDATE_LOCKS: dict[tuple[str, str], Lock] = {}
+_LAYOUT_UPDATE_LOCK_REFS: dict[tuple[str, str], int] = {}
 _PREVIEW_WRITE_LOCK = Lock()
 _CURRENT_CANCEL_EVENT: ContextVar[Event | None] = ContextVar(
     "cad_generation_cancel_event",
@@ -269,7 +274,54 @@ def _shutdown_generation_worker() -> None:
 def _active_task_ids_for_root(output_root: Path) -> set[str]:
     resolved_root = str(output_root.resolve())
     with _JOBS_LOCK:
-        return {task_id for root_key, task_id in _ACTIVE_JOBS if root_key == resolved_root}
+        active = _ACTIVE_JOBS | _ACTIVE_LAYOUT_UPDATES
+        return {task_id for root_key, task_id in active if root_key == resolved_root}
+
+
+@contextmanager
+def _task_mutation_lock(
+    output_root: Path,
+    task_id: str,
+    *,
+    blocking: bool = True,
+) -> Iterator[bool]:
+    """Serialize layout update, deletion, and compaction for one task without leaking locks."""
+    key = (str(output_root.resolve()), task_id)
+    with _JOBS_LOCK:
+        task_lock = _LAYOUT_UPDATE_LOCKS.setdefault(key, Lock())
+        _LAYOUT_UPDATE_LOCK_REFS[key] = _LAYOUT_UPDATE_LOCK_REFS.get(key, 0) + 1
+    acquired = False
+    try:
+        acquired = task_lock.acquire(blocking=blocking)
+        yield acquired
+    finally:
+        if acquired:
+            task_lock.release()
+        with _JOBS_LOCK:
+            remaining = _LAYOUT_UPDATE_LOCK_REFS.get(key, 1) - 1
+            if remaining <= 0:
+                _LAYOUT_UPDATE_LOCK_REFS.pop(key, None)
+                if (
+                    _LAYOUT_UPDATE_LOCKS.get(key) is task_lock
+                    and key not in _ACTIVE_JOBS
+                    and key not in _ACTIVE_LAYOUT_UPDATES
+                ):
+                    _LAYOUT_UPDATE_LOCKS.pop(key, None)
+            else:
+                _LAYOUT_UPDATE_LOCK_REFS[key] = remaining
+
+
+def _prune_task_locks(output_root: Path, task_ids: Iterable[str]) -> None:
+    root_key = str(output_root.resolve())
+    with _JOBS_LOCK:
+        for task_id in task_ids:
+            key = (root_key, task_id)
+            if (
+                key not in _ACTIVE_JOBS
+                and key not in _ACTIVE_LAYOUT_UPDATES
+                and _LAYOUT_UPDATE_LOCK_REFS.get(key, 0) <= 0
+            ):
+                _LAYOUT_UPDATE_LOCKS.pop(key, None)
 
 
 def _is_storage_compacted(
@@ -308,27 +360,76 @@ def _serialize_design_input(design: DesignInput) -> dict[str, Any]:
 
 
 def _atomic_copy_file(source: Path, destination: Path) -> None:
-    """Copy one staged file into destination and atomically replace it."""
+    """Copy one staged file into destination and atomically replace it using a short temp name."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_name(
-        f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp"
-    )
+    temporary = make_short_temp_path(destination)
     try:
         shutil.copy2(source, temporary)
-        for attempt in range(8):
-            try:
-                os.replace(temporary, destination)
-                return
-            except PermissionError:
-                if attempt >= 7:
-                    raise
-                time.sleep(min(0.015 * (2**attempt), 0.2))
+        replace_with_retry(temporary, destination)
     except BaseException:
         try:
             temporary.unlink(missing_ok=True)
         except OSError:
             pass
         raise
+
+
+def _rollback_promoted_artifacts(
+    promoted: list[Path],
+    backups: dict[Path, Path | None],
+) -> None:
+    for target in reversed(promoted):
+        backup_path = backups.get(target)
+        try:
+            if backup_path is not None and backup_path.is_file():
+                _atomic_copy_file(backup_path, target)
+            else:
+                target.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _promote_layout_artifacts_transactionally(
+    *,
+    stage_root: Path,
+    operations: list[tuple[str, Path, Any]],
+) -> None:
+    """Promote staged layout artifacts with DWG-first locking and clean rollback on failure."""
+    backup_dir = stage_root / "_rollback_backup"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backups: dict[Path, Path | None] = {}
+    for index, (_kind, target, _payload) in enumerate(operations):
+        if target in backups:
+            continue
+        if target.is_file():
+            backup_path = backup_dir / f"bak_{index}{target.suffix}"
+            shutil.copy2(target, backup_path)
+            backups[target] = backup_path
+        else:
+            backups[target] = None
+
+    promoted: list[Path] = []
+    for kind, target, payload in operations:
+        try:
+            if kind in {"dwg", "file"}:
+                _atomic_copy_file(payload, target)
+            else:
+                atomic_write_text(target, payload)
+            promoted.append(target)
+        except PermissionError as error:
+            _rollback_promoted_artifacts(promoted, backups)
+            if kind == "dwg":
+                raise HTTPException(
+                    status_code=409,
+                    detail="正式 DWG 文件正被 AutoCAD 或其他程序占用，请关闭图纸后重试。",
+                ) from error
+            raise HTTPException(
+                status_code=409,
+                detail="正式图纸文件正被 AutoCAD 或其他程序占用，请关闭图纸后重试。",
+            ) from error
+        except Exception:
+            _rollback_promoted_artifacts(promoted, backups)
+            raise
 
 
 @asynccontextmanager
@@ -341,6 +442,7 @@ async def _application_lifespan(_application: FastAPI):
             compact_existing_tasks(
                 output_root,
                 exclude_task_ids=_active_task_ids_for_root(output_root),
+                task_lock=lambda tid: _task_mutation_lock(output_root, tid, blocking=False),
             )
         except OSError:
             pass
@@ -499,12 +601,16 @@ def update_desktop_settings(update: DesktopSettingsUpdate) -> dict[str, Any]:
 def cleanup_storage() -> dict[str, Any]:
     output_root = _web_output_root(create=False)
     active_ids = _active_task_ids_for_root(output_root)
-    summary = compact_existing_tasks(output_root, exclude_task_ids=active_ids)
+    summary = compact_existing_tasks(
+        output_root,
+        exclude_task_ids=active_ids,
+        task_lock=lambda tid: _task_mutation_lock(output_root, tid, blocking=False),
+    )
     storage_mode = get_storage_mode()
     stats = compute_storage_stats(
         output_root,
         storage_mode=storage_mode,
-        exclude_task_ids=active_ids,
+        exclude_task_ids=_active_task_ids_for_root(output_root),
     ).as_dict()
     return {
         "tasks_scanned": summary.tasks_scanned,
@@ -911,9 +1017,14 @@ def list_tasks(
     if not 1 <= limit <= 500:
         raise HTTPException(status_code=422, detail="历史任务数量必须在 1 到 500 之间。")
     retention_days = _task_retention_days()
-    repository = WebTaskRepository(_web_output_root())
+    output_root = _web_output_root()
+    repository = WebTaskRepository(output_root)
     if retention_days > 0:
-        records, _ = repository.prune_expired(retention_days)
+        records, deleted_ids = repository.prune_expired(
+            retention_days,
+            exclude_task_ids=_active_task_ids_for_root(output_root),
+        )
+        _prune_task_locks(output_root, deleted_ids)
     else:
         records = repository.list()
     return {
@@ -949,14 +1060,34 @@ def delete_task(
     user: AuthenticatedUser = Depends(require_user),
 ) -> dict[str, str]:
     """Delete one completed local task."""
-    repository = WebTaskRepository(_web_output_root())
+    output_root = _web_output_root()
+    repository = WebTaskRepository(output_root)
     record = repository.get(task_id)
     if record is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
     if record.status == "running":
         raise HTTPException(status_code=409, detail="执行中的任务不能删除。")
-    if not repository.delete(task_id):
-        raise HTTPException(status_code=404, detail="任务不存在。")
+    key = (str(output_root.resolve()), task_id)
+    with _task_mutation_lock(output_root, task_id, blocking=False) as acquired:
+        if not acquired:
+            raise HTTPException(status_code=409, detail="任务正在更新标注位置，请稍后再删除。")
+        with _JOBS_LOCK:
+            if key in _ACTIVE_JOBS or key in _ACTIVE_LAYOUT_UPDATES:
+                raise HTTPException(status_code=409, detail="执行中的任务不能删除。")
+        record = repository.get(task_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="任务不存在。")
+        if record.status == "running":
+            raise HTTPException(status_code=409, detail="执行中的任务不能删除。")
+        try:
+            removed = repository.delete(task_id, raise_on_error=True)
+        except (PermissionError, OSError) as error:
+            raise HTTPException(
+                status_code=409,
+                detail="任务文件正被 AutoCAD 或其他程序占用，请关闭后重试。",
+            ) from error
+        if not removed:
+            raise HTTPException(status_code=404, detail="任务不存在。")
     return {"task_id": task_id, "status": "deleted"}
 
 
@@ -966,7 +1097,8 @@ def bulk_delete_tasks(
     user: AuthenticatedUser = Depends(require_user),
 ) -> dict[str, Any]:
     """Delete completed local tasks and report every skipped item."""
-    repository = WebTaskRepository(_web_output_root())
+    output_root = _web_output_root()
+    repository = WebTaskRepository(output_root)
     deleted: list[str] = []
     skipped: list[dict[str, str]] = []
     for task_id in dict.fromkeys(request.task_ids):
@@ -977,10 +1109,31 @@ def bulk_delete_tasks(
         if record.status == "running":
             skipped.append({"task_id": task_id, "reason": "执行中的任务不能删除。"})
             continue
-        if repository.delete(task_id):
-            deleted.append(task_id)
-        else:
-            skipped.append({"task_id": task_id, "reason": "任务删除时已不存在。"})
+        key = (str(output_root.resolve()), task_id)
+        with _task_mutation_lock(output_root, task_id, blocking=False) as acquired:
+            if not acquired:
+                skipped.append({"task_id": task_id, "reason": "任务正在更新标注位置，暂不能删除。"})
+                continue
+            with _JOBS_LOCK:
+                if key in _ACTIVE_JOBS or key in _ACTIVE_LAYOUT_UPDATES:
+                    skipped.append({"task_id": task_id, "reason": "执行中的任务不能删除。"})
+                    continue
+            record = repository.get(task_id)
+            if record is None:
+                skipped.append({"task_id": task_id, "reason": "任务删除时已不存在。"})
+                continue
+            if record.status == "running":
+                skipped.append({"task_id": task_id, "reason": "执行中的任务不能删除。"})
+                continue
+            try:
+                removed = repository.delete(task_id, raise_on_error=True)
+            except (PermissionError, OSError):
+                skipped.append({"task_id": task_id, "reason": "任务文件正被 AutoCAD 或其他程序占用，无法删除。"})
+                continue
+            if removed:
+                deleted.append(task_id)
+            else:
+                skipped.append({"task_id": task_id, "reason": "任务删除时已不存在。"})
     return {"deleted": deleted, "skipped": skipped}
 
 
@@ -1354,200 +1507,224 @@ def update_task_dimension_layout(
     key = (str(record.task_dir.parent.resolve()), task_id)
     with _JOBS_LOCK:
         active = key in _ACTIVE_JOBS
-        task_lock = _LAYOUT_UPDATE_LOCKS.setdefault(key, Lock())
     if record.status == "running" or active:
         raise HTTPException(status_code=409, detail="任务正在生成中，请等待完成后再调整标注位置。")
 
-    with task_lock:
+    with _task_mutation_lock(record.task_dir.parent, task_id, blocking=True):
         with _JOBS_LOCK:
             if key in _ACTIVE_JOBS:
                 raise HTTPException(status_code=409, detail="任务正在生成中，请等待完成后再调整标注位置。")
-        record = repository.get(task_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail="任务不存在。")
-        if record.status == "running":
-            raise HTTPException(status_code=409, detail="任务正在生成中，请等待完成后再调整标注位置。")
-
-        normalized_offsets = normalize_dimension_offsets(request.dimension_offsets)
-        design_payload = dict(record.design)
-        if normalized_offsets:
-            design_payload["dimension_offsets"] = normalized_offsets
-        else:
-            design_payload.pop("dimension_offsets", None)
+            _ACTIVE_LAYOUT_UPDATES.add(key)
         try:
-            updated_design = DesignInput(**design_payload)
-        except Exception as error:
-            raise HTTPException(
-                status_code=422,
-                detail=f"任务输入快照无效，无法更新标注位置：{error}",
-            ) from error
+            record = repository.get(task_id)
+            if record is None:
+                raise HTTPException(status_code=404, detail="任务不存在。")
+            if record.status == "running":
+                raise HTTPException(status_code=409, detail="任务正在生成中，请等待完成后再调整标注位置。")
 
-        machine = _load_matching_machine(updated_design)
-        try:
-            finished, pre_grinding, profile, input_rule = _build_profile_for_design(
-                updated_design,
-                machine,
-            )
-        except (TypeError, ValueError) as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-
-        task_dir = record.task_dir.resolve()
-        with TemporaryDirectory(prefix="cad-layout-stage-") as temp_dir:
-            stage_root = Path(temp_dir)
-            if machine.guide_sections == 2:
-                staged = _stage_dual_guide_layout_update(
-                    stage_root=stage_root,
-                    task_dir=task_dir,
-                    design=updated_design,
-                    machine=machine,
-                    profile=profile,
-                    pre_grinding=pre_grinding,
-                    input_rule=input_rule,
-                    normalized_offsets=normalized_offsets,
-                )
+            normalized_offsets = normalize_dimension_offsets(request.dimension_offsets)
+            design_payload = dict(record.design)
+            if normalized_offsets:
+                design_payload["dimension_offsets"] = normalized_offsets
             else:
-                staged = _stage_single_guide_layout_update(
-                    stage_root=stage_root,
-                    task_dir=task_dir,
-                    design=updated_design,
-                    machine=machine,
-                    finished=finished,
-                    profile=profile,
-                    input_rule=input_rule,
-                    normalized_offsets=normalized_offsets,
+                design_payload.pop("dimension_offsets", None)
+            try:
+                updated_design = DesignInput(**design_payload)
+            except Exception as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"任务输入快照无效，无法更新标注位置：{error}",
+                ) from error
+
+            machine = _load_matching_machine(updated_design)
+            try:
+                finished, pre_grinding, profile, input_rule = _build_profile_for_design(
+                    updated_design,
+                    machine,
+                )
+            except (TypeError, ValueError) as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+
+            task_dir = record.task_dir.resolve()
+            with TemporaryDirectory(
+                prefix="cad-layout-stage-",
+                ignore_cleanup_errors=True,
+            ) as temp_dir:
+                stage_root = Path(temp_dir)
+                if machine.guide_sections == 2:
+                    staged = _stage_dual_guide_layout_update(
+                        stage_root=stage_root,
+                        task_dir=task_dir,
+                        design=updated_design,
+                        machine=machine,
+                        profile=profile,
+                        pre_grinding=pre_grinding,
+                        input_rule=input_rule,
+                        normalized_offsets=normalized_offsets,
+                    )
+                else:
+                    staged = _stage_single_guide_layout_update(
+                        stage_root=stage_root,
+                        task_dir=task_dir,
+                        design=updated_design,
+                        machine=machine,
+                        finished=finished,
+                        profile=profile,
+                        input_rule=input_rule,
+                        normalized_offsets=normalized_offsets,
+                    )
+
+                report = staged["report"]
+                if not bool(report.get("release_allowed")):
+                    detail = _format_validation_failure_message(
+                        report,
+                        "标注位置校验未通过，原正式图纸保持不变。",
+                    )
+                    raise HTTPException(status_code=422, detail=detail)
+
+                _add_autocad_2007_dwg_export(report)
+                staged_release_dxf: Path = staged["staged_release_dxf"]
+                staged_release_dwg: Path | None = None
+                raw_staged_dwg = report.get("paths", {}).get("release_dwg")
+                if raw_staged_dwg:
+                    candidate_dwg = Path(str(raw_staged_dwg))
+                    if candidate_dwg.is_file() and candidate_dwg.stat().st_size > 0:
+                        staged_release_dwg = candidate_dwg
+
+                audit_by_handle = _build_dimension_audit_by_handle(report, stage_root)
+                scene = scene_from_dxf(
+                    staged_release_dxf,
+                    machine,
+                    source="release_dxf",
+                    audit_by_handle=audit_by_handle,
                 )
 
-            report = staged["report"]
-            if not bool(report.get("release_allowed")):
-                detail = _format_validation_failure_message(
+                final_debug_dxf: Path = staged["final_debug_dxf"]
+                final_release_dxf: Path = staged["final_release_dxf"]
+                final_preview_png: Path = staged["final_preview_png"]
+                final_report_json: Path = staged["final_report_json"]
+                final_audit_json: Path = staged["final_audit_json"]
+                final_release_dwg: Path | None = (
+                    final_release_dxf.with_suffix(".dwg")
+                    if staged_release_dwg is not None
+                    else None
+                )
+
+                _rewrite_layout_report_paths(
                     report,
-                    "标注位置校验未通过，原正式图纸保持不变。",
+                    debug_dxf=final_debug_dxf,
+                    release_dxf=final_release_dxf,
+                    release_dwg=final_release_dwg,
+                    preview_png=final_preview_png,
                 )
-                raise HTTPException(status_code=422, detail=detail)
+                audit_payload = staged["dimension_audit"]
+                if isinstance(audit_payload, dict):
+                    audit_payload = {**audit_payload, "dxf_path": str(final_release_dxf)}
 
-            _add_autocad_2007_dwg_export(report)
-            staged_release_dxf: Path = staged["staged_release_dxf"]
-            staged_release_dwg: Path | None = None
-            raw_staged_dwg = report.get("paths", {}).get("release_dwg")
-            if raw_staged_dwg:
-                candidate_dwg = Path(str(raw_staged_dwg))
-                if candidate_dwg.is_file() and candidate_dwg.stat().st_size > 0:
-                    staged_release_dwg = candidate_dwg
-
-            audit_by_handle = _build_dimension_audit_by_handle(report, stage_root)
-            scene = scene_from_dxf(
-                staged_release_dxf,
-                machine,
-                source="release_dxf",
-                audit_by_handle=audit_by_handle,
-            )
-
-            final_debug_dxf: Path = staged["final_debug_dxf"]
-            final_release_dxf: Path = staged["final_release_dxf"]
-            final_preview_png: Path = staged["final_preview_png"]
-            final_report_json: Path = staged["final_report_json"]
-            final_audit_json: Path = staged["final_audit_json"]
-            final_release_dwg: Path | None = (
-                final_release_dxf.with_suffix(".dwg")
-                if staged_release_dwg is not None
-                else None
-            )
-
-            _rewrite_layout_report_paths(
-                report,
-                debug_dxf=final_debug_dxf,
-                release_dxf=final_release_dxf,
-                release_dwg=final_release_dwg,
-                preview_png=final_preview_png,
-            )
-            audit_payload = staged["dimension_audit"]
-            if isinstance(audit_payload, dict):
-                audit_payload = {**audit_payload, "dxf_path": str(final_release_dxf)}
-
-            # Atomically promote verified formal artifacts into task_dir.
-            _atomic_copy_file(staged["staged_debug_dxf"], final_debug_dxf)
-            _atomic_copy_file(staged_release_dxf, final_release_dxf)
-            if staged_release_dwg is not None and final_release_dwg is not None:
-                _atomic_copy_file(staged_release_dwg, final_release_dwg)
-            _atomic_copy_file(staged["staged_preview_png"], final_preview_png)
-            atomic_write_text(
-                final_audit_json,
-                json.dumps(audit_payload, ensure_ascii=False, indent=2) + "\n",
-            )
-            atomic_write_text(
-                final_report_json,
-                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-            )
-
-            keep_paths = {
-                path.resolve()
-                for path in (
-                    final_debug_dxf,
-                    final_release_dxf,
-                    final_preview_png,
-                    final_report_json,
-                    final_audit_json,
-                    *( [final_release_dwg] if final_release_dwg is not None else [] ),
+                # Promote lock-prone formal DWG FIRST and roll back cleanly if any file is locked,
+                # so task_dir never splits into new DXF + old DWG.
+                operations: list[tuple[str, Path, Any]] = []
+                if staged_release_dwg is not None and final_release_dwg is not None:
+                    operations.append(("dwg", final_release_dwg, staged_release_dwg))
+                operations.extend(
+                    [
+                        ("file", final_release_dxf, staged_release_dxf),
+                        ("file", final_debug_dxf, staged["staged_debug_dxf"]),
+                        ("file", final_preview_png, staged["staged_preview_png"]),
+                        (
+                            "text",
+                            final_audit_json,
+                            json.dumps(audit_payload, ensure_ascii=False, indent=2) + "\n",
+                        ),
+                        (
+                            "text",
+                            final_report_json,
+                            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                        ),
+                        (
+                            "text",
+                            task_dir / "input.json",
+                            json.dumps(
+                                _serialize_design_input(updated_design),
+                                ensure_ascii=False,
+                                indent=2,
+                            ),
+                        ),
+                    ]
                 )
-            }
-            _remove_stale_task_artifacts(task_dir / "artifacts", keep_paths)
+                _promote_layout_artifacts_transactionally(
+                    stage_root=stage_root,
+                    operations=operations,
+                )
 
-        atomic_write_text(
-            task_dir / "input.json",
-            json.dumps(_serialize_design_input(updated_design), ensure_ascii=False, indent=2),
-        )
-        repository.finish(task_dir, status="passed")
+                keep_paths = {
+                    path.resolve()
+                    for path in (
+                        final_debug_dxf,
+                        final_release_dxf,
+                        final_preview_png,
+                        final_report_json,
+                        final_audit_json,
+                        *([final_release_dwg] if final_release_dwg is not None else []),
+                    )
+                }
+                _remove_stale_task_artifacts(task_dir / "artifacts", keep_paths)
 
-        if get_storage_mode() == "compact":
-            compact_task_artifacts(task_dir)
+                repository.finish(task_dir, status="passed")
 
-        files = _task_file_payload(
-            task_id,
-            task_dir,
-            report,
-            user=user,
-            allow_release=True,
-        )
-        preview = _task_preview_payload(task_id, task_dir, report)
-        audit_summary = _build_audit_summary(report)
-        storage_compacted = _is_storage_compacted(True, files)
+                if get_storage_mode() == "compact":
+                    compact_task_artifacts(task_dir)
 
-        existing_progress = read_progress(task_dir)
-        if isinstance(existing_progress, dict):
-            prev_result = (
-                dict(existing_progress["result"])
-                if isinstance(existing_progress.get("result"), dict)
-                else {}
-            )
-            updated_result = {
-                **prev_result,
-                "task_id": task_id,
-                "ok": True,
-                "release_allowed": True,
-                "stderr": "",
-                "report": report,
-                "audit_summary": audit_summary,
-                "dwg_export": report.get("dwg_export"),
-                "preview": preview,
-                "files": files,
-                "storage_compacted": storage_compacted,
-                "dimension_offsets": normalized_offsets,
-            }
-            _persist_progress_result(task_dir, updated_result, scene=scene)
+                files = _task_file_payload(
+                    task_id,
+                    task_dir,
+                    report,
+                    user=user,
+                    allow_release=True,
+                )
+                preview = _task_preview_payload(task_id, task_dir, report)
+                audit_summary = _build_audit_summary(report)
+                storage_compacted = _is_storage_compacted(True, files)
 
-        return {
-            "ok": True,
-            "release_allowed": True,
-            "task_id": task_id,
-            "scene": scene,
-            "files": files,
-            "preview": preview,
-            "report": report,
-            "audit_summary": audit_summary,
-            "dwg_export": report.get("dwg_export"),
-            "storage_compacted": storage_compacted,
-            "dimension_offsets": normalized_offsets,
-        }
+                existing_progress = read_progress(task_dir)
+                if isinstance(existing_progress, dict):
+                    prev_result = (
+                        dict(existing_progress["result"])
+                        if isinstance(existing_progress.get("result"), dict)
+                        else {}
+                    )
+                    updated_result = {
+                        **prev_result,
+                        "task_id": task_id,
+                        "ok": True,
+                        "release_allowed": True,
+                        "stderr": "",
+                        "report": report,
+                        "audit_summary": audit_summary,
+                        "dwg_export": report.get("dwg_export"),
+                        "preview": preview,
+                        "files": files,
+                        "storage_compacted": storage_compacted,
+                        "dimension_offsets": normalized_offsets,
+                    }
+                    _persist_progress_result(task_dir, updated_result, scene=scene)
+
+                return {
+                    "ok": True,
+                    "release_allowed": True,
+                    "task_id": task_id,
+                    "scene": scene,
+                    "files": files,
+                    "preview": preview,
+                    "report": report,
+                    "audit_summary": audit_summary,
+                    "dwg_export": report.get("dwg_export"),
+                    "storage_compacted": storage_compacted,
+                    "dimension_offsets": normalized_offsets,
+                }
+        finally:
+            with _JOBS_LOCK:
+                _ACTIVE_LAYOUT_UPDATES.discard(key)
 
 
 def _stage_single_guide_layout_update(
@@ -1642,7 +1819,7 @@ def _stage_single_guide_layout_update(
         )
         raise HTTPException(status_code=422, detail=detail)
 
-    staged_candidate_dxf.replace(staged_release_dxf)
+    replace_with_retry(staged_candidate_dxf, staged_release_dxf)
     report["paths"]["release_inspection_dxf"] = str(staged_release_dxf)
     if isinstance(report.get("inspection"), dict):
         report["inspection"]["dxf_path"] = str(staged_release_dxf)
@@ -2158,7 +2335,11 @@ def _initialize_task(
     output_root.mkdir(parents=True, exist_ok=True)
     retention_days = _task_retention_days()
     if retention_days > 0:
-        WebTaskRepository(output_root).delete_expired(retention_days)
+        deleted_ids = WebTaskRepository(output_root).delete_expired(
+            retention_days,
+            exclude_task_ids=_active_task_ids_for_root(output_root),
+        )
+        _prune_task_locks(output_root, deleted_ids)
     task_id = uuid4().hex[:12]
     task_dir = output_root / task_id
     task_dir.mkdir(parents=True, exist_ok=False)

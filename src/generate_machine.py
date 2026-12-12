@@ -8,6 +8,7 @@ import re
 
 import ezdxf
 
+from desktop.runtime_paths import atomic_write_text, replace_with_retry
 from .block_geometry import BlockGuideSection, build_block_guide_section
 from .dxf_writer import build_dxf_document, write_dxf
 from .generation_progress import emit, geometry_ready
@@ -191,13 +192,13 @@ def main() -> int:
     )
     if report["release_allowed"]:
         emit("promotion")
-        release_candidate_dxf.replace(release_dxf)
+        replace_with_retry(release_candidate_dxf, release_dxf)
         report["paths"]["release_inspection_dxf"] = str(release_dxf)
         if isinstance(report.get("inspection"), dict):
             report["inspection"]["dxf_path"] = str(release_dxf)
-        report_json.write_text(
+        atomic_write_text(
+            report_json,
             json.dumps(report, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
     else:
         release_candidate_dxf.unlink(missing_ok=True)
@@ -277,7 +278,7 @@ def write_machine_report(
         },
     }
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(report_path, json.dumps(payload, ensure_ascii=False, indent=2))
     return report_path
 
 

@@ -63,18 +63,30 @@ def test_explicit_input_cannot_override_required_output_name() -> None:
 
 
 def test_output_stem_reserves_bytes_for_dimension_audit_suffix() -> None:
-    from src.output_naming import _MAX_ARTIFACT_SUFFIX_BYTES, _MAX_FILENAME_BYTES
+    from src.output_naming import (
+        _MAX_ARTIFACT_SUFFIX_BYTES,
+        _MAX_FILENAME_BYTES,
+        _MAX_FILENAME_CHARS,
+    )
 
     audit_suffix = "_dimension_definition_point_audit.json"
     assert _MAX_ARTIFACT_SUFFIX_BYTES == len(audit_suffix.encode("utf-8"))
-    assert _MAX_FILENAME_BYTES + _MAX_ARTIFACT_SUFFIX_BYTES <= 255
+    # Leave safe headroom below POSIX 255B limit and Windows MAX_PATH (260).
+    assert _MAX_FILENAME_BYTES + _MAX_ARTIFACT_SUFFIX_BYTES <= 220
+    assert _MAX_FILENAME_CHARS + len(audit_suffix) <= 145
 
-    # Construct a stem of 218 UTF-8 bytes (previously allowed by 220, which exceeded 255 with audit suffix).
+    # Exceeding character budget (ASCII) is rejected.
     base_stem = build_machine_output_stem("8.85*20*2", 8.89, 2.07, "M")
-    padding_needed = 218 - len(base_stem.encode("utf-8"))
+    char_overflow = _MAX_FILENAME_CHARS + 1 - len(base_stem)
     with pytest.raises(ValueError, match="输出文件名过长"):
-        build_machine_output_stem("8.85*20*2" + "1" * padding_needed, 8.89, 2.07, "M")
+        build_machine_output_stem("8.85*20*2" + "1" * char_overflow, 8.89, 2.07, "M")
 
-    max_ok_padding = 217 - len(base_stem.encode("utf-8"))
-    ok_stem = build_machine_output_stem("8.85*20*2" + "1" * max_ok_padding, 8.89, 2.07, "M")
+    # Exceeding UTF-8 byte budget (multibyte CJK) is rejected even when under char limit.
+    cjk_overflow = (_MAX_FILENAME_BYTES - len(base_stem.encode("utf-8"))) // 3 + 1
+    with pytest.raises(ValueError, match="输出文件名过长"):
+        build_machine_output_stem("8.85*20*2" + "规" * cjk_overflow, 8.89, 2.07, "M")
+
+    max_ok_chars = _MAX_FILENAME_CHARS - len(base_stem)
+    ok_stem = build_machine_output_stem("8.85*20*2" + "1" * max_ok_chars, 8.89, 2.07, "M")
     assert len((ok_stem + audit_suffix).encode("utf-8")) <= 255
+    assert len(ok_stem) == _MAX_FILENAME_CHARS
