@@ -17,6 +17,27 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Exclude build and test directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:TEMP,
+            "C:\Users\runneradmin\.cargo",
+            (Join-Path $env:USERPROFILE ".cargo"),
+            (Join-Path $env:USERPROFILE ".rustup"),
+            (Join-Path $env:LOCALAPPDATA "pyinstaller")
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+              Write-Host "Excluded from Windows Defender: $path"
+            } catch {
+              Write-Host "Skipping Defender exclusion for ${path}: $($_.Exception.Message)"
+            }
+          }
+
       - name: Checkout selected commit
         uses: actions/checkout@v4
 
@@ -40,18 +61,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: "src-tauri -> target"
+          shared-key: "tauri-windows-release"
 
       - name: Verify unified SemVer
         run: python scripts/check_versions.py
 
       - name: Install Python dependencies
-        run: python -m pip install -r requirements-packaging.txt
+        run: python -m pip install -r requirements-packaging.txt "pytest-xdist>=3.6"
 
       - name: Run full Python tests
+        shell: pwsh
         env:
           MPLCONFIGDIR: ${{ runner.temp }}\matplotlib
-        run: python -m pytest
+        run: |
+          python -c "import matplotlib.font_manager"
+          python -m pytest -n auto --dist worksteal
 
       - name: Run all seven machine regressions
         shell: pwsh

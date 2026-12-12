@@ -156,6 +156,40 @@ def test_release_waits_for_parallel_verification_and_signed_build() -> None:
     assert publish_steps[-1]["with"]["draft"] is True
 
 
+def test_windows_workflows_use_parallel_ci_and_shared_caches() -> None:
+    import yaml
+
+    release_path = ROOT / ".github" / "workflows" / "release-windows.yml"
+    validate_path = ROOT / ".github" / "workflows" / "validate-windows-desktop.yml"
+    release_text = release_path.read_text(encoding="utf-8")
+    validate_text = validate_path.read_text(encoding="utf-8")
+    release_yaml = yaml.safe_load(release_text)
+    validate_yaml = yaml.safe_load(validate_text)
+
+    for text in (release_text, validate_text):
+        assert "pytest-xdist" in text
+        assert "python -m pytest -n auto --dist worksteal" in text
+        assert 'shared-key: "tauri-windows-release"' in text
+        assert "Add-MpPreference -ExclusionPath" in text
+
+    build_steps = release_yaml["jobs"]["build"]["steps"]
+    rust_cache_step = next(step for step in build_steps if step.get("uses") == "Swatinem/rust-cache@v2")
+    assert rust_cache_step["with"]["shared-key"] == "tauri-windows-release"
+    assert rust_cache_step["with"]["workspaces"] == "src-tauri -> target"
+    rsign_cache_step = next(step for step in build_steps if step.get("id") == "cache-rsign2")
+    assert rsign_cache_step["uses"] == "actions/cache@v4"
+    assert "rsign2" in rsign_cache_step["with"]["key"]
+
+    validate_steps = validate_yaml["jobs"]["validate"]["steps"]
+    validate_rust_cache = next(step for step in validate_steps if step.get("uses") == "Swatinem/rust-cache@v2")
+    assert validate_rust_cache["with"]["shared-key"] == "tauri-windows-release"
+    assert validate_rust_cache["with"]["workspaces"] == "src-tauri -> target"
+
+    # Keep pytest-xdist out of runtime requirements.txt so sidecar size stays lean.
+    req_text = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "pytest-xdist" not in req_text
+
+
 def test_cos_workflow_is_recovery_only_and_local_publisher_is_primary() -> None:
     workflow = (
         ROOT / ".github" / "workflows" / "publish-cos-mirror.yml"

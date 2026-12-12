@@ -377,10 +377,17 @@ published.
 ## Versioning and publishing
 
 From v1.2.7, the Windows release workflow runs full verification and signed
-installer construction in parallel. The publish job requires both jobs to
-succeed, rechecks transferred SHA-256 checksums, then creates the draft Release.
-Full Python tests, seven-machine regressions, frontend tests/audit, packaged
-engine smoke tests, updater signature verification and provenance remain gates.
+installer construction in parallel. From v1.3.2, the Windows workflows also run
+`pytest` in parallel via `pytest-xdist` (`-n auto --dist worksteal`), execute
+all seven machine regressions concurrently in `scripts/run_regression_tests.py`
+(with `--jobs 1` available for sequential debugging), share Cargo build caches
+via `Swatinem/rust-cache@v2` (`shared-key: "tauri-windows-release"`), cache the
+pinned `rsign2` verifier binary, and add ephemeral runner Windows Defender
+exclusions for workspace, Cargo, and temp directories. The publish job requires
+both jobs to succeed, rechecks transferred SHA-256 checksums, then creates the
+draft Release. Full Python tests, seven-machine regressions, frontend
+tests/audit, packaged engine smoke tests, updater signature verification and
+provenance remain gates.
 
 Versions must agree in `frontend/package.json`, `src-tauri/tauri.conf.json`,
 `src-tauri/Cargo.toml`, and `desktop/version.py`:

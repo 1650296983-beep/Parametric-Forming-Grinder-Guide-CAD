@@ -24,6 +24,26 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Exclude build and test directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:TEMP,
+            "C:\Users\runneradmin\.cargo",
+            (Join-Path $env:USERPROFILE ".cargo"),
+            (Join-Path $env:LOCALAPPDATA "pyinstaller")
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+              Write-Host "Excluded from Windows Defender: $path"
+            } catch {
+              Write-Host "Skipping Defender exclusion for ${path}: $($_.Exception.Message)"
+            }
+          }
+
       - name: Checkout exact release tag
         uses: actions/checkout@v4
         with:
@@ -55,14 +75,18 @@ jobs:
         run: python scripts/check_versions.py --tag $env:RELEASE_TAG
 
       - name: Install Python dependencies
-        run: python -m pip install -r requirements-packaging.txt
+        run: python -m pip install -r requirements-packaging.txt "pytest-xdist>=3.6"
 
       - name: Run full Python tests
+        shell: pwsh
         env:
           MPLCONFIGDIR: ${{ runner.temp }}\matplotlib
-        run: python -m pytest
+        run: |
+          python -c "import matplotlib.font_manager"
+          python -m pytest -n auto --dist worksteal
 
       - name: Run all seven machine regressions
+        shell: pwsh
         env:
           MPLCONFIGDIR: ${{ runner.temp }}\matplotlib
         run: |
@@ -90,6 +114,28 @@ jobs:
       WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
       WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
     steps:
+      - name: Exclude build and test directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            $env:TEMP,
+            "C:\Users\runneradmin\.cargo",
+            (Join-Path $env:USERPROFILE ".cargo"),
+            (Join-Path $env:USERPROFILE ".rustup"),
+            (Join-Path $env:USERPROFILE ".rsign2-0.6.6"),
+            (Join-Path $env:LOCALAPPDATA "pyinstaller")
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try {
+              Add-MpPreference -ExclusionPath $path -ErrorAction Stop
+              Write-Host "Excluded from Windows Defender: $path"
+            } catch {
+              Write-Host "Skipping Defender exclusion for ${path}: $($_.Exception.Message)"
+            }
+          }
+
       - name: Checkout exact release tag
         uses: actions/checkout@v4
         with:
@@ -123,7 +169,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
+          workspaces: "src-tauri -> target"
+          shared-key: "tauri-windows-release"
+
+      - name: Cache rsign2 verifier binary
+        id: cache-rsign2
+        uses: actions/cache@v4
+        with:
+          path: ~/.rsign2-0.6.6
+          key: ${{ runner.os }}-rsign2-0.6.6-v1
 
       - name: Require real updater signing secrets
         shell: pwsh
@@ -194,7 +248,17 @@ jobs:
       - name: Independently verify updater signature
         shell: pwsh
         run: |
-          cargo install rsign2 --version 0.6.6 --locked
+          $rsignRoot = Join-Path $env:USERPROFILE ".rsign2-0.6.6"
+          $rsignBinDir = Join-Path $rsignRoot "bin"
+          $rsignExe = Join-Path $rsignBinDir "rsign.exe"
+          if (-not (Test-Path $rsignExe)) {
+            New-Item -ItemType Directory -Force -Path $rsignRoot | Out-Null
+            cargo install rsign2 --version 0.6.6 --locked --root $rsignRoot
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install rsign2." }
+          }
+          $env:PATH = "$rsignBinDir;$env:PATH"
+          rsign --version
+          if ($LASTEXITCODE -ne 0) { throw "Cached rsign binary is not executable." }
           $installer = Get-ChildItem src-tauri/target/release/bundle/nsis/*-setup.exe | Select-Object -First 1
           if (-not $installer) { throw "NSIS setup.exe was not generated." }
           $signature = "$($installer.FullName).sig"

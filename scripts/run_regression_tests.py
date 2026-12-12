@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import copy
 from collections import Counter
 from dataclasses import replace
@@ -9,6 +10,7 @@ from datetime import date
 import getpass
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -78,11 +80,37 @@ def write_regression_preview(
     write_block_png_preview(profile, machine, preview_path)
 
 
+def resolve_worker_count(case_count: int, jobs: int | None) -> int:
+    if case_count <= 1:
+        return 1
+    if jobs is not None:
+        return max(1, min(case_count, jobs))
+    return max(1, min(case_count, os.cpu_count() or 1))
+
+
+def _warm_matplotlib_font_cache() -> None:
+    import matplotlib.font_manager  # noqa: F401
+
+
+def _run_and_compare_case(case_dir: Path) -> dict[str, Any]:
+    result = run_case(case_dir)
+    compare = compare_case(case_dir)
+    result["status"] = "PASS" if compare["ok"] and result["generation_ok"] else "FAIL"
+    result["differences"] = compare["differences"] + result.get("generation_errors", [])
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run machine CAD regression tests.")
     parser.add_argument("--root", type=Path, default=REGRESSION_ROOT)
     parser.add_argument("--machine", help="Run one machine only.")
     parser.add_argument("--case", help="Run one case directory name, for example case_001.")
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=None,
+        help="Parallel worker processes for regression cases (defaults to min(cases, cpu_count); pass 1 for sequential).",
+    )
     parser.add_argument("--update-baseline", action="store_true", help="Replace expected_* files with actual_* files.")
     parser.add_argument("--change-reason", default="", help="Required with --update-baseline.")
     parser.add_argument("--approved-by", default=getpass.getuser())
@@ -95,6 +123,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be >= 1.")
+
     if args.update_baseline:
         if not args.machine:
             parser.error("--update-baseline requires --machine <machine_id>.")
@@ -104,29 +135,37 @@ def main() -> int:
     cases = discover_cases(args.root, machine=args.machine, case_name=args.case)
     summary = {"total_cases": len(cases), "passed": 0, "failed": 0, "cases": []}
 
-    for case_dir in cases:
-        result = run_case(case_dir)
-        if args.update_baseline and result["machine_id"] == args.machine:
-            update_result = update_baseline(
-                case_dir,
-                result,
-                change_reason=args.change_reason,
-                approved_by=args.approved_by,
-                approved_date=args.approved_date,
-                template_version=args.template_version,
-                approve_high_risk=args.approve_high_risk,
-            )
-            result["baseline_update"] = update_result
-            result["status"] = "PASS" if update_result["updated"] else "FAIL"
-            result["differences"] = [] if update_result["updated"] else update_result["blocking_reasons"]
-        elif args.update_baseline and result["machine_id"] != args.machine:
-            result["status"] = "SKIP"
-            result["differences"] = [f"Skipped by --machine {args.machine}."]
+    if args.update_baseline:
+        results: list[dict[str, Any]] = []
+        for case_dir in cases:
+            result = run_case(case_dir)
+            if result["machine_id"] == args.machine:
+                update_result = update_baseline(
+                    case_dir,
+                    result,
+                    change_reason=args.change_reason,
+                    approved_by=args.approved_by,
+                    approved_date=args.approved_date,
+                    template_version=args.template_version,
+                    approve_high_risk=args.approve_high_risk,
+                )
+                result["baseline_update"] = update_result
+                result["status"] = "PASS" if update_result["updated"] else "FAIL"
+                result["differences"] = [] if update_result["updated"] else update_result["blocking_reasons"]
+            else:
+                result["status"] = "SKIP"
+                result["differences"] = [f"Skipped by --machine {args.machine}."]
+            results.append(result)
+    else:
+        worker_count = resolve_worker_count(len(cases), args.jobs)
+        if worker_count > 1:
+            _warm_matplotlib_font_cache()
+            with ProcessPoolExecutor(max_workers=worker_count) as executor:
+                results = list(executor.map(_run_and_compare_case, cases))
         else:
-            compare = compare_case(case_dir)
-            result["status"] = "PASS" if compare["ok"] and result["generation_ok"] else "FAIL"
-            result["differences"] = compare["differences"] + result.get("generation_errors", [])
+            results = [_run_and_compare_case(case_dir) for case_dir in cases]
 
+    for result in results:
         if result["status"] == "PASS":
             summary["passed"] += 1
         elif result["status"] == "FAIL":

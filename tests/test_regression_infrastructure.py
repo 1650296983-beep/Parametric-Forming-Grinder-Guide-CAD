@@ -161,3 +161,47 @@ def test_clean_checkout_runs_independent_regression_entrypoint():
     script = (REPO_ROOT / "scripts" / "verify_clean_checkout.sh").read_text(encoding="utf-8")
 
     assert ".venv/bin/python scripts/run_regression_tests.py" in script
+
+
+def test_regression_runner_worker_resolution_and_parallel_determinism(tmp_path):
+    import subprocess
+    import sys
+
+    regression = _load_regression_script()
+    assert regression.resolve_worker_count(0, None) == 1
+    assert regression.resolve_worker_count(1, None) == 1
+    assert regression.resolve_worker_count(7, 1) == 1
+    assert regression.resolve_worker_count(7, 3) == 3
+    assert regression.resolve_worker_count(2, 8) == 2
+
+    root = tmp_path / "regression"
+    for machine_id in ("bed_618", "triple_single_up_up"):
+        shutil.copytree(
+            REPO_ROOT / "tests" / "regression" / machine_id / "case_001",
+            root / machine_id / "case_001",
+        )
+
+    seq_proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--root", str(root), "--jobs", "1"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert seq_proc.returncode == 0, seq_proc.stderr or seq_proc.stdout
+    seq_summary = json.loads((root / "regression_summary.json").read_text(encoding="utf-8"))
+
+    par_proc = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "--root", str(root), "--jobs", "2"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert par_proc.returncode == 0, par_proc.stderr or par_proc.stdout
+    par_summary = json.loads((root / "regression_summary.json").read_text(encoding="utf-8"))
+
+    assert seq_summary["total_cases"] == 2
+    assert seq_summary["passed"] == 2
+    assert seq_summary["failed"] == 0
+    assert par_summary == seq_summary
