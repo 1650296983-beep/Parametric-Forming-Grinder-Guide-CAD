@@ -17,12 +17,23 @@ from .dimension_writer import (
     DIMENSION_LAYER,
     TEMPLATE_DIMENSION_STYLE,
     TEMPLATE_DIMENSION_TEXT_HEIGHT,
+    TEXT_NOTE_LAYER,
     add_linear_dimension_with_text,
     apply_linear_outside_extension,
     render_linear_dimension,
     sync_aligned_radius_block,
 )
-from .dimension_roles import SECTION_CENTER_OPENING, SECTION_R_FORM, set_dimension_role
+from .dimension_roles import (
+    SECTION_CENTER_OPENING,
+    SECTION_DIMENSION_ROLES,
+    SECTION_GUIDE_THICKNESS,
+    SECTION_R_FORM,
+    SECTION_RELIEF_RADIUS,
+    SECTION_SLOT_WIDTH,
+    WHEEL_RADIUS,
+    get_dimension_role,
+    set_dimension_role,
+)
 from .dimension_layout import (
     apply_custom_dimension_offsets,
     place_center_opening_dimensions_outside,
@@ -83,7 +94,10 @@ from .dual_guide_release_audit import (
     build_release_line_type_audit_from_doc,
     write_dimension_definition_point_audit,
 )
-from .validation_report import validation_failure_message
+from .validation_report import (
+    _dual_spec_validation_payload,
+    validation_failure_message,
+)
 from .side_view_writer import (
     SIDE_CAVITY_LAYER,
     SIDE_CENTER_LAYER,
@@ -96,6 +110,28 @@ from .spec_parser import BlockSpec, FinishedSpec
 
 PRODUCT_REFERENCE_LAYER = "PRODUCT_REFERENCE"
 SIDE_DEBUG_LAYER = "SIDE_DEBUG"
+DUAL_RELEASE_ALLOWED_LAYERS = frozenset(
+    {
+        "FIXED_TEMPLATE",
+        "PARAM_SLOT",
+        "SECTION_CENTER",
+        DIMENSION_LAYER,
+        TEXT_NOTE_LAYER,
+        SIDE_TEMPLATE_LAYER,
+        SIDE_DERIVED_RELEASE_LAYER,
+        SIDE_CAVITY_LAYER,
+        SIDE_DIMENSION_LAYER,
+        SIDE_CENTER_LAYER,
+    }
+)
+FORMULA_TEXT_NEEDLES = (
+    "+0.50=",
+    "+0.20=",
+    "12.0+0.50",
+    "27.0-12.0",
+    "formula",
+    "R_form =",
+)
 DualGuideProfile = Union[BlockGuideSection, TileSection]
 DualGuideParsedSpec = Union[BlockSpec, FinishedSpec]
 
@@ -265,6 +301,7 @@ class DualGuideTemplateEngine:
             profile,
             output_mode="release",
             dimension_offsets=dimension_offsets,
+            raise_on_release_failure=False,
         )
         release_doc.saveas(release_candidate_path)
         if preview_callback is not None:
@@ -287,15 +324,59 @@ class DualGuideTemplateEngine:
             profile,
             parsed_spec,
         )
+        doc_audit = self.audit_release_document(
+            release_doc,
+            profile,
+            input_rule=input_rule_payload,
+            dimension_audit=dimension_audit,
+        )
+        release_result["cavity_projection_audit"] = doc_audit["cavity_projection_audit"]
+        release_result["dxf_audit"] = doc_audit["dxf_audit"]
+        release_result["release_layers_audit"] = doc_audit["release_layers_audit"]
+        release_result["formula_text_audit"] = doc_audit["formula_text_audit"]
+        release_result["old_parametric_geometry_audit"] = doc_audit[
+            "old_parametric_geometry_audit"
+        ]
+        release_result["section_side_height_audit"] = doc_audit[
+            "section_side_height_audit"
+        ]
+        release_result["dual_spec_validation"] = doc_audit["dual_spec_validation"]
+        release_result["release_hides_unqualified_product_thickness"] = doc_audit[
+            "release_hides_unqualified_product_thickness"
+        ]
+        release_result["release_cleanup"]["no_unexplained_1p80_dimension"] = doc_audit[
+            "no_unexplained_1p80_dimension"
+        ]
         release_gate = (
             bool(input_rule_payload.get("input_rule_valid", True))
+            and doc_audit["release_allowed"]
             and line_type_audit["release_allowed"]
             and section_contour_audit["release_allowed"]
             and dimension_audit["release_allowed"]
             and release_result["release_side_dimensions_match_report"]
+            and all(
+                item["is_bound_to_wheel_crown"]
+                for item in release_result["side_view_dimension_audit"]
+            )
+            and bool(release_result["r80_radius_dimension_audit"])
+            and all(
+                item["is_bound_to_wheel_crown"]
+                for item in release_result["r80_radius_dimension_audit"]
+            )
+            and release_result["release_cleanup"].get("no_legacy_4p29_dimension", False)
+            and release_result["release_cleanup"].get(
+                "no_unexplained_1p80_dimension", False
+            )
             and self._lower_wheel_release_allowed(profile)
             and self._upper_wheel_release_allowed(profile)
             and release_result["wheel_notch_geometry_audit"]["release_allowed"]
+            and release_result["parametric_duplicate_audit"]["release_allowed"]
+            and release_result["dimension_precision_audit"]["release_allowed"]
+            and release_result["dimension_arrow_audit"]["release_allowed"]
+            and all(
+                item["release_allowed"]
+                for item in release_result["outer_relief_arc_audit"]
+            )
             and release_result["main_arc_sweeps_audit"]["release_allowed"]
             and release_result["synchronized"]
         )
@@ -304,6 +385,7 @@ class DualGuideTemplateEngine:
             release_candidate_path.replace(release_path)
         else:
             release_candidate_path.unlink(missing_ok=True)
+            release_path.unlink(missing_ok=True)
         report = self._build_report(
             profile,
             parsed_spec,
@@ -362,6 +444,8 @@ class DualGuideTemplateEngine:
         profile: DualGuideProfile,
         output_mode: str,
         dimension_offsets: Any = None,
+        *,
+        raise_on_release_failure: bool = True,
     ) -> tuple[Any, dict[str, Any]]:
         profile = self._with_machine_center_opening(profile)
         if output_mode not in {"debug", "release"}:
@@ -381,14 +465,19 @@ class DualGuideTemplateEngine:
         self._classify_existing_entities(modelspace)
 
         section_results = []
+        protected_section_dimensions: set[Any] = set()
         for section in (template.guide_section_1, template.guide_section_2):
             section_results.append(self._rebuild_section(doc, modelspace, profile, section, output_mode))
             self._update_side_view(modelspace, profile, section)
-            self._update_section_dimensions(doc, modelspace, profile, section, section_results[-1]["geometry"])
+            protected_section_dimensions.update(
+                self._update_section_dimensions(doc, modelspace, profile, section, section_results[-1]["geometry"])
+            )
         for section_result in section_results:
             geometry = section_result["geometry"]
             if not _has_bound_slot_width_dimension(modelspace, geometry):
-                _add_slot_width_dimension(modelspace, profile, geometry)
+                added_slot = _add_slot_width_dimension(modelspace, profile, geometry)
+                if added_slot is not None:
+                    protected_section_dimensions.add(added_slot)
 
         self._update_assembly_side_view(modelspace, profile)
         cavity_projection_audit = self._rebuild_dual_cavity_projection_lines(
@@ -406,7 +495,13 @@ class DualGuideTemplateEngine:
         if self._uses_down_up_lower_wheel_rule:
             self._add_lower_cavity_notch_opening_dimension(modelspace, profile)
             self._add_guide_length_dimension(modelspace)
-        self._handle_product_reference_dimensions(doc, modelspace, profile, output_mode)
+        self._handle_product_reference_dimensions(
+            doc,
+            modelspace,
+            profile,
+            output_mode,
+            protected_dimensions=protected_section_dimensions,
+        )
         self._assert_synchronized(section_results, profile)
         cleanup_summary = {}
         if output_mode == "release":
@@ -454,7 +549,17 @@ class DualGuideTemplateEngine:
             expected_sections=self.machine.guide_sections,
         )
         dimension_arrow_audit = build_dimension_arrow_audit(doc)
-        if output_mode == "release" and not (
+        doc_audit = (
+            self.audit_release_document(doc, profile)
+            if output_mode == "release"
+            else None
+        )
+        if doc_audit is not None:
+            cavity_projection_audit = doc_audit["cavity_projection_audit"]
+            cleanup_summary["no_unexplained_1p80_dimension"] = doc_audit[
+                "no_unexplained_1p80_dimension"
+            ]
+        release_checks_passed = (
             all(item["is_bound_to_wheel_crown"] for item in side_view_dimension_audit)
             and bool(r80_radius_dimension_audit)
             and all(item["is_bound_to_wheel_crown"] for item in r80_radius_dimension_audit)
@@ -473,9 +578,11 @@ class DualGuideTemplateEngine:
             and dimension_arrow_audit["release_allowed"]
             and all(item["release_allowed"] for item in outer_relief_arc_audit)
             and main_arc_sweeps_audit["release_allowed"]
-        ):
+            and (doc_audit is None or doc_audit["release_allowed"])
+        )
+        if output_mode == "release" and raise_on_release_failure and not release_checks_passed:
             raise ValueError("Wheel side-view dimensions or notch safety checks failed; release not written.")
-        return doc, {
+        payload: dict[str, Any] = {
             "machine_template": _machine_template_payload(template),
             "section_results": section_results,
             "side_view_dimension_audit": side_view_dimension_audit,
@@ -492,6 +599,23 @@ class DualGuideTemplateEngine:
             "release_side_dimensions_match_report": release_side_dimensions_match_report,
             "synchronized": True,
         }
+        if doc_audit is not None:
+            payload.update(
+                {
+                    "dxf_audit": doc_audit["dxf_audit"],
+                    "release_layers_audit": doc_audit["release_layers_audit"],
+                    "formula_text_audit": doc_audit["formula_text_audit"],
+                    "old_parametric_geometry_audit": doc_audit[
+                        "old_parametric_geometry_audit"
+                    ],
+                    "section_side_height_audit": doc_audit["section_side_height_audit"],
+                    "dual_spec_validation": doc_audit["dual_spec_validation"],
+                    "release_hides_unqualified_product_thickness": doc_audit[
+                        "release_hides_unqualified_product_thickness"
+                    ],
+                }
+            )
+        return doc, payload
 
     def _with_machine_center_opening(self, profile: DualGuideProfile) -> DualGuideProfile:
         """Apply the machine's historical opening as a cap on the shared ratio."""
@@ -543,6 +667,21 @@ class DualGuideTemplateEngine:
             else:
                 entity.dxf.layer = "FIXED_TEMPLATE"
 
+    def _resolved_slot_base_height(self, profile: DualGuideProfile) -> float:
+        """Single source of truth for section and side-view slot_base_height."""
+        if self._uses_down_up_lower_wheel_rule:
+            return float(self.machine.section_slot_base_height)
+        fixed_top_gap = self.machine.side_layout.block_fixed_top_gap
+        if fixed_top_gap is None:
+            raise ValueError(
+                f"Machine '{self.machine.machine_id}' requires block_fixed_top_gap."
+            )
+        return (
+            float(profile.guide_spec.outer_height)
+            - float(fixed_top_gap)
+            - float(profile.guide_spec.guide_thickness)
+        )
+
     def _rebuild_section(
         self,
         doc: Any,
@@ -554,30 +693,52 @@ class DualGuideTemplateEngine:
         for entity in list(modelspace):
             if self._is_section_param_entity(entity, section.anchor):
                 modelspace.delete_entity(entity)
-        if self._uses_down_up_lower_wheel_rule:
-            slot_base_y = section.anchor.bottom + self.machine.section_slot_base_height
-        else:
-            slot_base_y = (
-                section.anchor.top
-                - self.machine.side_layout.block_fixed_top_gap
-                - profile.guide_spec.guide_thickness
+        slot_base_height = self._resolved_slot_base_height(profile)
+        slot_base_y = section.anchor.bottom + slot_base_height
+        section_anchor = TemplateAnchor(
+            left=section.anchor.left,
+            right=section.anchor.right,
+            bottom=section.anchor.bottom,
+            top=section.anchor.top,
+            slot_center_x=section.anchor.slot_center_x,
+            slot_base_height=slot_base_height,
+        )
+        profile_for_section = (
+            replace(
+                profile,
+                guide_spec=replace(
+                    profile.guide_spec,
+                    slot_base_height=slot_base_height,
+                ),
             )
-        if isinstance(profile, TileSection) and profile.process_type == "block_to_tile":
+            if abs(profile.guide_spec.slot_base_height - slot_base_height) > 1e-9
+            else profile
+        )
+        if isinstance(profile_for_section, TileSection) and profile_for_section.process_type == "block_to_tile":
             geometry = _add_block_to_tile_flat_arc_slot_entities(
                 modelspace,
-                profile,
-                section.anchor,
+                profile_for_section,
+                section_anchor,
             )
-        elif isinstance(profile, TileSection) and profile.process_type == "block_to_bread":
+        elif isinstance(profile_for_section, TileSection) and profile_for_section.process_type == "block_to_bread":
             geometry = _add_down_up_bread_slot_entities(
                 modelspace,
-                profile,
-                section.anchor,
+                profile_for_section,
+                section_anchor,
             )
-        elif isinstance(profile, TileSection):
-            geometry = _add_param_slot_entities(modelspace, profile, anchor=section.anchor)
+        elif isinstance(profile_for_section, TileSection):
+            geometry = _add_param_slot_entities(
+                modelspace,
+                profile_for_section,
+                anchor=section_anchor,
+            )
         else:
-            geometry = _add_block_slot_entities(modelspace, profile, section.anchor, slot_base_y)
+            geometry = _add_block_slot_entities(
+                modelspace,
+                profile_for_section,
+                section_anchor,
+                slot_base_y,
+            )
         _rebuild_section_top_boundary(modelspace, geometry)
         if output_mode == "debug":
             _add_debug_entities(modelspace, geometry)
@@ -612,7 +773,7 @@ class DualGuideTemplateEngine:
         profile: DualGuideProfile,
         section: GuideSectionInstance,
         geometry: Any,
-    ) -> None:
+    ) -> set[Any]:
         dimensions = [
             entity
             for entity in modelspace.query("DIMENSION")
@@ -622,11 +783,22 @@ class DualGuideTemplateEngine:
         thickness_dim = _find_block_thickness_dimension(dimensions, geometry)
         if thickness_dim is None:
             thickness_dim = _find_dual_guide_thickness_dimension(dimensions)
-        slot_base_dim = _find_dual_slot_base_dimension(dimensions, geometry)
+        slot_base_excluded = {
+            dim for dim in (slot_width_dim, thickness_dim) if dim is not None
+        }
+        slot_base_dim = _find_dual_slot_base_dimension(
+            dimensions,
+            geometry,
+            excluded=slot_base_excluded,
+        )
         opening_dim = _find_dual_opening_dimension(
             dimensions,
             geometry,
-            excluded={slot_width_dim} if slot_width_dim is not None else set(),
+            excluded={
+                dim
+                for dim in (slot_width_dim, thickness_dim, slot_base_dim)
+                if dim is not None
+            },
         )
         relief_size_dim = _find_dimension_by_text(dimensions, "4-<>")
         relief_radius_dim = _find_dimension_by_text(dimensions, "2-<>")
@@ -672,6 +844,7 @@ class DualGuideTemplateEngine:
                 )
             )
         ]
+        protected: set[Any] = set()
         if slot_width_dim is not None:
             slot_mid_y = (geometry.base_y + geometry.top_y) / 2.0
             defpoint_y_override = (
@@ -693,6 +866,9 @@ class DualGuideTemplateEngine:
                 profile,
                 geometry,
             )
+        if slot_width_dim is not None:
+            set_dimension_role(slot_width_dim, SECTION_SLOT_WIDTH)
+            protected.add(slot_width_dim)
         if thickness_dim is not None:
             point_1, point_2 = _guide_thickness_geometry_points(profile, geometry)
             _update_block_thickness_dimension(
@@ -709,7 +885,10 @@ class DualGuideTemplateEngine:
                 profile,
                 geometry,
             )
-        if slot_base_dim is not None:
+        if thickness_dim is not None:
+            set_dimension_role(thickness_dim, SECTION_GUIDE_THICKNESS)
+            protected.add(thickness_dim)
+        if slot_base_dim is not None and slot_base_dim not in protected:
             _clear_dimension_block_texts(doc, slot_base_dim)
             modelspace.delete_entity(slot_base_dim)
         if relief_size_dim is not None:
@@ -718,6 +897,8 @@ class DualGuideTemplateEngine:
                 relief_size_dim,
                 geometry,
             )
+            set_dimension_role(relief_size_dim, SECTION_RELIEF_RADIUS)
+            protected.add(relief_size_dim)
         if relief_radius_dim is not None:
             _clear_dimension_block_texts(doc, relief_radius_dim)
             modelspace.delete_entity(relief_radius_dim)
@@ -737,30 +918,37 @@ class DualGuideTemplateEngine:
                         geometry,
                         upper_arc=is_upper,
                     )
+                    protected.add(radius_dim)
                 else:
-                    _add_dual_section_r_form_dimension(
+                    added_r = _add_dual_section_r_form_dimension(
                         doc,
                         modelspace,
                         profile.forming_spec.R_form,
                         geometry,
                         upper_arc=is_upper,
                     )
+                    if added_r is not None:
+                        protected.add(added_r)
         if opening_dim is not None:
             _update_down_up_flat_arc_opening_dimension(
                 doc,
                 opening_dim,
                 geometry,
             )
+            protected.add(opening_dim)
         else:
-            _add_center_opening_dimension(
+            added_opening = _add_center_opening_dimension(
                 modelspace,
                 geometry,
             )
+            if added_opening is not None:
+                protected.add(added_opening)
         for dimension in [*stale_radius_dimensions, *stale_product_dimensions]:
-            if not hasattr(dimension, "dxf"):
+            if not hasattr(dimension, "dxf") or dimension in protected:
                 continue
             _clear_dimension_block_texts(doc, dimension)
             modelspace.delete_entity(dimension)
+        return protected
 
     def _is_stale_cross_section_radius_dimension(self, dimension: Any) -> bool:
         if not self._uses_down_up_lower_wheel_rule:
@@ -838,6 +1026,7 @@ class DualGuideTemplateEngine:
             profile.guide_spec.guide_thickness,
         )
         template = self.build_template()
+        slot_base_height = self._resolved_slot_base_height(profile)
         views = (
             (
                 template.guide_section_1.side_bounds,
@@ -855,16 +1044,9 @@ class DualGuideTemplateEngine:
                 self.machine.wheel_positions,
             ),
         )
-        audit = []
-        for bounds, center_x_values, wheel_positions in views:
-            x_min, x_max, bottom_y, top_y = bounds
-            base_y = (
-                bottom_y + self.machine.section_slot_base_height
-                if self._uses_down_up_lower_wheel_rule
-                else top_y
-                - self.machine.side_layout.block_fixed_top_gap
-                - profile.guide_spec.guide_thickness
-            )
+        for bounds, _center_x_values, _wheel_positions in views:
+            x_min, x_max, bottom_y, _top_y = bounds
+            base_y = bottom_y + slot_base_height
             _delete_side_cavity_lines_in_bounds(
                 modelspace,
                 bounds,
@@ -906,35 +1088,49 @@ class DualGuideTemplateEngine:
                             "linetype": "BYLAYER",
                         },
                     )
-            expected_levels = [
-                round(base_y + offset, 6)
-                for offset in projection.offsets
-            ]
-            observed_levels = sorted(
-                {
-                    round(float(entity.dxf.start.y), 6)
-                    for entity in modelspace.query("LINE")
-                    if entity.dxf.layer == SIDE_CAVITY_LAYER
-                    and abs(
-                        float(entity.dxf.start.y)
-                        - float(entity.dxf.end.y)
-                    )
-                    <= 0.001
-                    and x_min - 0.001
-                    <= (
-                        float(entity.dxf.start.x)
-                        + float(entity.dxf.end.x)
-                    )
-                    / 2.0
-                    <= x_max + 0.001
-                    and any(
-                        abs(
-                            float(entity.dxf.start.y) - expected_y
-                        )
-                        <= 0.001
-                        for expected_y in expected_levels
-                    )
-                }
+        return self._audit_dual_cavity_projection(modelspace, profile)
+
+    def _audit_dual_cavity_projection(
+        self,
+        modelspace: Any,
+        profile: DualGuideProfile,
+    ) -> list[dict[str, Any]]:
+        """Audit actual SIDE_CAVITY lines in every view without pre-filtering by expected_y."""
+        projection = derive_cavity_projection_profile(
+            profile,
+            profile.guide_spec.guide_thickness,
+        )
+        template = self.build_template()
+        slot_base_height = self._resolved_slot_base_height(profile)
+        views = (
+            template.guide_section_1.side_bounds,
+            template.guide_section_2.side_bounds,
+            template.assembly_side_bounds,
+        )
+        audit = []
+        for bounds in views:
+            x_min, x_max, bottom_y, top_y = bounds
+            base_y = bottom_y + slot_base_height
+            expected_levels = sorted(
+                round(base_y + offset, 6) for offset in projection.offsets
+            )
+            raw_observed = sorted(
+                float(entity.dxf.start.y)
+                for entity in modelspace.query("LINE")
+                if entity.dxf.layer == SIDE_CAVITY_LAYER
+                and abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) <= 0.001
+                and x_min - 0.001
+                <= (float(entity.dxf.start.x) + float(entity.dxf.end.x)) / 2.0
+                <= x_max + 0.001
+                and bottom_y - 2.0 <= float(entity.dxf.start.y) <= top_y + 10.0
+            )
+            observed_levels: list[float] = []
+            for y_val in raw_observed:
+                if not observed_levels or abs(y_val - observed_levels[-1]) > 1e-4:
+                    observed_levels.append(round(y_val, 6))
+            matches = len(observed_levels) == len(expected_levels) and all(
+                abs(obs - exp) <= 0.001
+                for obs, exp in zip(observed_levels, expected_levels)
             )
             audit.append(
                 {
@@ -943,12 +1139,360 @@ class DualGuideTemplateEngine:
                     "expected_line_count": projection.line_count,
                     "line_levels": expected_levels,
                     "observed_line_levels": observed_levels,
-                    "matches_pre_grinding_shape": observed_levels
-                    == sorted(expected_levels),
+                    "matches_pre_grinding_shape": matches,
                     "surface_roles": list(projection.surface_roles),
                 }
             )
         return audit
+
+    def _audit_section_side_height_consistency(
+        self,
+        modelspace: Any,
+        profile: DualGuideProfile,
+    ) -> dict[str, Any]:
+        """Cross-check PARAM_SLOT vertical cavity heights against SIDE_CAVITY projections."""
+        template = self.build_template()
+        relief_radius = profile.guide_spec.relief.relief_size / 2.0
+        section_heights: dict[str, dict[str, float] | None] = {}
+        for section in (template.guide_section_1, template.guide_section_2):
+            anchor = section.anchor
+            relief_arcs = [
+                arc
+                for arc in modelspace.query('ARC[layer=="PARAM_SLOT"]')
+                if abs(float(arc.dxf.radius) - relief_radius) <= 0.001
+                and anchor.left - 1.0 <= float(arc.dxf.center.x) <= anchor.right + 1.0
+                and anchor.bottom - 1.0 <= float(arc.dxf.center.y) <= anchor.top + 1.0
+            ]
+            if len(relief_arcs) < 4:
+                section_heights[section.section_id] = None
+                continue
+            min_x = min(float(arc.dxf.center.x) for arc in relief_arcs)
+            max_x = max(float(arc.dxf.center.x) for arc in relief_arcs)
+            side_arcs = [
+                arc
+                for arc in relief_arcs
+                if abs(float(arc.dxf.center.x) - min_x) <= 0.001
+                or abs(float(arc.dxf.center.x) - max_x) <= 0.001
+            ]
+            if len(side_arcs) < 4:
+                section_heights[section.section_id] = None
+                continue
+            base_rel = min(float(arc.dxf.center.y) for arc in side_arcs) - anchor.bottom
+            top_rel = max(float(arc.dxf.center.y) for arc in side_arcs) - anchor.bottom
+            section_heights[section.section_id] = {
+                "base_rel": round(base_rel, 6),
+                "top_edge_rel": round(top_rel, 6),
+            }
+
+        projection = derive_cavity_projection_profile(
+            profile,
+            profile.guide_spec.guide_thickness,
+        )
+        side_views_spec = (
+            ("section_1", template.guide_section_1.side_bounds, "section_1"),
+            ("section_2", template.guide_section_2.side_bounds, "section_2"),
+            ("assembly", template.assembly_side_bounds, "section_1"),
+        )
+        view_checks: list[dict[str, Any]] = []
+        all_ok = all(value is not None for value in section_heights.values())
+        if all_ok:
+            s1 = section_heights["section_1"]
+            s2 = section_heights["section_2"]
+            assert s1 is not None and s2 is not None
+            if (
+                abs(s1["base_rel"] - s2["base_rel"]) > 0.001
+                or abs(s1["top_edge_rel"] - s2["top_edge_rel"]) > 0.001
+            ):
+                all_ok = False
+        for view_id, bounds, ref_section_id in side_views_spec:
+            x_min, x_max, bottom_y, top_y = bounds
+            raw_ys = sorted(
+                float(entity.dxf.start.y)
+                for entity in modelspace.query("LINE")
+                if entity.dxf.layer == SIDE_CAVITY_LAYER
+                and abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) <= 0.001
+                and x_min - 0.001
+                <= (float(entity.dxf.start.x) + float(entity.dxf.end.x)) / 2.0
+                <= x_max + 0.001
+                and bottom_y - 2.0 <= float(entity.dxf.start.y) <= top_y + 10.0
+            )
+            ys: list[float] = []
+            for y_val in raw_ys:
+                if not ys or abs(y_val - ys[-1]) > 1e-4:
+                    ys.append(y_val)
+            ref = section_heights.get(ref_section_id)
+            if ref is None or len(ys) != projection.line_count:
+                view_ok = False
+                side_base_rel = None
+                side_top_edge_rel = None
+            else:
+                if projection.pre_grinding_shape == "tile":
+                    sorted_offsets = sorted(projection.offsets)
+                    top_edge_idx = min(
+                        range(len(sorted_offsets)),
+                        key=lambda idx: abs(
+                            sorted_offsets[idx] - profile.guide_spec.guide_thickness
+                        ),
+                    )
+                    side_base_rel = round(ys[0] - bottom_y, 6)
+                    side_top_edge_rel = round(ys[top_edge_idx] - bottom_y, 6)
+                    expected_upper_crown = round(
+                        ref["base_rel"] + max(projection.offsets), 6
+                    )
+                    upper_crown_ok = (
+                        abs((ys[-1] - bottom_y) - expected_upper_crown) <= 0.001
+                    )
+                elif (
+                    projection.pre_grinding_shape == "bread"
+                    and getattr(profile, "arc_side", None) == "lower"
+                ):
+                    side_base_rel = round(ys[1] - bottom_y, 6)
+                    side_top_edge_rel = round(ys[2] - bottom_y, 6)
+                    upper_crown_ok = True
+                elif (
+                    projection.pre_grinding_shape == "bread"
+                    and getattr(profile, "arc_side", None) == "upper"
+                ):
+                    side_base_rel = round(ys[0] - bottom_y, 6)
+                    side_top_edge_rel = round(ys[1] - bottom_y, 6)
+                    upper_crown_ok = True
+                else:
+                    side_base_rel = round(ys[0] - bottom_y, 6)
+                    side_top_edge_rel = round(ys[-1] - bottom_y, 6)
+                    upper_crown_ok = True
+                view_ok = (
+                    upper_crown_ok
+                    and abs(side_base_rel - ref["base_rel"]) <= 0.001
+                    and abs(side_top_edge_rel - ref["top_edge_rel"]) <= 0.001
+                )
+            if not view_ok:
+                all_ok = False
+            view_checks.append(
+                {
+                    "view": view_id,
+                    "section_base_rel": None if ref is None else ref["base_rel"],
+                    "section_top_edge_rel": None if ref is None else ref["top_edge_rel"],
+                    "side_base_rel": side_base_rel,
+                    "side_top_edge_rel": side_top_edge_rel,
+                    "ok": view_ok,
+                }
+            )
+        return {
+            "sections": section_heights,
+            "views": view_checks,
+            "release_allowed": all_ok,
+        }
+
+    def audit_release_document(
+        self,
+        doc: Any,
+        profile: DualGuideProfile,
+        *,
+        input_rule: dict[str, Any] | None = None,
+        dimension_audit: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Run shared DXF/layer/formula/residue/projection/height/dual-spec audits."""
+        modelspace = doc.modelspace()
+        template = self.build_template()
+        auditor = doc.audit()
+        dxf_audit = {
+            "error_count": len(auditor.errors),
+            "release_allowed": len(auditor.errors) == 0,
+        }
+        layers = sorted({entity.dxf.layer for entity in modelspace})
+        debug_layers = [
+            layer
+            for layer in layers
+            if "DEBUG" in layer
+            or layer in {"REFERENCE_PROFILE", PRODUCT_REFERENCE_LAYER, SIDE_DEBUG_LAYER}
+        ]
+        unexpected_layers = [
+            layer for layer in layers if layer not in DUAL_RELEASE_ALLOWED_LAYERS
+        ]
+        release_layers_audit = {
+            "layers": layers,
+            "debug_layers": debug_layers,
+            "unexpected_layers": unexpected_layers,
+            "allowed_layers": sorted(DUAL_RELEASE_ALLOWED_LAYERS),
+            "release_allowed": not debug_layers and not unexpected_layers,
+        }
+        formula_texts: list[str] = []
+        for entity in modelspace:
+            text = (
+                entity.dxf.text
+                if entity.dxftype() == "TEXT"
+                else (entity.text if entity.dxftype() == "MTEXT" else "")
+            )
+            if text and any(needle in text for needle in FORMULA_TEXT_NEEDLES):
+                formula_texts.append(text)
+        formula_text_audit = {
+            "formula_texts": formula_texts,
+            "release_allowed": not formula_texts,
+        }
+        residues: list[dict[str, Any]] = []
+        for section in (template.guide_section_1, template.guide_section_2):
+            a = section.anchor
+            for entity in modelspace:
+                if entity.dxf.layer != "FIXED_TEMPLATE":
+                    continue
+                if entity.dxftype() == "ARC":
+                    c = entity.dxf.center
+                    sp = entity.start_point
+                    ep = entity.end_point
+                    in_area = (
+                        a.left - 2.0 <= float(c.x) <= a.right + 2.0
+                        and a.bottom - 50.0 <= float(c.y) <= a.top + 20.0
+                    ) or any(
+                        a.left - 1.0 <= float(pt.x) <= a.right + 1.0
+                        and a.bottom - 1.0 <= float(pt.y) <= a.top + 1.0
+                        for pt in (sp, ep)
+                    )
+                    if in_area:
+                        residues.append(
+                            {
+                                "section_id": section.section_id,
+                                "type": "ARC",
+                                "handle": str(entity.dxf.handle),
+                                "radius": round(float(entity.dxf.radius), 6),
+                                "center": [round(float(c.x), 3), round(float(c.y), 3)],
+                            }
+                        )
+                elif entity.dxftype() == "LINE":
+                    s = entity.dxf.start
+                    e = entity.dxf.end
+                    inside = (
+                        a.left - 0.001 <= float(s.x) <= a.right + 0.001
+                        and a.left - 0.001 <= float(e.x) <= a.right + 0.001
+                        and a.bottom - 0.001 <= float(s.y) <= a.top + 0.5
+                        and a.bottom - 0.001 <= float(e.y) <= a.top + 0.5
+                    )
+                    if not inside:
+                        continue
+                    is_outer_h = abs(float(s.y) - float(e.y)) <= 0.001 and (
+                        abs(float(s.y) - a.bottom) <= 0.001
+                        or abs(float(s.y) - a.top) <= 0.001
+                    )
+                    is_outer_v = abs(float(s.x) - float(e.x)) <= 0.001 and (
+                        abs(float(s.x) - a.left) <= 0.001
+                        or abs(float(s.x) - a.right) <= 0.001
+                    )
+                    if not (is_outer_h or is_outer_v):
+                        residues.append(
+                            {
+                                "section_id": section.section_id,
+                                "type": "LINE",
+                                "handle": str(entity.dxf.handle),
+                                "start": [round(float(s.x), 3), round(float(s.y), 3)],
+                                "end": [round(float(e.x), 3), round(float(e.y), 3)],
+                            }
+                        )
+        old_parametric_geometry_audit = {
+            "residue_count": len(residues),
+            "residues": residues[:20],
+            "release_allowed": not residues,
+        }
+        cavity_projection_audit = self._audit_dual_cavity_projection(
+            modelspace, profile
+        )
+        cavity_projection_ok = bool(cavity_projection_audit) and all(
+            item["matches_pre_grinding_shape"] for item in cavity_projection_audit
+        )
+        section_side_height_audit = self._audit_section_side_height_consistency(
+            modelspace, profile
+        )
+        dual_spec_validation = _dual_spec_validation_payload(profile, input_rule)
+
+        product_thickness = self._process_thickness(profile)
+        has_unqualified_product_thickness = any(
+            entity.dxf.layer == PRODUCT_REFERENCE_LAYER for entity in modelspace
+        )
+        if not has_unqualified_product_thickness:
+            for dim in modelspace.query("DIMENSION"):
+                if get_dimension_role(dim) is not None:
+                    continue
+                if not _dimension_is_in_dual_cross_section(dim):
+                    continue
+                text = dim.dxf.text if dim.dxf.hasattr("text") else ""
+                block_texts = _dimension_block_texts(doc, dim)
+                if any("产品厚度" in t or "参考" in t for t in [text, *block_texts]):
+                    has_unqualified_product_thickness = True
+                    break
+                try:
+                    meas = float(dim.get_measurement())
+                except Exception:
+                    continue
+                if abs(meas - product_thickness) <= 0.001 and (
+                    _text_matches_number(text, product_thickness)
+                    or any(
+                        _text_matches_number(t, product_thickness)
+                        for t in block_texts
+                    )
+                ):
+                    has_unqualified_product_thickness = True
+                    break
+        release_hides_unqualified_product_thickness = (
+            not has_unqualified_product_thickness
+        )
+
+        no_unexplained_1p80 = True
+        if dimension_audit is not None:
+            for entry in dimension_audit.get("dimensions", []) or []:
+                display = str(entry.get("display_text") or "").strip()
+                if display == "1.80" and (
+                    not entry.get("bound_to_geometry", False)
+                    or entry.get("dimension_role") == "other_release_dimension"
+                ):
+                    no_unexplained_1p80 = False
+                    break
+        else:
+            side_audit = _side_view_dimension_audit(
+                modelspace, self.machine.wheel_radius
+            )
+            bound_crown_dims = {
+                _dimension_bound_to_crown(
+                    modelspace,
+                    (
+                        item["expected_wheel_crown_point"][0],
+                        item["expected_wheel_crown_point"][1],
+                    ),
+                )
+                for item in side_audit
+                if item.get("is_bound_to_wheel_crown")
+            }
+            for dim in modelspace.query("DIMENSION"):
+                text = dim.dxf.text if dim.dxf.hasattr("text") else ""
+                block_texts = _dimension_block_texts(doc, dim)
+                if text == "1.80" or "1.80" in block_texts:
+                    if (
+                        get_dimension_role(dim) is None
+                        and dim not in bound_crown_dims
+                    ):
+                        no_unexplained_1p80 = False
+                        break
+
+        release_allowed = (
+            dxf_audit["release_allowed"]
+            and release_layers_audit["release_allowed"]
+            and formula_text_audit["release_allowed"]
+            and old_parametric_geometry_audit["release_allowed"]
+            and cavity_projection_ok
+            and section_side_height_audit["release_allowed"]
+            and bool(dual_spec_validation["all_pass"])
+            and release_hides_unqualified_product_thickness
+            and no_unexplained_1p80
+        )
+        return {
+            "dxf_audit": dxf_audit,
+            "release_layers_audit": release_layers_audit,
+            "formula_text_audit": formula_text_audit,
+            "old_parametric_geometry_audit": old_parametric_geometry_audit,
+            "cavity_projection_audit": cavity_projection_audit,
+            "section_side_height_audit": section_side_height_audit,
+            "dual_spec_validation": dual_spec_validation,
+            "release_hides_unqualified_product_thickness": release_hides_unqualified_product_thickness,
+            "no_unexplained_1p80_dimension": no_unexplained_1p80,
+            "release_allowed": release_allowed,
+        }
 
     def _update_down_up_side_view(
         self,
@@ -959,15 +1503,16 @@ class DualGuideTemplateEngine:
         wheel_positions: tuple[str, ...],
     ) -> None:
         x_min, x_max, bottom_y, top_y = bounds
-        base_y = bottom_y + self.machine.section_slot_base_height
-        slot_top_y = base_y + profile.guide_spec.guide_thickness
+        slot_base_height = self._resolved_slot_base_height(profile)
+        base_y = bottom_y + slot_base_height
         projection = derive_cavity_projection_profile(
             profile, profile.guide_spec.guide_thickness,
         )
         upper_cavity_y = base_y + max(projection.offsets)
+        slot_top_y = upper_cavity_y
         old_internal_ys = _horizontal_internal_y_values(modelspace, x_min, x_max, bottom_y, top_y)
-        old_base_y = _nearest_value(old_internal_ys, bottom_y + self.machine.section_slot_base_height)
-        old_top_y = _nearest_value(old_internal_ys, bottom_y + self.machine.section_slot_base_height + 2.4)
+        old_base_y = _nearest_value(old_internal_ys, bottom_y + slot_base_height)
+        old_top_y = _nearest_value(old_internal_ys, bottom_y + slot_base_height + 2.4)
         lower_centers = tuple(
             center_x for center_x, position in zip(center_x_values, wheel_positions) if position == "下"
         )
@@ -1030,14 +1575,11 @@ class DualGuideTemplateEngine:
             ("assembly", template.assembly_side_bounds, template.assembly_side_centerline_x_values, self.machine.wheel_positions),
         )
         projection = derive_cavity_projection_profile(profile, profile.guide_spec.guide_thickness)
+        slot_base_height = self._resolved_slot_base_height(profile)
         entries = []
         for view_id, bounds, centers, positions in views:
             _, _, bottom_y, top_y = bounds
-            base_y = (
-                bottom_y + self.machine.section_slot_base_height
-                if self._uses_down_up_lower_wheel_rule
-                else top_y - self.machine.side_layout.block_fixed_top_gap - profile.guide_spec.guide_thickness
-            )
+            base_y = bottom_y + slot_base_height
             for station, (center_x, position) in enumerate(zip(centers, positions), start=1):
                 upper = position == "上"
                 safety = self._upper_wheel_safety_payload(profile) if upper else self._lower_wheel_safety_payload(profile)
@@ -1163,7 +1705,7 @@ class DualGuideTemplateEngine:
         if wheel_side == "lower":
             lower_wheel_center_y = (
                 self.machine.side_layout.lower_y
-                + self.machine.section_slot_base_height
+                + self._resolved_slot_base_height(profile)
                 + effective_cut_in_depth
                 - radius
             )
@@ -1217,7 +1759,7 @@ class DualGuideTemplateEngine:
     def _lower_wheel_center_y(self, profile: DualGuideProfile, bottom_y: float) -> float:
         return (
             bottom_y
-            + self.machine.section_slot_base_height
+            + self._resolved_slot_base_height(profile)
             + self._lower_wheel_effective_cut_depth(profile)
             - self.machine.wheel_radius
         )
@@ -1240,23 +1782,21 @@ class DualGuideTemplateEngine:
         arc.dxf.layer = SIDE_TEMPLATE_LAYER
 
     def _side_derived(self, profile: DualGuideProfile, section: GuideSectionInstance) -> dict[str, float]:
-        fixed_top_gap = self.machine.side_layout.block_fixed_top_gap
-        if fixed_top_gap is None:
-            raise ValueError(
-                f"Machine '{self.machine.machine_id}' requires block_fixed_top_gap."
-            )
-        side_projected_slot_height = (
-            profile.guide_spec.outer_height
-            - fixed_top_gap
-            - profile.guide_spec.guide_thickness
+        del section
+        slot_base_height = self._resolved_slot_base_height(profile)
+        projection = derive_cavity_projection_profile(
+            profile,
+            profile.guide_spec.guide_thickness,
         )
         upper_cut_in = self._upper_wheel_safety_payload(profile)["effective_cut_in_depth"]
+        side_clearance_height = (
+            float(profile.guide_spec.outer_height)
+            - slot_base_height
+            - max(projection.offsets)
+        )
         return {
-            "side_projected_slot_height": round(side_projected_slot_height, 6),
-            "side_clearance_height": round(
-                fixed_top_gap + profile.guide_spec.guide_thickness
-                - max(derive_cavity_projection_profile(profile, profile.guide_spec.guide_thickness).offsets), 6,
-            ),
+            "side_projected_slot_height": round(slot_base_height, 6),
+            "side_clearance_height": round(side_clearance_height, 6),
             "working_depth": round(upper_cut_in, 6),
         }
 
@@ -1385,6 +1925,10 @@ class DualGuideTemplateEngine:
 
     def _update_side_dimensions(self, doc: Any, modelspace: Any, profile: DualGuideProfile) -> None:
         for dimension in modelspace.query("DIMENSION"):
+            if get_dimension_role(dimension) in SECTION_DIMENSION_ROLES:
+                continue
+            if not _dimension_in_dual_side_region(dimension):
+                continue
             try:
                 measurement = float(dimension.get_measurement())
             except Exception:
@@ -1465,10 +2009,16 @@ class DualGuideTemplateEngine:
         modelspace: Any,
         profile: DualGuideProfile,
         output_mode: str,
+        *,
+        protected_dimensions: set[Any] | None = None,
     ) -> None:
         product_thickness = self._process_thickness(profile)
         product_label = _format_compact_decimal(product_thickness)
         for dimension in list(modelspace.query("DIMENSION")):
+            if get_dimension_role(dimension) is not None:
+                continue
+            if protected_dimensions and dimension in protected_dimensions:
+                continue
             text = dimension.dxf.text if dimension.dxf.hasattr("text") else ""
             block_texts = _dimension_block_texts(doc, dimension)
             try:
@@ -1501,7 +2051,7 @@ class DualGuideTemplateEngine:
         center_x = template.assembly_side_centerline_x_values[0]
         base_y = (
             template.assembly_side_bounds[2]
-            + self.machine.section_slot_base_height
+            + self._resolved_slot_base_height(profile)
         )
         opening = self._lower_wheel_safety_payload(profile)[
             "lower_cavity_notch_opening"
@@ -1594,8 +2144,15 @@ class DualGuideTemplateEngine:
             for entity in modelspace.query("ARC")
             if abs(float(entity.dxf.radius) - radius) <= 0.001
             and entity.dxf.layer == SIDE_TEMPLATE_LAYER
+            and float(entity.dxf.center.x) >= 3310.0
         ]
+        if not arcs:
+            return
         for dimension in modelspace.query("DIMENSION"):
+            if get_dimension_role(dimension) in SECTION_DIMENSION_ROLES:
+                continue
+            if not _dimension_in_dual_side_region(dimension):
+                continue
             if not (
                 dimension.dxf.hasattr("defpoint")
                 and dimension.dxf.hasattr("defpoint4")
@@ -1633,6 +2190,7 @@ class DualGuideTemplateEngine:
             )
             dimension.dxf.text = f"R{radius:.2f}"
             _set_dimension_actual_measurement(dimension, radius)
+            set_dimension_role(dimension, WHEEL_RADIUS)
             _clear_dimension_block_texts(modelspace.doc, dimension)
             try:
                 dimension.render()
@@ -1670,6 +2228,10 @@ class DualGuideTemplateEngine:
             if entity.dxf.layer == "PARAM_SLOT" and float(entity.dxf.radius) > 2.0
         ]
         for dimension in modelspace.query("DIMENSION"):
+            if get_dimension_role(dimension) == WHEEL_RADIUS:
+                continue
+            if _dimension_in_dual_side_region(dimension):
+                continue
             if not (
                 dimension.dxf.hasattr("defpoint")
                 and dimension.dxf.hasattr("defpoint4")
@@ -1679,7 +2241,7 @@ class DualGuideTemplateEngine:
                 measurement = float(dimension.get_measurement())
             except Exception:
                 continue
-            if not 2.0 < measurement < self.machine.wheel_radius:
+            if measurement <= 2.0:
                 continue
             candidates = [
                 arc for arc in arcs if abs(float(arc.dxf.radius) - measurement) <= 0.01
@@ -1714,6 +2276,7 @@ class DualGuideTemplateEngine:
             )
             if center_err <= 1e-4 and target_on_arc:
                 _set_dimension_actual_measurement(dimension, float(arc.dxf.radius))
+                set_dimension_role(dimension, SECTION_R_FORM)
                 continue
             target_pt = _retained_arc_point(arc, fraction=0.5)
             dimension.dxf.defpoint = (
@@ -1723,6 +2286,7 @@ class DualGuideTemplateEngine:
             )
             dimension.dxf.defpoint4 = (target_pt[0], target_pt[1], old_center.z)
             _set_dimension_actual_measurement(dimension, float(arc.dxf.radius))
+            set_dimension_role(dimension, SECTION_R_FORM)
             _resync_radius_block_to_target(dimension, target_pt)
 
     def _remove_unexplained_release_side_dimensions(self, doc: Any, modelspace: Any) -> dict[str, Any]:
@@ -1742,12 +2306,33 @@ class DualGuideTemplateEngine:
                 _clear_dimension_block_texts(doc, dimension)
                 modelspace.delete_entity(dimension)
         residuals = _release_legacy_side_dimension_residuals(doc, modelspace)
+        side_audit = _side_view_dimension_audit(modelspace, self.machine.wheel_radius)
+        bound_crown_dims = {
+            _dimension_bound_to_crown(
+                modelspace,
+                (
+                    item["expected_wheel_crown_point"][0],
+                    item["expected_wheel_crown_point"][1],
+                ),
+            )
+            for item in side_audit
+            if item.get("is_bound_to_wheel_crown")
+        }
+        no_unexplained_1p80 = True
+        for dimension in modelspace.query("DIMENSION"):
+            text = dimension.dxf.text if dimension.dxf.hasattr("text") else ""
+            block_texts = _dimension_block_texts(doc, dimension)
+            if text == "1.80" or "1.80" in block_texts:
+                if (
+                    get_dimension_role(dimension) is None
+                    and dimension not in bound_crown_dims
+                ):
+                    no_unexplained_1p80 = False
+                    break
         return {
             "removed_unexplained_side_dimensions": removed,
             "no_legacy_4p29_dimension": not any(item["text"] == "4.29" for item in residuals),
-            # 1.80 can be a valid 0.6 × thickness result. It is validated by
-            # its definition points instead of being removed by text value.
-            "no_unexplained_1p80_dimension": True,
+            "no_unexplained_1p80_dimension": no_unexplained_1p80,
             "residual_legacy_side_dimensions": residuals,
         }
 
@@ -1960,6 +2545,22 @@ class DualGuideTemplateEngine:
             ),
             "release_line_type_audit": line_type_audit,
             "section_contour_closure_audit": section_contour_audit,
+            "dxf_audit": release_result.get("dxf_audit", {"release_allowed": False}),
+            "release_layers_audit": release_result.get(
+                "release_layers_audit", {"release_allowed": False}
+            ),
+            "formula_text_audit": release_result.get(
+                "formula_text_audit", {"release_allowed": False}
+            ),
+            "old_parametric_geometry_audit": release_result.get(
+                "old_parametric_geometry_audit", {"release_allowed": False}
+            ),
+            "section_side_height_audit": release_result.get(
+                "section_side_height_audit", {"release_allowed": False}
+            ),
+            "dual_spec_validation": release_result.get(
+                "dual_spec_validation", {"all_pass": False, "checks": []}
+            ),
             "guide_section_spacing": {
                 "section_1_center": template.guide_section_1.center,
                 "section_2_center": template.guide_section_2.center,
@@ -1988,7 +2589,39 @@ class DualGuideTemplateEngine:
                 ),
                 "section_1_profile == section_2_profile": release_sections[0]["section_profile"]
                 == release_sections[1]["section_profile"],
-                "release_hides_unqualified_product_thickness": True,
+                "release_hides_unqualified_product_thickness": bool(
+                    release_result.get(
+                        "release_hides_unqualified_product_thickness", False
+                    )
+                ),
+                "dxf_audit": bool(
+                    release_result.get("dxf_audit", {}).get("release_allowed", False)
+                ),
+                "release_layers_clean": bool(
+                    release_result.get("release_layers_audit", {}).get(
+                        "release_allowed", False
+                    )
+                ),
+                "formula_text_absent": bool(
+                    release_result.get("formula_text_audit", {}).get(
+                        "release_allowed", False
+                    )
+                ),
+                "old_parametric_geometry_absent": bool(
+                    release_result.get("old_parametric_geometry_audit", {}).get(
+                        "release_allowed", False
+                    )
+                ),
+                "section_side_height_consistent": bool(
+                    release_result.get("section_side_height_audit", {}).get(
+                        "release_allowed", False
+                    )
+                ),
+                "dual_spec_validation": bool(
+                    release_result.get("dual_spec_validation", {}).get(
+                        "all_pass", False
+                    )
+                ),
                 "side_view_dimensions_bound_to_r80_wheel_crowns": all(
                     item["is_bound_to_wheel_crown"] for item in side_view_dimension_audit
                 ),
@@ -2204,12 +2837,29 @@ def _find_dual_guide_thickness_dimension(dimensions: list[Any]):
     return None
 
 
-def _find_dual_slot_base_dimension(dimensions: list[Any], geometry: Any):
+def _find_dual_slot_base_dimension(
+    dimensions: list[Any],
+    geometry: Any,
+    *,
+    excluded: set[Any] | None = None,
+):
     for dimension in dimensions:
+        if excluded and dimension in excluded:
+            continue
         if not (
             dimension.dxf.hasattr("defpoint2")
             and dimension.dxf.hasattr("defpoint3")
         ):
+            continue
+        p2 = dimension.dxf.defpoint2
+        p3 = dimension.dxf.defpoint3
+        y_low = min(float(p2.y), float(p3.y))
+        y_high = max(float(p2.y), float(p3.y))
+        if y_high - y_low <= 0.5:
+            continue
+        if abs(y_low - geometry.outer_bottom) > 0.05:
+            continue
+        if not (geometry.outer_bottom + 0.5 < y_high < geometry.outer_top - 0.5):
             continue
         try:
             measurement = float(dimension.get_measurement())
@@ -2862,7 +3512,11 @@ def _is_side_derived_line(entity: Any) -> bool:
 
 
 def _is_side_template_entity(entity: Any) -> bool:
-    if entity.dxftype() == "ARC" and abs(float(entity.dxf.radius) - 80.0) <= 0.001:
+    if (
+        entity.dxftype() == "ARC"
+        and float(entity.dxf.center.x) > 3300.0
+        and abs(float(entity.dxf.radius) - DEFAULT_WHEEL_RADIUS) <= 0.001
+    ):
         return True
     if entity.dxftype() == "LINE":
         x_values = (float(entity.dxf.start.x), float(entity.dxf.end.x))
@@ -2879,7 +3533,7 @@ def _find_r80_arc_for_center(
 ):
     candidates = [
         entity
-        for entity in modelspace.query("ARC")
+        for entity in modelspace.query('ARC[layer=="SIDE_TEMPLATE"]')
         if _matches_source_or_target_wheel_radius(
             float(entity.dxf.radius),
             wheel_radius,
@@ -2906,12 +3560,18 @@ def _nearest_r80_crown_for_dimension(
     dimension: Any,
     wheel_radius: float,
 ) -> tuple[float, float, float] | None:
+    if get_dimension_role(dimension) in SECTION_DIMENSION_ROLES:
+        return None
+    if not _dimension_in_dual_side_region(dimension):
+        return None
     if not (dimension.dxf.hasattr("defpoint2") and dimension.dxf.hasattr("defpoint3")):
         return None
     p2 = dimension.dxf.defpoint2
     p3 = dimension.dxf.defpoint3
     candidates = []
-    for arc in modelspace.query("ARC"):
+    for arc in modelspace.query('ARC[layer=="SIDE_TEMPLATE"]'):
+        if float(arc.dxf.center.x) < 3310.0:
+            continue
         if abs(float(arc.dxf.radius) - wheel_radius) > 0.001:
             continue
         for crown_y in (
@@ -2948,7 +3608,7 @@ def _r80_arc_at_crown(
 ):
     candidates = [
         arc
-        for arc in modelspace.query("ARC")
+        for arc in modelspace.query('ARC[layer=="SIDE_TEMPLATE"]')
         if abs(float(arc.dxf.radius) - wheel_radius) <= 0.001
         and abs(float(arc.dxf.center.x) - crown_x) <= 0.001
         and abs(_r80_expected_crown_y(arc) - crown_y) <= 0.001
@@ -3026,12 +3686,17 @@ def _r80_radius_dimension_audit(
 ) -> list[dict[str, Any]]:
     arcs = [
         entity
-        for entity in modelspace.query("ARC")
+        for entity in modelspace.query('ARC[layer=="SIDE_TEMPLATE"]')
         if abs(float(entity.dxf.radius) - wheel_radius) <= 0.001
-        and entity.dxf.layer == SIDE_TEMPLATE_LAYER
+        and float(entity.dxf.center.x) >= 3310.0
     ]
     audit = []
     for dimension in modelspace.query("DIMENSION"):
+        role = get_dimension_role(dimension)
+        if role in SECTION_DIMENSION_ROLES:
+            continue
+        if role != WHEEL_RADIUS and not _dimension_in_dual_side_region(dimension):
+            continue
         if not (
             dimension.dxf.hasattr("defpoint")
             and dimension.dxf.hasattr("defpoint4")
@@ -3280,7 +3945,7 @@ def _find_lower_r80_arc_for_center(
 ):
     candidates = [
         entity
-        for entity in modelspace.query("ARC")
+        for entity in modelspace.query('ARC[layer=="SIDE_TEMPLATE"]')
         if _matches_source_or_target_wheel_radius(
             float(entity.dxf.radius),
             wheel_radius,
@@ -3347,6 +4012,17 @@ def _split_lower_cavity_line(entity: Any, center_x: float, opening: float) -> No
             entity.dxf.start = (right_gap, start.y, start.z)
         else:
             entity.dxf.end = (right_gap, end.y, end.z)
+
+
+def _dimension_in_dual_side_region(dimension: Any) -> bool:
+    """Identify dual-guide side-view dimensions by X coordinate region, never radius."""
+    if str(dimension.dxf.get("layer", "")) == SIDE_DIMENSION_LAYER:
+        return True
+    for attr in ("defpoint4", "defpoint2", "defpoint3", "defpoint"):
+        if dimension.dxf.hasattr(attr):
+            point = dimension.dxf.get(attr)
+            return float(point.x) >= 3310.0
+    return False
 
 
 def _dimension_is_in_dual_cross_section(dimension: Any) -> bool:

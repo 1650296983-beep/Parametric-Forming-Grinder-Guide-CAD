@@ -80,3 +80,15 @@ machines. The overlay updates only annotation `definition_points` (canonical
 `defpoint2`/`defpoint3` order, `defpoint` sync, `text_midpoint`, and near-side
 `top_gap` X anchor) and corresponding DXF `extents` leaves. All measured values,
 product/machine geometry, and frozen source SHA-256 hashes remain unchanged.
+
+The 2026-12-12 systemic P0 #6 and P1 #11 repair filters single-guide
+`side_template.dxf` copies by side-view bounds (`is_side_template_entity_in_bounds`,
+preserving the adjacent GD&T perpendicularity callout box while eliminating
+duplicated `PCCAD_TEMPLATE` `INSERT`, title-block `LINE`/`TEXT`, section-region
+`MTEXT`, empty text, and far-right `HATCH`/junk from `SIDE_TEMPLATE`) and enables
+`side_clearance_height_dimension` inspection across all single-guide modes. Across
+the four affected single-guide fixtures (`double_head_up_down`, `double_head_up_up`,
+`triple_single_down_up`, `triple_single_up_up`), the overlay updates only those
+deduplicated entity counts and appends the passing `side_clearance_height_dimension`
+check to `report.dimension_checks`. All geometry, dimension measurements,
+definition points, extents, and frozen source SHA-256 hashes remain unchanged.

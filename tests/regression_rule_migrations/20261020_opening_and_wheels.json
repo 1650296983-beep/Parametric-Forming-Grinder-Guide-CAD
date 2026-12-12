@@ -8,7 +8,8 @@
     "2026-11-16 v1.2.6 uses Matplotlib-bundled STIXGeneral.ttf metrics only for annotation layout; measurement endpoints, product geometry and all live release gates remain unchanged.",
     "2026-11-16 user explicitly changes only triple_double_up_up_up center-opening cap from 1.00 to 2.00 mm; actual opening remains floor(min(slot_width * 0.30, cap), 0.01 mm). Both sections and real definition-point bindings are rebuilt; archived templates stay frozen.",
     "2026-11-16 user requested wire-entry label 1.58 outside the crowded cavity. Both dual-guide types share role-based annotation placement above the opening and to its right; only annotation-line/text coordinates change, real measured endpoints and opening geometry stay unchanged.",
-    "2026-12-12 canonical linear defpoint ordering and *D block regeneration (zero vertex warping; near-side top_gap binding; GB/T 4458.4 radial/diameter rebuilds) eliminate all Cause-A and Cause-B arrowhead defects; only annotation definition_points ordering/text_midpoint and extents leaves update while measurements, geometry, and frozen hashes stay unchanged."
+    "2026-12-12 canonical linear defpoint ordering and *D block regeneration (zero vertex warping; near-side top_gap binding; GB/T 4458.4 radial/diameter rebuilds) eliminate all Cause-A and Cause-B arrowhead defects; only annotation definition_points ordering/text_midpoint and extents leaves update while measurements, geometry, and frozen hashes stay unchanged.",
+    "2026-12-12 systemic P0 #6 and P1 #11 fixes: filter single-guide side_template.dxf copies by side-view bounds (eliminating duplicated PCCAD_TEMPLATE INSERT, title-block LINE/TEXT, section MTEXT, empty text, and far-right HATCH/junk from SIDE_TEMPLATE while preserving the side-view GD&T callout) and enforce side_clearance_height_dimension across all single-guide modes (double_head_up_up, triple_single_down_up, triple_single_up_up). Zero geometry, dimension measurement, definition-point, or extent changes; all frozen expected_* SHA-256 hashes stay unchanged."
   ],
   "provenance": "Values record reviewed local outputs for the approved rule repair; user approval applies to the rules, not an individual review of each golden value. Original expected_* files remain frozen.",
   "cases": {
@@ -2252,7 +2253,7 @@
             "LINE"
           ],
           "before": 47,
-          "after": 46
+          "after": 44
         },
         {
           "path": [
@@ -2281,7 +2282,7 @@
             "line_count"
           ],
           "before": 47,
-          "after": 46
+          "after": 44
         },
         {
           "path": [
@@ -2955,7 +2956,7 @@
             "LINE"
           ],
           "before": 40,
-          "after": 39
+          "after": 37
         },
         {
           "path": [
@@ -2984,7 +2985,107 @@
             "line_count"
           ],
           "before": 40,
-          "after": 39
+          "after": 37
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "HATCH"
+          ],
+          "before": 4,
+          "after": 2
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 12,
+          "after": 7
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 10,
+          "after": 6
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 38,
+          "after": 24
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "HATCH"
+          ],
+          "before": 4,
+          "after": 2
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 12,
+          "after": 7
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 8,
+          "after": 4
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 38,
+          "after": 24
         }
       ]
     },
@@ -4032,6 +4133,187 @@
           ],
           "before": -251.005213,
           "after": -237.199928
+        },
+        {
+          "path": [
+            "report",
+            "dimension_checks"
+          ],
+          "before": [
+            {
+              "name": "slot_width_dimension",
+              "ok": true,
+              "details": {
+                "expected": 9.15,
+                "geometry_measured": 9.15,
+                "definition_or_actual_measurements": [
+                  9.15
+                ],
+                "display_texts": [
+                  "9.15{\\H0.7x;\\S+0.01^ -0.01;} "
+                ],
+                "normalized_display_texts": [
+                  "9.15±0.01"
+                ],
+                "label": "9.15±0.01",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "guide_thickness_dimension",
+              "ok": true,
+              "details": {
+                "expected": 3.12,
+                "geometry_measured": 3.12,
+                "definition_or_actual_measurements": [
+                  3.12
+                ],
+                "display_texts": [
+                  "3.12"
+                ],
+                "normalized_display_texts": [
+                  "3.12"
+                ],
+                "label": "3.12",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            }
+          ],
+          "after": [
+            {
+              "name": "slot_width_dimension",
+              "ok": true,
+              "details": {
+                "expected": 9.15,
+                "geometry_measured": 9.15,
+                "definition_or_actual_measurements": [
+                  9.15
+                ],
+                "display_texts": [
+                  "9.15{\\H0.7x;\\S+0.01^ -0.01;} "
+                ],
+                "normalized_display_texts": [
+                  "9.15±0.01"
+                ],
+                "label": "9.15±0.01",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "guide_thickness_dimension",
+              "ok": true,
+              "details": {
+                "expected": 3.12,
+                "geometry_measured": 3.12,
+                "definition_or_actual_measurements": [
+                  3.12
+                ],
+                "display_texts": [
+                  "3.12"
+                ],
+                "normalized_display_texts": [
+                  "3.12"
+                ],
+                "label": "3.12",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "side_clearance_height_dimension",
+              "ok": true,
+              "details": {
+                "expected": 11.926594,
+                "geometry_measured": 11.926594,
+                "definition_points_measured": 11.926594,
+                "dimension_group_42_measured": 11.926594,
+                "display_text": "11.93"
+              }
+            }
+          ]
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 16,
+          "after": 11
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 8,
+          "after": 6
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 30,
+          "after": 22
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 16,
+          "after": 11
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 6,
+          "after": 4
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 30,
+          "after": 22
         }
       ]
     },
@@ -9861,6 +10143,263 @@
           ],
           "before": 49.886416,
           "after": 70.393453
+        },
+        {
+          "path": [
+            "report",
+            "dimension_checks"
+          ],
+          "before": [
+            {
+              "name": "slot_width_dimension",
+              "ok": true,
+              "details": {
+                "expected": 5.6,
+                "geometry_measured": 5.6,
+                "definition_or_actual_measurements": [
+                  5.6
+                ],
+                "display_texts": [
+                  "5.60{\\H0.7x;\\S+0.01^ -0.01;} "
+                ],
+                "normalized_display_texts": [
+                  "5.60±0.01"
+                ],
+                "label": "5.60±0.01",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "guide_thickness_dimension",
+              "ok": true,
+              "details": {
+                "expected": 2.08,
+                "geometry_measured": 2.08,
+                "definition_or_actual_measurements": [
+                  2.08
+                ],
+                "display_texts": [
+                  "2.08"
+                ],
+                "normalized_display_texts": [
+                  "2.08"
+                ],
+                "label": "2.08",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "R_form_dimension",
+              "ok": true,
+              "details": {
+                "expected": 15.9,
+                "geometry_measured": [
+                  15.9
+                ],
+                "definition_or_actual_measurements": [
+                  15.9
+                ],
+                "display_texts": [
+                  "R15.90"
+                ],
+                "label": "R15.90",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            }
+          ],
+          "after": [
+            {
+              "name": "slot_width_dimension",
+              "ok": true,
+              "details": {
+                "expected": 5.6,
+                "geometry_measured": 5.6,
+                "definition_or_actual_measurements": [
+                  5.6
+                ],
+                "display_texts": [
+                  "5.60{\\H0.7x;\\S+0.01^ -0.01;} "
+                ],
+                "normalized_display_texts": [
+                  "5.60±0.01"
+                ],
+                "label": "5.60±0.01",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "guide_thickness_dimension",
+              "ok": true,
+              "details": {
+                "expected": 2.08,
+                "geometry_measured": 2.08,
+                "definition_or_actual_measurements": [
+                  2.08
+                ],
+                "display_texts": [
+                  "2.08"
+                ],
+                "normalized_display_texts": [
+                  "2.08"
+                ],
+                "label": "2.08",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "R_form_dimension",
+              "ok": true,
+              "details": {
+                "expected": 15.9,
+                "geometry_measured": [
+                  15.9
+                ],
+                "definition_or_actual_measurements": [
+                  15.9
+                ],
+                "display_texts": [
+                  "R15.90"
+                ],
+                "label": "R15.90",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "side_clearance_height_dimension",
+              "ok": true,
+              "details": {
+                "expected": 13.006537,
+                "geometry_measured": 13.006537,
+                "definition_points_measured": 13.006537,
+                "dimension_group_42_measured": 13.006537,
+                "display_text": "13.01"
+              }
+            }
+          ]
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "LINE"
+          ],
+          "before": 40,
+          "after": 38
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 22,
+          "after": 12
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 8,
+          "after": 4
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 38,
+          "after": 21
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "line_count"
+          ],
+          "before": 40,
+          "after": 38
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "LINE"
+          ],
+          "before": 35,
+          "after": 33
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 22,
+          "after": 12
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 8,
+          "after": 4
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 38,
+          "after": 21
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "line_count"
+          ],
+          "before": 35,
+          "after": 33
         }
       ]
     },
@@ -10358,7 +10897,7 @@
             "LINE"
           ],
           "before": 42,
-          "after": 41
+          "after": 39
         },
         {
           "path": [
@@ -10377,7 +10916,7 @@
             "line_count"
           ],
           "before": 42,
-          "after": 41
+          "after": 39
         },
         {
           "path": [
@@ -10842,7 +11381,7 @@
             "LINE"
           ],
           "before": 37,
-          "after": 36
+          "after": 34
         },
         {
           "path": [
@@ -10861,7 +11400,188 @@
             "line_count"
           ],
           "before": 37,
-          "after": 36
+          "after": 34
+        },
+        {
+          "path": [
+            "report",
+            "dimension_checks"
+          ],
+          "before": [
+            {
+              "name": "slot_width_dimension",
+              "ok": true,
+              "details": {
+                "expected": 9.15,
+                "geometry_measured": 9.15,
+                "definition_or_actual_measurements": [
+                  9.15
+                ],
+                "display_texts": [
+                  "9.15{\\H0.7x;\\S+0.01^ -0.01;} "
+                ],
+                "normalized_display_texts": [
+                  "9.15±0.01"
+                ],
+                "label": "9.15±0.01",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "guide_thickness_dimension",
+              "ok": true,
+              "details": {
+                "expected": 2.62,
+                "geometry_measured": 2.62,
+                "definition_or_actual_measurements": [
+                  2.62
+                ],
+                "display_texts": [
+                  "2.62"
+                ],
+                "normalized_display_texts": [
+                  "2.62"
+                ],
+                "label": "2.62",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            }
+          ],
+          "after": [
+            {
+              "name": "slot_width_dimension",
+              "ok": true,
+              "details": {
+                "expected": 9.15,
+                "geometry_measured": 9.15,
+                "definition_or_actual_measurements": [
+                  9.15
+                ],
+                "display_texts": [
+                  "9.15{\\H0.7x;\\S+0.01^ -0.01;} "
+                ],
+                "normalized_display_texts": [
+                  "9.15±0.01"
+                ],
+                "label": "9.15±0.01",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "guide_thickness_dimension",
+              "ok": true,
+              "details": {
+                "expected": 2.62,
+                "geometry_measured": 2.62,
+                "definition_or_actual_measurements": [
+                  2.62
+                ],
+                "display_texts": [
+                  "2.62"
+                ],
+                "normalized_display_texts": [
+                  "2.62"
+                ],
+                "label": "2.62",
+                "dimension_count": 1,
+                "expected_count": 1
+              }
+            },
+            {
+              "name": "side_clearance_height_dimension",
+              "ok": true,
+              "details": {
+                "expected": 3.046594,
+                "geometry_measured": 3.046594,
+                "definition_points_measured": 3.046594,
+                "dimension_group_42_measured": 3.046594,
+                "display_text": "3.05"
+              }
+            }
+          ]
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 12,
+          "after": 7
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 10,
+          "after": 6
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 33,
+          "after": 21
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "INSERT"
+          ],
+          "before": 2,
+          "after": 1
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "MTEXT"
+          ],
+          "before": 12,
+          "after": 7
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "entity_counts",
+            "TEXT"
+          ],
+          "before": 8,
+          "after": 4
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "layer_entity_counts",
+            "SIDE_TEMPLATE"
+          ],
+          "before": 33,
+          "after": 21
         }
       ]
     }

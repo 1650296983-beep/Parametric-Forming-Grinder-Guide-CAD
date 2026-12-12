@@ -72,11 +72,9 @@ release 校验必须从 DXF 几何实体直接测量上下 R80 的最终开口�
 
 每条侧视型腔投影线必须与最终砂轮圆弧求真实交点；只有实际相交的线才断开，不得用同一个预估开口强制裁剪全部投影层。
 
-所有机台上砂轮的开口限制基准必须取真实型腔投影的最高层，包括同 R 瓦型的上弧顶。
-`upper_cavity_sagitta = max(cavity_projection_offsets) - guide_thickness`；磨前方块为零，
-磨前瓦型为上弧矢高，不能只按上弧端点高度限制开口。三头双导轨上上上保留其
-`fixed_top_gap` 对应的上弧端点位置，砂轮圆心仍需加上此矢高重算；下上上两节和总装
-继续使用相同公共基准。上轮关键高度、局部吃入量和所有相关 DIMENSION 定义点均须同步更新。
+所有机台上砂轮的开口限制基准必须取真实型腔投影的最高层，包括同 R 瓦型的上弧顶，以及 `block_to_tile` 下弧圆心在下侧（`arc_side == "lower"` 且 `arc_center_side == "lower"`，即 `R_inner - R_outer > 10.00 mm`）时因下弧矢高抬升的平顶高度（`offsets = (0.0, guide_thickness + arc_sagitta)`）。
+`upper_cavity_sagitta = max(cavity_projection_offsets) - guide_thickness`；普通磨前方块为零，
+下弧圆心在下侧的 `block_to_tile` 为下弧矢高 `arc_sagitta`，磨前瓦型为上弧矢高，不能只按上弧端点高度限制开口。三头双导轨上上上（`triple_double_up_up_up`）在全部工况（含 `same_r_tile`）均统一以 `slot_base_height = outer_height - block_fixed_top_gap - guide_thickness` 定位截面与三处侧视图，砂轮圆心加上当前 `upper_cavity_sagitta` 重算，确保截面与侧视零错位；下上上两节和总装继续使用相同公共基准。上轮关键高度、局部吃入量和所有相关 DIMENSION 定义点均须同步更新。
 
 release 必须逐条实测全部真实型腔投影上的圆弧开口，并在报告中保留逐层结果。
 没有真实交点的内侧投影层记为 `opening = null`（无缺口），允许保留完整投影线；
@@ -170,8 +168,8 @@ release 不输出辅助尺寸；当前包括双头机（上下）的 `12.50`、�
 `12.50` 和三头机单导轨（上上）的动态投影基准。618 磨床的 `20.90` 对应真实固定
 投影边界，继续保留。
 
-模板中的历史型腔投影线必须在重建前全部归入受控型腔图层并清除。校验应同时检查
-`SIDE_DERIVED` 中的当前投影层数和 `SIDE_TEMPLATE` 中是否残留旧的 DASHED 投影线。
+模板中的历史型腔投影线必须在重建前全部归入受控型腔图层并清除（例如 `double_head_up_down` 须扫描导轨全内腔 `(lower_y + 0.5, upper_y - 0.5)` 且覆盖全部工艺类型）。单导轨复制 `side_template.dxf` 时必须按侧视图区域边界（`template_min_x` / `template_min_y` / `template_max_y` / `right_x`）过滤，仅保留侧视本体及左端邻接的垂直度形位公差框，跳过重复图框 `INSERT`、截面区文字、空文字及视区外历史残余。校验应同时检查
+`SIDE_DERIVED` 中的当前投影层数（不得按 `expected_y` 预过滤）和 `SIDE_TEMPLATE` 中是否残留旧的 DASHED 投影线。
 
 ## 输出要求
 

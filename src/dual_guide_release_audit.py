@@ -208,11 +208,17 @@ def build_dimension_definition_point_audit_from_doc(
                 radius_match = min(matches, key=lambda item: item["distance"])
                 target = endpoint_1 if radius_match is matches[0] else endpoint_2
             else:
+                preferred_layers = (
+                    {"PARAM_SLOT"}
+                    if role == "R_form"
+                    else ({"SIDE_TEMPLATE"} if role == "wheel_radius" else None)
+                )
                 radius_match = _nearest_radius_geometry(
                     center,
                     target,
                     target_measurement,
                     geometry,
+                    allowed_layers=preferred_layers,
                 )
             point_error = radius_match["distance"]
             expected_1 = radius_match["center"]
@@ -442,6 +448,17 @@ _AUDIT_ROLE_ALIASES = {
 }
 
 
+def _dimension_is_in_side_view(dimension: Any, machine: MachineConfig) -> bool:
+    if dimension.dxf.layer == "SIDE_DIMENSION":
+        return True
+    if machine.guide_sections == 2:
+        for attr in ("defpoint4", "defpoint2", "defpoint3", "defpoint"):
+            if dimension.dxf.hasattr(attr):
+                point = dimension.dxf.get(attr)
+                return float(point.x) >= 3310.0
+    return False
+
+
 def _dimension_role(
     dimension: Any,
     display_text: str,
@@ -462,14 +479,22 @@ def _dimension_role(
     normalized = display_text.replace(" ", "")
     guide = profile.guide_spec
     r_form = profile.forming_spec.R_form if isinstance(profile, TileSection) else None
+    in_side_view = _dimension_is_in_side_view(dimension, machine)
     if (
         ("±0.01" in normalized or "\\S+0.01^-0.01;" in normalized)
         and _close(measurement, guide.guide_slot_width)
     ):
         return "slot_width"
-    if r_form is not None and normalized.startswith(f"R{r_form:.2f}"):
+    if (
+        not in_side_view
+        and r_form is not None
+        and dimension.dxf.hasattr("defpoint4")
+        and normalized.startswith(f"R{r_form:.2f}")
+    ):
         return "R_form"
-    if _close(measurement, guide.guide_thickness) and normalized == f"{guide.guide_thickness:.2f}":
+    if in_side_view and dimension.dxf.hasattr("defpoint4") and _close(measurement, machine.wheel_radius):
+        return "wheel_radius"
+    if not in_side_view and _close(measurement, guide.guide_thickness) and normalized == f"{guide.guide_thickness:.2f}":
         return "guide_thickness"
     if _close(measurement, _lower_wheel_crown_depth(profile, machine)):
         return "lower_wheel_crown_depth"
@@ -495,7 +520,7 @@ def _dimension_role(
     for value in (99.0, 90.0, 180.0, 131.0):
         if _close(measurement, value):
             return f"fixed_span_{value:g}"
-    if _close(measurement, machine.wheel_radius):
+    if in_side_view and _close(measurement, machine.wheel_radius):
         return "wheel_radius"
     if _close(measurement, 40.0):
         return "fixed_section_width_40"
@@ -674,6 +699,8 @@ def _nearest_radius_geometry(
     target: Any,
     measurement: float | None,
     geometry: list[Any],
+    *,
+    allowed_layers: set[str] | None = None,
 ) -> dict[str, Any]:
     best = {
         "distance": float("inf"),
@@ -682,6 +709,8 @@ def _nearest_radius_geometry(
     }
     for entity in geometry:
         if entity.dxftype() not in {"ARC", "CIRCLE"}:
+            continue
+        if allowed_layers is not None and entity.dxf.layer not in allowed_layers:
             continue
         radius = float(entity.dxf.radius)
         if measurement is None or abs(radius - measurement) > POINT_TOLERANCE:

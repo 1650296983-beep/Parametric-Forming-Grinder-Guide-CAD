@@ -220,6 +220,10 @@ def build_single_guide_profile_from_input(
             or BLOCK_THICKNESS_CLEARANCE
         )
         if finished_shape == "bread":
+            if abs(pre_grinding_spec.length - finished_spec.length) > 0.01:
+                raise ValueError(
+                    "方块成型磨前长度必须与成品长度一致（误差不得超过 0.01 mm）。"
+                )
             profile = build_block_guide_section(
                 pre_grinding_spec,
                 relief=relief,
@@ -227,7 +231,11 @@ def build_single_guide_profile_from_input(
                 slot_clearance=process_options.slot_clearance_override,
                 outer_width=machine.section_outer_width,
                 thickness_clearance_mid=thickness_clearance,
-                slot_base_height=machine.section_slot_base_height,
+                slot_base_height=_block_to_tile_slot_base_height(
+                    pre_grinding_spec,
+                    machine,
+                    thickness_clearance,
+                ),
                 center_opening=machine.section_center_opening,
                 finished_spec=finished_spec,
                 process_type="block_to_bread_rectangular",

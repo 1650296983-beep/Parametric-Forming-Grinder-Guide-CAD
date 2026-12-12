@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import io
-from math import atan2, degrees, hypot, sqrt
+from math import atan2, cos, degrees, hypot, radians, sin, sqrt
 from pathlib import Path
 import threading
 from typing import Any
@@ -11,6 +11,8 @@ from .dimension_writer import (
     DIMENSION_TEXT_FALLBACK_LAYER,
     DIMENSION_TEXT_STYLE,
     SlotDimensionGeometry,
+    TEMPLATE_DIMENSION_STYLE,
+    TEMPLATE_DIMENSION_TEXT_HEIGHT,
     TEXT_NOTE_LAYER,
     add_center_offset_dimension,
     add_fixed_template_dimensions,
@@ -512,6 +514,11 @@ def _build_triple_single_down_up_flat_arc_dxf_doc(
     )
     if output_mode == "release":
         _simplify_release_layers(doc)
+        assert_side_view_consistency(
+            doc,
+            tile_section,
+            machine_config=machine_config,
+        )
     normalize_dimension_display_precision(doc, modelspace)
     resolve_dimension_text_overlaps(doc)
     if dimension_offsets:
@@ -608,6 +615,7 @@ def _add_lower_facing_flat_arc_slot_entities(
         tile_section,
         slot_base_height_override=base_y - anchor.bottom,
         outer_height_override=anchor.top - anchor.bottom,
+        outer_width_override=anchor.right - anchor.left,
     )
 
     arc_base = sqrt(radius**2 - half_slot**2)
@@ -750,6 +758,7 @@ def _add_upper_facing_flat_arc_slot_entities(
         tile_section,
         slot_base_height_override=base_y - anchor.bottom,
         outer_height_override=anchor.top - anchor.bottom,
+        outer_width_override=anchor.right - anchor.left,
     )
 
     arc_base = sqrt(radius**2 - half_slot**2)
@@ -934,12 +943,13 @@ def _update_down_up_flat_arc_template_dimensions(
         tile_section.process_type == "block_to_tile"
         and tile_section.arc_side == "lower"
     )
+    want_two_r_form = tile_section.process_type == "tile"
     specs = flat_arc_section_specs(
         tile_section,
         geometry,
         index,
         include_slot_base=include_slot_base,
-        r_form_slots=1,
+        r_form_slots=2 if want_two_r_form else 1,
     )
     emit_section_dimensions(
         doc,
@@ -950,6 +960,13 @@ def _update_down_up_flat_arc_template_dimensions(
         _apply_flat_arc_section_spec,
         drop_roles=() if include_slot_base else (SECTION_SLOT_BASE_HEIGHT,),
     )
+    if want_two_r_form and len(index.entities(SECTION_R_FORM)) < 2:
+        _add_second_down_up_flat_arc_r_dimension(
+            doc,
+            modelspace,
+            tile_section.forming_spec.R_form,
+            geometry,
+        )
 
 
 def _apply_flat_arc_section_spec(doc, dimension, spec, geometry) -> None:
@@ -1131,24 +1148,125 @@ def _remove_unbound_flat_arc_slot_base_dimension(modelspace, geometry: SlotDimen
             modelspace.delete_entity(dimension)
 
 
+def _add_second_down_up_flat_arc_r_dimension(
+    doc,
+    modelspace,
+    radius: float,
+    geometry: SlotDimensionGeometry,
+) -> None:
+    """Emit the second R_form dimension for same_r_tile on single-carrier templates."""
+    center = geometry.lower_radius_center
+    target_xy = _snap_target_to_retained_param_arc(
+        modelspace,
+        center,
+        radius,
+        None,
+    )
+    if target_xy is None:
+        target_dx = min(geometry.slot_width / 2.0 - geometry.relief_radius, radius * 0.95)
+        target_y_offset = sqrt(max(0.0, radius * radius - target_dx * target_dx))
+        target_xy = (
+            geometry.center_x + target_dx,
+            center[1] + target_y_offset,
+        )
+    angle = degrees(atan2(target_xy[1] - center[1], target_xy[0] - center[0])) % 360.0
+    label = f"R{radius:.2f}"
+    text_insert = (geometry.outer_right + 8.5, geometry.outer_bottom + 4.5)
+    dim = modelspace.add_radius_dim(
+        center=(center[0], center[1]),
+        radius=radius,
+        angle=angle,
+        location=text_insert,
+        text=label,
+        dimstyle=TEMPLATE_DIMENSION_STYLE,
+        override={"dimtxt": TEMPLATE_DIMENSION_TEXT_HEIGHT},
+        dxfattribs={"layer": DIMENSION_LAYER},
+    )
+    dim.render()
+    dimension = dim.dimension
+    _update_down_up_flat_arc_r_dimension(
+        doc,
+        dimension,
+        radius,
+        geometry,
+        upper_arc=False,
+        leader_y_override=geometry.outer_bottom + 4.5,
+    )
+    set_dimension_role(dimension, SECTION_R_FORM)
+
+
+def _snap_target_to_retained_param_arc(
+    modelspace,
+    center: tuple[float, float],
+    radius: float,
+    preferred_target: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    candidates = [
+        arc
+        for arc in modelspace.query('ARC[layer=="PARAM_SLOT"]')
+        if abs(float(arc.dxf.radius) - radius) <= 0.01
+        and abs(float(arc.dxf.center.x) - center[0]) <= 0.05
+        and abs(float(arc.dxf.center.y) - center[1]) <= 0.05
+    ]
+    if not candidates:
+        return None
+    if preferred_target is not None:
+        px, py = preferred_target
+        for arc in candidates:
+            c = arc.dxf.center
+            r = float(arc.dxf.radius)
+            if abs(((px - float(c.x)) ** 2 + (py - float(c.y)) ** 2) ** 0.5 - r) > 1e-4:
+                continue
+            ang = degrees(atan2(py - float(c.y), px - float(c.x))) % 360.0
+            start = float(arc.dxf.start_angle) % 360.0
+            sweep = (float(arc.dxf.end_angle) - start) % 360.0
+            rel = (ang - start) % 360.0
+            if rel <= sweep + 0.05 or rel >= 360.0 - 0.05:
+                return preferred_target
+    chosen = max(
+        candidates,
+        key=lambda arc: (float(arc.start_point.x) + float(arc.end_point.x)) / 2.0,
+    )
+    start = float(chosen.dxf.start_angle) % 360.0
+    sweep = (float(chosen.dxf.end_angle) - start) % 360.0
+    mid_rad = radians((start + sweep * 0.5) % 360.0)
+    return (
+        float(chosen.dxf.center.x) + float(chosen.dxf.radius) * cos(mid_rad),
+        float(chosen.dxf.center.y) + float(chosen.dxf.radius) * sin(mid_rad),
+    )
+
+
 def _update_down_up_flat_arc_r_dimension(
     doc,
     dimension,
     radius: float,
     geometry: SlotDimensionGeometry,
     upper_arc: bool = False,
+    *,
+    leader_y_override: float | None = None,
 ) -> None:
     old_center = dimension.dxf.defpoint
     new_center = geometry.upper_radius_center if upper_arc else geometry.lower_radius_center
     target_dx = min(geometry.slot_width / 2.0 - geometry.relief_radius, radius * 0.95)
-    target_y_offset = sqrt(radius * radius - target_dx * target_dx)
+    target_y_offset = sqrt(max(0.0, radius * radius - target_dx * target_dx))
     target_points_upward = upper_arc or new_center[1] <= geometry.base_y
-    target = (
+    default_target_xy = (
         geometry.center_x + target_dx,
         new_center[1] + (target_y_offset if target_points_upward else -target_y_offset),
-        0.0,
     )
-    leader_y = geometry.top_y + 6.5 if upper_arc else geometry.outer_top - 4.0
+    snapped_xy = _snap_target_to_retained_param_arc(
+        doc.modelspace(),
+        new_center,
+        radius,
+        default_target_xy,
+    )
+    target_xy = default_target_xy if snapped_xy is None else snapped_xy
+    target = (target_xy[0], target_xy[1], 0.0)
+    leader_y = (
+        leader_y_override
+        if leader_y_override is not None
+        else (geometry.top_y + 6.5 if upper_arc else geometry.outer_top - 4.0)
+    )
     text_insert = (geometry.outer_right + 8.5, leader_y, 0.0)
     dimension.dxf.defpoint = (new_center[0], new_center[1], old_center.z)
     dimension.dxf.defpoint4 = target
@@ -1372,6 +1490,7 @@ def _add_block_slot_entities(
         block_section,
         slot_base_height_override=slot_base_y - anchor.bottom,
         outer_height_override=anchor.top - anchor.bottom,
+        outer_width_override=anchor.right - anchor.left,
     )
     relief_radius = guide.relief.relief_size / 2.0
     center_transition_radius = CENTER_TRANSITION_RADIUS
@@ -2118,6 +2237,9 @@ def _add_param_slot_entities(
         tile_section,
         slot_base_height_override=base_y - outer_bottom,
         outer_height_override=outer_top - outer_bottom,
+        outer_width_override=(
+            None if anchor is None else anchor.right - anchor.left
+        ),
     )
     top_y = base_y + guide.guide_thickness
     x_center = guide.slot_center_offset if anchor is None else anchor.slot_center_x

@@ -18,7 +18,7 @@ from .global_rules import (
     default_thickness_clearance,
     process_options_from_mapping,
 )
-from .groove_profile import determine_groove_profile
+from .groove_profile import determine_groove_profile, normalize_shape
 from .guide_design_input import (
     _block_to_tile_slot_base_height,
     _legacy_finished_shape,
@@ -28,6 +28,7 @@ from .guide_design_input import (
     _parse_finished_spec,
     _validate_explicit_metadata,
     machine_template_rules,
+    side_vector_in_template,
 )
 from .machine_config import MachineConfig
 from .spec_parser import (
@@ -52,23 +53,67 @@ class DualGuideInputDecision:
     arc_center_side: str | None = None
     dimension_source: dict[str, str] | None = None
     finished_spec_order: str | None = None
+    groove_profile: str | None = None
+    wheel_sequence: tuple[str, ...] = ()
+    first_wheel_side: str | None = None
+    arc_side: str | None = None
+    arc_radius: float | None = None
+    first_wheel_vector: tuple[float, float] | None = None
+    arc_center_vector: tuple[float, float] | None = None
+    template_coordinate_system: str | None = None
+    confidence: str = "high"
+    warnings: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         payload = {
             "finished_product_spec": self.finished_product_spec,
+            "finished_spec": self.finished_product_spec,
             "pre_grinding_spec": self.pre_grinding_spec,
             "finished_product_shape": self.finished_product_shape,
             "pre_grinding_shape": self.pre_grinding_shape,
+            "product_shape_before": normalize_shape(self.pre_grinding_shape),
+            "product_shape_after": normalize_shape(self.finished_product_shape),
             "guide_profile_source": self.guide_profile_source,
             "final_section_profile_type": self.final_section_profile_type,
             "R_form_source": self.R_form_source,
             "process_options": dict(self.process_options),
             "arc_center_side": self.arc_center_side,
             "dimension_source": dict(self.dimension_source or {}),
+            "confidence": self.confidence,
+            "warnings": list(self.warnings),
         }
         if self.finished_spec_order is not None:
             payload["finished_spec_order"] = self.finished_spec_order
+        if self.groove_profile is not None:
+            payload["groove_profile"] = self.groove_profile
+        if self.wheel_sequence:
+            payload["wheel_sequence"] = list(self.wheel_sequence)
+        if self.first_wheel_side is not None:
+            payload["first_wheel_side"] = self.first_wheel_side
+        if self.arc_side is not None:
+            payload["arc_side"] = self.arc_side
+        if self.arc_radius is not None:
+            payload["arc_radius"] = self.arc_radius
+        if self.first_wheel_vector is not None:
+            payload["first_wheel_vector"] = list(self.first_wheel_vector)
+        if self.arc_center_vector is not None:
+            payload["arc_center_vector"] = list(self.arc_center_vector)
+        if self.template_coordinate_system is not None:
+            payload["template_coordinate_system"] = self.template_coordinate_system
         return payload
+
+
+def _dual_slot_base_height(
+    thickness_mid: float,
+    thickness_clearance_mid: float,
+    machine: MachineConfig,
+) -> float:
+    if machine.side_layout.block_side_mode != "fixed_top_gap":
+        return machine.section_slot_base_height
+    top_gap = machine.side_layout.block_fixed_top_gap
+    if top_gap is None:
+        raise ValueError("fixed_top_gap block side-view mode requires block_fixed_top_gap.")
+    return 27.0 - float(top_gap) - (float(thickness_mid) + float(thickness_clearance_mid))
 
 
 def build_dual_guide_profile_from_input(
@@ -160,6 +205,13 @@ def build_dual_guide_profile_from_input(
             f"expected '{groove.guide_profile_source}'."
         )
 
+    first_vector = side_vector_in_template(first_wheel_side, machine)
+    arc_center_vector = (
+        side_vector_in_template(groove.arc_center_side, machine)
+        if groove.arc_center_side is not None
+        else None
+    )
+
     if pre_grinding_shape == "block":
         if not isinstance(pre_grinding_spec, BlockSpec):
             raise TypeError("block pre-grinding input must parse as BlockSpec.")
@@ -168,14 +220,23 @@ def build_dual_guide_profile_from_input(
             or BLOCK_THICKNESS_CLEARANCE
         )
         if finished_shape == "bread":
+            if abs(pre_grinding_spec.length - finished_spec.length) > 0.01:
+                raise ValueError(
+                    "方块成型磨前长度必须与成品长度一致（误差不得超过 0.01 mm）。"
+                )
+            slot_reference = str(normalized.get("slot_reference", "width"))
             profile = build_block_guide_section(
                 pre_grinding_spec,
                 relief=relief,
-                slot_reference=str(normalized.get("slot_reference", "width")),
+                slot_reference=slot_reference,
                 slot_clearance=process_options.slot_clearance_override,
                 outer_width=machine.section_outer_width,
                 thickness_clearance_mid=thickness_clearance,
-                slot_base_height=machine.section_slot_base_height,
+                slot_base_height=_dual_slot_base_height(
+                    pre_grinding_spec.thickness_mid,
+                    thickness_clearance,
+                    machine,
+                ),
                 center_opening=machine.section_center_opening,
                 finished_spec=finished_spec,
                 process_type="block_to_bread_rectangular",
@@ -192,6 +253,16 @@ def build_dual_guide_profile_from_input(
                 process_options=asdict(process_options),
                 dimension_source=dict(groove.dimension_source),
                 finished_spec_order=finished_spec_order,
+                groove_profile=groove.groove_profile,
+                wheel_sequence=machine.wheel_positions,
+                first_wheel_side=first_wheel_side,
+                arc_side=groove.arc_side,
+                arc_radius=groove.arc_radius,
+                first_wheel_vector=first_vector,
+                arc_center_vector=arc_center_vector,
+                template_coordinate_system=machine.template_coordinate_system,
+                confidence=groove.confidence,
+                warnings=groove.warnings,
             )
             return finished_spec, pre_grinding_spec, profile, decision
 
@@ -229,6 +300,16 @@ def build_dual_guide_profile_from_input(
             arc_center_side=groove.arc_center_side,
             dimension_source=dict(groove.dimension_source),
             finished_spec_order=finished_spec_order,
+            groove_profile=groove.groove_profile,
+            wheel_sequence=machine.wheel_positions,
+            first_wheel_side=first_wheel_side,
+            arc_side=groove.arc_side,
+            arc_radius=groove.arc_radius,
+            first_wheel_vector=first_vector,
+            arc_center_vector=arc_center_vector,
+            template_coordinate_system=machine.template_coordinate_system,
+            confidence=groove.confidence,
+            warnings=groove.warnings,
         )
         return finished_spec, pre_grinding_spec, profile, decision
 
@@ -241,19 +322,24 @@ def build_dual_guide_profile_from_input(
         raise ValueError(
             "pre_grinding_shape='same_r_tile' requires equal pre-grinding radii."
         )
+    same_r_thickness_clearance = (
+        process_options.thickness_clearance_override
+        or default_thickness_clearance(
+            "same_r_tile",
+            pre_grinding_spec.chord_width,
+        )
+    )
     profile = build_tile_section(
         pre_grinding_spec,
         relief=relief,
-        thickness_clearance_mid=(
-            process_options.thickness_clearance_override
-            or default_thickness_clearance(
-                "same_r_tile",
-                pre_grinding_spec.chord_width,
-            )
-        ),
+        thickness_clearance_mid=same_r_thickness_clearance,
         tolerance_slot_clearance=process_options.slot_clearance_override,
         outer_width=machine.section_outer_width,
-        slot_base_height=machine.section_slot_base_height,
+        slot_base_height=_dual_slot_base_height(
+            pre_grinding_spec.preform_thickness_mid,
+            same_r_thickness_clearance,
+            machine,
+        ),
         center_opening=machine.section_center_opening,
     )
     validate_section_cavity_geometry(profile, machine)
@@ -268,5 +354,15 @@ def build_dual_guide_profile_from_input(
         process_options=asdict(process_options),
         dimension_source=dict(groove.dimension_source),
         finished_spec_order=finished_spec_order,
+        groove_profile=groove.groove_profile,
+        wheel_sequence=machine.wheel_positions,
+        first_wheel_side=first_wheel_side,
+        arc_side=groove.arc_side,
+        arc_radius=groove.arc_radius,
+        first_wheel_vector=first_vector,
+        arc_center_vector=arc_center_vector,
+        template_coordinate_system=machine.template_coordinate_system,
+        confidence=groove.confidence,
+        warnings=groove.warnings,
     )
     return finished_spec, pre_grinding_spec, profile, decision

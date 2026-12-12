@@ -75,8 +75,9 @@ def validate_block_relief_geometry(
     *,
     slot_base_height_override: float | None = None,
     outer_height_override: float | None = None,
+    outer_width_override: float | None = None,
 ) -> None:
-    """Reject relief overlap or vertical overflow before constructing DXF entities."""
+    """Reject relief overlap or vertical/horizontal overflow before constructing DXF entities."""
     diameter = guide.relief.relief_size
     relief_radius = diameter / 2.0
     if guide.guide_thickness <= diameter:
@@ -97,6 +98,17 @@ def validate_block_relief_geometry(
             f"{guide.relief.relief_count} 处直径 {diameter:.2f} mm（R{relief_radius:.2f}），"
             f"当前几何要求槽宽大于 {minimum_width:.2f} mm。"
             "请核对规格，或由工艺确认适用的窄槽避空方案；程序不会自动改变尺寸。"
+        )
+    outer_width = (
+        guide.outer_width
+        if outer_width_override is None
+        else float(outer_width_override)
+    )
+    if guide.guide_slot_width + diameter >= outer_width - 1e-6:
+        raise BlockReliefGeometryError(
+            f"槽宽 {guide.guide_slot_width:.2f} mm 与两侧避空（直径 {diameter:.2f} mm，单侧半径 R{relief_radius:.2f}）"
+            f"总宽 {guide.guide_slot_width + diameter:.2f} mm 超出或触及导轨外框宽度 {outer_width:.2f} mm，"
+            "无法在导轨内生成闭合槽口。请核对规格或机台外框宽度。"
         )
     slot_base = (
         guide.slot_base_height
@@ -129,6 +141,7 @@ def validate_section_cavity_geometry(
     *,
     slot_base_height_override: float | None = None,
     outer_height_override: float | None = None,
+    outer_width_override: float | None = None,
 ) -> None:
     """Unified pre-validation for rectangular, block-to-tile, and same-R tile cavities."""
     guide: GuideSpec = section.guide_spec
@@ -137,15 +150,27 @@ def validate_section_cavity_geometry(
         if outer_height_override is None
         else float(outer_height_override)
     )
+    if outer_width_override is not None:
+        outer_width = float(outer_width_override)
+    elif machine is not None:
+        outer_width = min(
+            float(guide.outer_width),
+            float(getattr(machine, "section_outer_width", guide.outer_width)),
+        )
+    else:
+        outer_width = float(guide.outer_width)
     if slot_base_height_override is not None:
         slot_base = float(slot_base_height_override)
     elif (
         machine is not None
-        and isinstance(section, BlockGuideSection)
         and getattr(getattr(machine, "side_layout", None), "block_side_mode", None)
         == "fixed_top_gap"
         and getattr(getattr(machine, "side_layout", None), "block_fixed_top_gap", None)
         is not None
+        and (
+            isinstance(section, BlockGuideSection)
+            or getattr(machine, "guide_sections", 1) == 2
+        )
     ):
         slot_base = (
             outer_height
@@ -155,7 +180,7 @@ def validate_section_cavity_geometry(
     else:
         slot_base = guide.slot_base_height
 
-    # Enforce shared thickness, relief-vs-opening width clearance, and baseline bounds.
+    # Enforce shared thickness, relief-vs-opening width clearance, outer width, and baseline bounds.
     diameter = guide.relief.relief_size
     relief_radius = diameter / 2.0
     if guide.guide_thickness <= diameter:
@@ -176,6 +201,12 @@ def validate_section_cavity_geometry(
             f"{guide.relief.relief_count} 处直径 {diameter:.2f} mm（R{relief_radius:.2f}），"
             f"当前几何要求槽宽大于 {minimum_width:.2f} mm。"
             "请核对规格，或由工艺确认适用的窄槽避空方案；程序不会自动改变尺寸。"
+        )
+    if guide.guide_slot_width + diameter >= outer_width - 1e-6:
+        raise BlockReliefGeometryError(
+            f"槽宽 {guide.guide_slot_width:.2f} mm 与两侧避空（直径 {diameter:.2f} mm，单侧半径 R{relief_radius:.2f}）"
+            f"总宽 {guide.guide_slot_width + diameter:.2f} mm 超出或触及导轨外框宽度 {outer_width:.2f} mm，"
+            "无法在导轨内生成闭合槽口。请核对规格或机台外框宽度。"
         )
     if slot_base - relief_radius <= 1e-6:
         raise BlockReliefGeometryError(
@@ -293,7 +324,7 @@ def validate_section_cavity_geometry(
                 f"槽宽 {guide.guide_slot_width:.2f} mm 与主圆弧 R{radius:.2f}、避空 R{relief_radius:.2f} "
                 "相交后下弧有效跨度不足，无法生成有效主圆弧。"
             )
-    max_cavity_y = max(center_relief_y, top_y + relief_radius)
+    max_cavity_y = max(center_relief_y, top_y + relief_radius, top_y + arc_sagitta)
     if max_cavity_y >= outer_height - 1e-6:
         raise BlockReliefGeometryError(
             f"型腔顶部高度 {max_cavity_y:.2f} mm 超出或触及导轨外框高度 {outer_height:.2f} mm，"
@@ -318,6 +349,14 @@ def build_block_guide_section(
 ) -> BlockGuideSection:
     if slot_reference not in {"length", "width"}:
         raise ValueError("slot_reference must be 'length' or 'width'.")
+    if (
+        process_type == "block_to_bread_rectangular"
+        and slot_reference == "width"
+        and not spec.has_width_tolerance
+    ):
+        raise ValueError(
+            "方块成型磨前宽度必须包含上下公差，例如 22(-0.02/-0.04)。"
+        )
     slot_reference_value = getattr(spec, slot_reference)
     preform_tolerance = ProductPreFormTolerance(upper=0.0, lower=0.0)
     if slot_reference == "length" and spec.has_length_tolerance:

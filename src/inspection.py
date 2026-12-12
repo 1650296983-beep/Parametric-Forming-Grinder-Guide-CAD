@@ -15,8 +15,10 @@ from .dimension_roles import (
     REQUIRED_BLOCK_TO_BREAD_DIMENSION_ROLES,
     REQUIRED_BLOCK_TO_TILE_DIMENSION_ROLES,
     SECTION_CENTER_OPENING,
+    SECTION_DIMENSION_ROLES,
     UPPER_WHEEL_KEY_PROCESS_HEIGHT,
     UPPER_WHEEL_LOCAL_CUT_IN_DEPTH,
+    WHEEL_RADIUS,
     get_dimension_role,
 )
 from .geometry import TileSection
@@ -526,8 +528,7 @@ def _dimension_consistency_checks(doc, profile: TileSection | BlockGuideSection,
     if isinstance(profile, TileSection):
         r_expected_count = (
             1
-            if profile.process_type == "block_to_tile"
-            or machine.section_style == "triple_single_down_up_flat_arc"
+            if profile.process_type in {"block_to_tile", "block_to_bread"}
             else 2
         )
         checks.append(
@@ -541,45 +542,158 @@ def _dimension_consistency_checks(doc, profile: TileSection | BlockGuideSection,
                 expected_count=r_expected_count,
             )
         )
-    if isinstance(profile, TileSection) and machine.section_style != "triple_single_down_up_flat_arc":
-        side = _build_machine_side(profile, machine)
-        cavity_projection = derive_cavity_projection_profile(
-            profile,
-            side.derived.guide_thickness,
-        )
-        cavity_projection_ok = cavity_projection_matches_pre_grinding_shape(
-            doc,
-            profile,
-            side,
-        )
-        clearance = measure_side_clearance_consistency(doc, side)
-        checks.extend(
-            [
-                _check(
-                    "side_cavity_projection_from_pre_grinding_shape",
-                    cavity_projection_ok,
-                    {
-                        "pre_grinding_shape": cavity_projection.pre_grinding_shape,
-                        "expected_line_count": cavity_projection.line_count,
-                        "surface_roles": list(
-                            cavity_projection.surface_roles
-                        ),
-                    },
-                ),
-                _check(
-                    "side_clearance_height_dimension",
-                    clearance.ok,
-                    {
-                        "expected": round(clearance.expected, 6),
-                        "geometry_measured": _round_optional(clearance.measured_geometry),
-                        "definition_points_measured": _round_optional(clearance.measured_dimension_points),
-                        "dimension_group_42_measured": _round_optional(clearance.measured_dimension_group_42),
-                        "display_text": clearance.text_label,
-                    },
-                ),
-            ]
-        )
+    side = _build_machine_side(profile, machine)
+    cavity_projection = derive_cavity_projection_profile(
+        profile,
+        side.derived.guide_thickness,
+    )
+    cavity_projection_ok = cavity_projection_matches_pre_grinding_shape(
+        doc,
+        profile,
+        side,
+    )
+    clearance = measure_side_clearance_consistency(doc, side)
+    checks.extend(
+        [
+            _check(
+                "side_cavity_projection_from_pre_grinding_shape",
+                cavity_projection_ok,
+                {
+                    "pre_grinding_shape": cavity_projection.pre_grinding_shape,
+                    "expected_line_count": cavity_projection.line_count,
+                    "surface_roles": list(cavity_projection.surface_roles),
+                },
+            ),
+            _check_section_side_cavity_height_consistency(
+                doc,
+                profile,
+                side,
+                cavity_projection,
+            ),
+            _check(
+                "side_clearance_height_dimension",
+                clearance.ok,
+                {
+                    "expected": round(clearance.expected, 6),
+                    "geometry_measured": _round_optional(clearance.measured_geometry),
+                    "definition_points_measured": _round_optional(clearance.measured_dimension_points),
+                    "dimension_group_42_measured": _round_optional(clearance.measured_dimension_group_42),
+                    "display_text": clearance.text_label,
+                },
+            ),
+        ]
+    )
     return checks
+
+
+def _check_section_side_cavity_height_consistency(
+    doc,
+    profile: TileSection | BlockGuideSection,
+    side,
+    projection,
+) -> InspectionCheck:
+    """Cross-check actual PARAM_SLOT side relief heights against SIDE_DERIVED projections."""
+    _, _, frame_bottom, frame_top, _ = _locate_section_frame_bounds(doc, profile)
+    relief_radius = profile.guide_spec.relief.relief_size / 2.0
+    relief_arcs = [
+        arc
+        for arc in doc.modelspace().query('ARC[layer=="PARAM_SLOT"]')
+        if abs(float(arc.dxf.radius) - relief_radius) <= TOLERANCE
+        and frame_bottom - 1.0 <= float(arc.dxf.center.y) <= frame_top + 1.0
+    ]
+    section_base_rel = None
+    section_top_edge_rel = None
+    if len(relief_arcs) >= 4:
+        min_x = min(float(arc.dxf.center.x) for arc in relief_arcs)
+        max_x = max(float(arc.dxf.center.x) for arc in relief_arcs)
+        side_arcs = [
+            arc
+            for arc in relief_arcs
+            if abs(float(arc.dxf.center.x) - min_x) <= TOLERANCE
+            or abs(float(arc.dxf.center.x) - max_x) <= TOLERANCE
+        ]
+        if len(side_arcs) >= 4:
+            section_base_rel = round(
+                min(float(arc.dxf.center.y) for arc in side_arcs) - frame_bottom,
+                6,
+            )
+            section_top_edge_rel = round(
+                max(float(arc.dxf.center.y) for arc in side_arcs) - frame_bottom,
+                6,
+            )
+
+    layout = side.layout
+    raw_ys = sorted(
+        float(entity.dxf.start.y)
+        for entity in doc.modelspace().query("LINE")
+        if entity.dxf.layer == "SIDE_DERIVED"
+        and abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) <= TOLERANCE
+        and layout.left_x - TOLERANCE
+        <= (float(entity.dxf.start.x) + float(entity.dxf.end.x)) / 2.0
+        <= layout.right_x + TOLERANCE
+    )
+    ys: list[float] = []
+    for y_val in raw_ys:
+        if not ys or abs(y_val - ys[-1]) > 1e-4:
+            ys.append(y_val)
+
+    side_base_rel = None
+    side_top_edge_rel = None
+    ok = False
+    if (
+        section_base_rel is not None
+        and section_top_edge_rel is not None
+        and len(ys) == projection.line_count
+    ):
+        if projection.pre_grinding_shape == "tile":
+            sorted_offsets = sorted(projection.offsets)
+            top_edge_idx = min(
+                range(len(sorted_offsets)),
+                key=lambda idx: abs(
+                    sorted_offsets[idx] - profile.guide_spec.guide_thickness
+                ),
+            )
+            side_base_rel = round(ys[0] - layout.lower_y, 6)
+            side_top_edge_rel = round(ys[top_edge_idx] - layout.lower_y, 6)
+            expected_upper_crown = round(
+                section_base_rel + max(projection.offsets), 6
+            )
+            upper_crown_ok = (
+                abs((ys[-1] - layout.lower_y) - expected_upper_crown) <= TOLERANCE
+            )
+        elif (
+            projection.pre_grinding_shape == "bread"
+            and getattr(profile, "arc_side", None) == "lower"
+        ):
+            side_base_rel = round(ys[1] - layout.lower_y, 6)
+            side_top_edge_rel = round(ys[2] - layout.lower_y, 6)
+            upper_crown_ok = True
+        elif (
+            projection.pre_grinding_shape == "bread"
+            and getattr(profile, "arc_side", None) == "upper"
+        ):
+            side_base_rel = round(ys[0] - layout.lower_y, 6)
+            side_top_edge_rel = round(ys[1] - layout.lower_y, 6)
+            upper_crown_ok = True
+        else:
+            side_base_rel = round(ys[0] - layout.lower_y, 6)
+            side_top_edge_rel = round(ys[-1] - layout.lower_y, 6)
+            upper_crown_ok = True
+        ok = (
+            upper_crown_ok
+            and abs(side_base_rel - section_base_rel) <= TOLERANCE
+            and abs(side_top_edge_rel - section_top_edge_rel) <= TOLERANCE
+        )
+    return _check(
+        "section_side_cavity_height_consistency",
+        ok,
+        {
+            "section_base_rel": section_base_rel,
+            "section_top_edge_rel": section_top_edge_rel,
+            "side_base_rel": side_base_rel,
+            "side_top_edge_rel": side_top_edge_rel,
+        },
+    )
 
 
 def _linear_dimension_check(
@@ -889,6 +1003,11 @@ def _check_side_r80_dimensions_bound_to_arcs(doc, machine: MachineConfig) -> Ins
     dimensions = []
     for entity in doc.modelspace():
         if entity.dxftype() != "DIMENSION":
+            continue
+        if entity.dxf.layer != SIDE_DIMENSION_LAYER:
+            continue
+        role = get_dimension_role(entity)
+        if role in SECTION_DIMENSION_ROLES:
             continue
         try:
             measurement = float(entity.get_measurement())

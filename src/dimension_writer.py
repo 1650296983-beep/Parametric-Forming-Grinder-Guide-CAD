@@ -934,6 +934,22 @@ def _r_form_dimension_max_dx(
     return radius * sin(beta_limit - margin)
 
 
+def _r_form_dimension_outer_limit_dx(
+    geometry: SlotDimensionGeometry,
+    radius: float,
+) -> float | None:
+    half_slot = geometry.slot_width / 2.0
+    relief_radius = geometry.relief_radius
+    if radius <= 0.0 or relief_radius <= 0.0 or not (0.0 < half_slot < radius):
+        return None
+    relief_cosine = 1.0 - (relief_radius * relief_radius) / (2.0 * radius * radius)
+    alpha = acos(min(1.0, max(-1.0, relief_cosine)))
+    beta_limit = asin(half_slot / radius) - alpha
+    if beta_limit <= 0.0:
+        return None
+    return radius * sin(beta_limit)
+
+
 def _r_form_dimension_layout(
     geometry: SlotDimensionGeometry,
     radius: float,
@@ -951,6 +967,13 @@ def _r_form_dimension_layout(
     max_dx = _r_form_dimension_max_dx(geometry, radius, dx)
     if max_dx is not None:
         dx = max_dx
+    if not is_lower and radius > 0.0:
+        center_r = geometry.center_transition_radius
+        min_retained_dx = (half_opening + center_r) * radius / (radius + center_r)
+        outer_retained_dx = _r_form_dimension_outer_limit_dx(geometry, radius)
+        if outer_retained_dx is not None and min_retained_dx < outer_retained_dx - 1e-6:
+            if dx <= min_retained_dx + 1e-4 or dx >= outer_retained_dx - 1e-4:
+                dx = (min_retained_dx + outer_retained_dx) / 2.0
     y = center[1] + (radius * radius - dx * dx) ** 0.5
     if not is_lower:
         if prefer_left:
