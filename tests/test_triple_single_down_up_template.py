@@ -11,6 +11,7 @@ from src.dimension_roles import (
     SECTION_DIMENSION_ROLES,
     UPPER_WHEEL_KEY_PROCESS_HEIGHT,
     UPPER_WHEEL_LOCAL_CUT_IN_DEPTH,
+    WHEEL_RADIUS,
     get_dimension_role,
 )
 from src.geometry import (
@@ -406,7 +407,7 @@ def _assert_required_process_dimensions(doc, profile, machine) -> None:
     }
     assert set(REQUIRED_BLOCK_TO_TILE_DIMENSION_ROLES) <= set(dimensions)
     assert set(dimensions) <= set(REQUIRED_BLOCK_TO_TILE_DIMENSION_ROLES) | (
-        SECTION_DIMENSION_ROLES
+        SECTION_DIMENSION_ROLES | {WHEEL_RADIUS}
     ), "unexpected extra dimension role"
     for role, value in expected.items():
         assert dimensions[role].get_measurement() == pytest.approx(value)

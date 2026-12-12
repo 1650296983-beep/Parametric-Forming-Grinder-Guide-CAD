@@ -24,6 +24,8 @@ from .dimension_roles import (
     LOWER_WHEEL_NOTCH_OPENING,
     UPPER_WHEEL_KEY_PROCESS_HEIGHT,
     UPPER_WHEEL_LOCAL_CUT_IN_DEPTH,
+    WHEEL_RADIUS,
+    set_dimension_role,
 )
 from .geometry import TileSection
 from .side_view import SideViewGeometry, build_side_view_geometry
@@ -275,6 +277,8 @@ def _copy_side_template_entities(
     for entity in source_doc.modelspace():
         if not _is_copyable_side_template_entity(entity):
             continue
+        if not is_side_template_entity_in_bounds(entity, geometry.layout):
+            continue
         if entity.dxftype() == "DIMENSION":
             copied = copy_template_dimension_without_associations(entity)
         else:
@@ -395,6 +399,7 @@ def _bind_r80_dimensions_to_formal_arcs(
             dimension.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], float(old_target.z))
         _set_actual_measurement(dimension, radius)
         dimension.dxf.text = f"R{radius:.2f}"
+        set_dimension_role(dimension, WHEEL_RADIUS)
         try:
             dimension.render()
         except Exception:
@@ -416,11 +421,90 @@ def _is_copyable_side_template_entity(entity) -> bool:
         "CIRCLE",
         "LWPOLYLINE",
         "HATCH",
-        "INSERT",
         "DIMENSION",
         "TEXT",
         "MTEXT",
     }
+
+
+def is_side_template_entity_in_bounds(
+    entity,
+    layout: SideViewLayoutConfig,
+) -> bool:
+    """Keep only side-view entities (including the adjacent GD&T box) and drop duplicated title-block/section junk."""
+    entity_type = entity.dxftype()
+    if entity_type == "INSERT":
+        return False
+    if entity_type == "TEXT":
+        if not str(entity.dxf.get("text", "")).strip():
+            return False
+    elif entity_type == "MTEXT":
+        try:
+            plain = entity.plain_text()
+        except Exception:
+            plain = str(entity.text)
+        if not plain.strip():
+            return False
+
+    xs: list[float] = []
+    ys: list[float] = []
+    if entity_type == "LINE":
+        xs = [float(entity.dxf.start.x), float(entity.dxf.end.x)]
+        ys = [float(entity.dxf.start.y), float(entity.dxf.end.y)]
+    elif entity_type == "LWPOLYLINE":
+        pts = list(entity.get_points())
+        xs = [float(p[0]) for p in pts]
+        ys = [float(p[1]) for p in pts]
+    elif entity_type == "ARC":
+        # Wheel centers sit +-R away from the guide outline; validate Y via arc endpoints.
+        xs = [
+            float(entity.dxf.center.x),
+            float(entity.start_point.x),
+            float(entity.end_point.x),
+        ]
+        ys = [float(entity.start_point.y), float(entity.end_point.y)]
+    elif entity_type == "CIRCLE":
+        cx = float(entity.dxf.center.x)
+        cy = float(entity.dxf.center.y)
+        r = float(entity.dxf.radius)
+        xs = [cx - r, cx + r]
+        ys = [cy - r, cy + r]
+    elif entity_type in {"TEXT", "MTEXT"}:
+        xs = [float(entity.dxf.insert.x)]
+        ys = [float(entity.dxf.insert.y)]
+    elif entity_type == "DIMENSION":
+        for attr in ("defpoint2", "defpoint3", "defpoint4", "text_midpoint"):
+            if entity.dxf.hasattr(attr):
+                pt = entity.dxf.get(attr)
+                xs.append(float(pt.x))
+                ys.append(float(pt.y))
+        if not xs and entity.dxf.hasattr("defpoint"):
+            pt = entity.dxf.defpoint
+            xs.append(float(pt.x))
+            ys.append(float(pt.y))
+    elif entity_type == "HATCH":
+        for path in entity.paths:
+            if hasattr(path, "vertices"):
+                for vertex in path.vertices:
+                    xs.append(float(vertex[0]))
+                    ys.append(float(vertex[1]))
+            elif hasattr(path, "edges"):
+                for edge in path.edges:
+                    if hasattr(edge, "start"):
+                        xs.append(float(edge.start[0]))
+                        ys.append(float(edge.start[1]))
+    else:
+        return True
+
+    if not xs or not ys:
+        return False
+    min_x = min(float(layout.template_min_x), float(layout.left_x)) - 45.0
+    max_x = float(layout.right_x) + 120.0
+    if max(xs) < min_x or min(xs) > max_x:
+        return False
+    if max(ys) < float(layout.template_min_y) or min(ys) > float(layout.template_max_y):
+        return False
+    return True
 
 
 def _side_layer_for_template_entity(entity) -> str:
@@ -788,7 +872,11 @@ def _update_down_up_slot_projection_lines(entity, geometry: SideViewGeometry) ->
         return
     layout = geometry.layout
     base_y = layout.lower_y + geometry.derived.slot_base_height
-    top_y = base_y + geometry.derived.guide_thickness
+    top_y = (
+        base_y
+        + geometry.derived.guide_thickness
+        + geometry.derived.upper_cavity_sagitta
+    )
     old_top_y = layout.lower_y + 17.45
     y = entity.dxf.start.y
     if abs(y - old_top_y) <= 0.6:
@@ -817,42 +905,19 @@ def _update_down_up_slot_projection_lines(entity, geometry: SideViewGeometry) ->
 def _update_double_head_up_down_slot_projection_lines(entity, geometry: SideViewGeometry) -> None:
     if abs(entity.dxf.start.y - entity.dxf.end.y) > 1e-6:
         return
-    if abs(
-        geometry.derived.side_projected_slot_height
-        - geometry.derived.slot_base_height
-    ) > 0.001:
-        _update_double_head_up_down_tile_slot_projection_lines(entity, geometry)
-        return
     if str(entity.dxf.linetype).upper() != "DASHED":
         return
     layout = geometry.layout
-    base_y = layout.lower_y + geometry.derived.slot_base_height
-    top_y = base_y + geometry.derived.guide_thickness
+    center_x = (float(entity.dxf.start.x) + float(entity.dxf.end.x)) / 2.0
     y = float(entity.dxf.start.y)
-    if not base_y - 0.1 <= y <= top_y + 0.6:
+    if not (
+        layout.left_x - 0.01 <= center_x <= layout.right_x + 0.01
+        and layout.lower_y + 0.5 < y < layout.upper_y - 0.5
+    ):
         return
     entity.dxf.layer = SIDE_DERIVED_LAYER
     entity.dxf.color = 256
     entity.dxf.linetype = "BYLAYER"
-
-
-def _update_double_head_up_down_tile_slot_projection_lines(
-    entity,
-    geometry: SideViewGeometry,
-) -> None:
-    layout = geometry.layout
-    base_y = layout.lower_y + geometry.derived.slot_base_height
-    top_y = base_y + geometry.derived.guide_thickness
-    center_x = (float(entity.dxf.start.x) + float(entity.dxf.end.x)) / 2.0
-    y = float(entity.dxf.start.y)
-    if (
-        str(entity.dxf.linetype).upper() == "DASHED"
-        and layout.left_x - 0.01 <= center_x <= layout.right_x + 0.01
-        and base_y - 0.6 <= y <= top_y + 0.6
-    ):
-        entity.dxf.layer = SIDE_DERIVED_LAYER
-        entity.dxf.color = 256
-        entity.dxf.linetype = "BYLAYER"
 
 
 def _replace_endpoint_near(entity, center_x: float, new_left: float, new_right: float) -> None:
@@ -1007,6 +1072,7 @@ def _update_block_reference_lines(entity, geometry: SideViewGeometry) -> None:
     working_y = layout.upper_y - geometry.derived.side_clearance_height
     start = entity.dxf.start
     end = entity.dxf.end
+    center_x = (float(start.x) + float(end.x)) / 2.0
     if abs(start.y - old_projected_y) < 0.6 or abs(start.y - standard_projected_y) < 0.6:
         entity.dxf.start = (start.x, projected_y, start.z)
         entity.dxf.end = (end.x, projected_y, end.z)
@@ -1015,6 +1081,14 @@ def _update_block_reference_lines(entity, geometry: SideViewGeometry) -> None:
         entity.dxf.start = (start.x, working_y, start.z)
         entity.dxf.end = (end.x, working_y, end.z)
         entity.dxf.layer = SIDE_DERIVED_LAYER
+    elif (
+        str(entity.dxf.linetype).upper() == "DASHED"
+        and layout.left_x - 0.01 <= center_x <= layout.right_x + 0.01
+        and layout.lower_y + 0.5 < float(start.y) < layout.upper_y - 0.5
+    ):
+        entity.dxf.layer = SIDE_DERIVED_LAYER
+        entity.dxf.color = 256
+        entity.dxf.linetype = "BYLAYER"
 
 
 def _update_derived_dimension(entity, geometry: SideViewGeometry, side_style: str = "standard") -> bool:
@@ -1041,6 +1115,7 @@ def _update_derived_dimension(entity, geometry: SideViewGeometry, side_style: st
     ):
         _bind_down_up_r80_dimension_to_arc(entity, geometry)
         _set_actual_measurement(entity, geometry.template.wheel_radius)
+        set_dimension_role(entity, WHEEL_RADIUS)
         return True
     if abs(measurement - derived.side_projected_slot_height) < 0.05:
         _set_vertical_dimension_measurement(entity, derived.side_projected_slot_height)

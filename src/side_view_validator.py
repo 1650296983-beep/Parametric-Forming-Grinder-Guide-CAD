@@ -16,6 +16,7 @@ from .side_view_writer import (
     SIDE_DERIVED_LAYER,
     SIDE_DIMENSION_LAYER,
     SIDE_TEMPLATE_LAYER,
+    is_side_template_entity_in_bounds,
 )
 
 
@@ -123,40 +124,35 @@ def cavity_projection_matches_pre_grinding_shape(
         round(base_y + offset, 6)
         for offset in projection.offsets
     )
-    observed = sorted(
-        {
-            round(float(entity.dxf.start.y), 6)
-            for entity in doc.modelspace().query("LINE")
-            if entity.dxf.layer == SIDE_DERIVED_LAYER
-            and abs(
-                float(entity.dxf.start.y) - float(entity.dxf.end.y)
-            )
-            <= 0.001
-            and geometry.layout.left_x - 0.001
-            <= (
-                float(entity.dxf.start.x) + float(entity.dxf.end.x)
-            )
-            / 2.0
-            <= geometry.layout.right_x + 0.001
-            and any(
-                abs(float(entity.dxf.start.y) - expected_y) <= 0.001
-                for expected_y in expected
-            )
-        }
+    raw_observed = sorted(
+        float(entity.dxf.start.y)
+        for entity in doc.modelspace().query("LINE")
+        if entity.dxf.layer == SIDE_DERIVED_LAYER
+        and abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) <= 0.001
+        and geometry.layout.left_x - 0.001
+        <= (float(entity.dxf.start.x) + float(entity.dxf.end.x)) / 2.0
+        <= geometry.layout.right_x + 0.001
     )
-    stale_template_projection = section.process_type == "block_to_tile" and any(
+    observed: list[float] = []
+    for y_val in raw_observed:
+        if not observed or abs(y_val - observed[-1]) > 1e-4:
+            observed.append(round(y_val, 6))
+    stale_template_projection = any(
         entity.dxf.layer == SIDE_TEMPLATE_LAYER
         and str(entity.dxf.linetype).upper() == "DASHED"
         and abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) <= 0.001
         and geometry.layout.left_x - 0.001
         <= (float(entity.dxf.start.x) + float(entity.dxf.end.x)) / 2.0
         <= geometry.layout.right_x + 0.001
-        and base_y - 0.6
-        <= float(entity.dxf.start.y)
-        <= base_y + geometry.derived.guide_thickness + 0.6
+        and geometry.layout.lower_y + 0.5
+        < float(entity.dxf.start.y)
+        < geometry.layout.upper_y - 0.5
         for entity in doc.modelspace().query("LINE")
     )
-    return observed == expected and not stale_template_projection
+    levels_match = len(observed) == len(expected) and all(
+        abs(obs - exp) <= 0.001 for obs, exp in zip(observed, expected)
+    )
+    return levels_match and not stale_template_projection
 
 
 def write_side_view_report(
@@ -226,7 +222,7 @@ def write_side_view_report(
                 f"{geometry.derived.side_projected_slot_height:.2f}" in labels
                 and f"{geometry.derived.side_clearance_height:.2f}" in labels
             )
-            template_counts = _fixed_entity_counts(template_doc)
+            template_counts = _fixed_entity_counts(template_doc, geometry.layout)
             target_counts = _target_side_fixed_entity_counts(doc)
             fixed_template_entities_preserved = all(
                 target_counts.get(entity_type, 0) >= template_counts.get(entity_type, 0)
@@ -461,47 +457,53 @@ def _measure_side_clearance_from_geometry(doc, geometry: SideViewGeometry) -> fl
     return min(candidates, key=lambda value: abs(value - geometry.derived.side_clearance_height))
 
 
-def _measure_side_clearance_from_dimension_points(doc, label: str) -> float | None:
+def _matching_side_vertical_dimension(doc, label: str):
+    fallback = None
     for entity in doc.modelspace():
         if entity.dxf.layer != SIDE_DIMENSION_LAYER or entity.dxftype() != "DIMENSION":
             continue
         if entity.dxf.text != label:
             continue
         if entity.dxf.hasattr("defpoint2") and entity.dxf.hasattr("defpoint3"):
-            return abs(entity.dxf.defpoint2.y - entity.dxf.defpoint3.y)
-        try:
-            return float(entity.get_measurement())
-        except Exception:
-            return None
-    return None
+            if abs(float(entity.dxf.defpoint2.y) - float(entity.dxf.defpoint3.y)) > 0.01:
+                return entity
+        if fallback is None:
+            fallback = entity
+    return fallback
+
+
+def _measure_side_clearance_from_dimension_points(doc, label: str) -> float | None:
+    entity = _matching_side_vertical_dimension(doc, label)
+    if entity is None:
+        return None
+    if entity.dxf.hasattr("defpoint2") and entity.dxf.hasattr("defpoint3"):
+        return abs(entity.dxf.defpoint2.y - entity.dxf.defpoint3.y)
+    try:
+        return float(entity.get_measurement())
+    except Exception:
+        return None
 
 
 def _measure_side_dimension_group_42(doc, label: str) -> float | None:
-    for entity in doc.modelspace():
-        if entity.dxf.layer != SIDE_DIMENSION_LAYER or entity.dxftype() != "DIMENSION":
-            continue
-        if entity.dxf.text != label:
-            continue
-        if entity.dxf.hasattr("actual_measurement"):
-            return float(entity.dxf.actual_measurement)
+    entity = _matching_side_vertical_dimension(doc, label)
+    if entity is None:
         return None
+    if entity.dxf.hasattr("actual_measurement"):
+        return float(entity.dxf.actual_measurement)
     return None
 
 
 def _side_dimension_display_text(doc, label: str) -> str:
-    for entity in doc.modelspace():
-        if entity.dxf.layer != SIDE_DIMENSION_LAYER or entity.dxftype() != "DIMENSION":
-            continue
-        if entity.dxf.text != label:
-            continue
-        if entity.dxf.hasattr("geometry") and entity.dxf.geometry in doc.blocks:
-            for block_entity in doc.blocks[entity.dxf.geometry]:
-                if block_entity.dxftype() == "TEXT":
-                    return block_entity.dxf.text
-                if block_entity.dxftype() == "MTEXT":
-                    return block_entity.text
-        return entity.dxf.text
-    return ""
+    entity = _matching_side_vertical_dimension(doc, label)
+    if entity is None:
+        return ""
+    if entity.dxf.hasattr("geometry") and entity.dxf.geometry in doc.blocks:
+        for block_entity in doc.blocks[entity.dxf.geometry]:
+            if block_entity.dxftype() == "TEXT":
+                return block_entity.dxf.text
+            if block_entity.dxftype() == "MTEXT":
+                return block_entity.text
+    return entity.dxf.text
 
 
 def _fmt_optional(value: float | None) -> str:
@@ -510,11 +512,25 @@ def _fmt_optional(value: float | None) -> str:
     return f"{value:.6f}"
 
 
-def _fixed_entity_counts(doc) -> dict[str, int]:
+def _fixed_entity_counts(doc, layout=None) -> dict[str, int]:
     counts = {"LINE": 0, "ARC": 0, "LWPOLYLINE": 0}
     for entity in doc.modelspace():
-        if entity.dxftype() in counts:
-            counts[entity.dxftype()] += 1
+        if entity.dxftype() not in counts:
+            continue
+        if layout is not None:
+            if not is_side_template_entity_in_bounds(entity, layout):
+                continue
+            if (
+                entity.dxftype() == "LINE"
+                and (
+                    str(entity.dxf.linetype).upper() == "DASHED"
+                    or "虚线" in str(entity.dxf.layer)
+                )
+                and abs(float(entity.dxf.start.y) - float(entity.dxf.end.y)) <= 0.001
+                and layout.lower_y + 0.5 < float(entity.dxf.start.y) < layout.upper_y - 0.5
+            ):
+                continue
+        counts[entity.dxftype()] += 1
     return counts
 
 

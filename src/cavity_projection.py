@@ -25,9 +25,20 @@ def derive_cavity_projection_profile(
 ) -> CavityProjectionProfile:
     """Derive side-view cavity lines exclusively from the pre-grinding shape."""
     if isinstance(section, BlockGuideSection) or section.preform_block_spec is not None:
+        upper_offset = guide_thickness
+        if (
+            isinstance(section, TileSection)
+            and section.process_type == "block_to_tile"
+            and section.arc_side == "lower"
+            and section.arc_center_side == "lower"
+        ):
+            upper_offset = guide_thickness + _sagitta(
+                section.forming_spec.R_form,
+                section.guide_spec.guide_slot_width,
+            )
         return CavityProjectionProfile(
             pre_grinding_shape="block",
-            offsets=(0.0, guide_thickness),
+            offsets=(0.0, upper_offset),
             surface_roles=("lower_plane", "upper_plane"),
         )
 

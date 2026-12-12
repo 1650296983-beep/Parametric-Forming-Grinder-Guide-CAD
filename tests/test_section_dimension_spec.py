@@ -137,6 +137,7 @@ def test_rectangular_groove_drops_the_archived_radius_carrier(tmp_path):
         "lower_wheel_key_process_height",
         "upper_wheel_key_process_height",
         "upper_wheel_local_cut_in_depth",
+        "wheel_radius",
     }
     for role in (
         SECTION_SLOT_WIDTH,

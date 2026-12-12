@@ -8,7 +8,9 @@
 
 1. 必须满足 `guide_thickness > relief_size`，以及 `slot_width > center_opening + max(2 * relief_size, 2 * 0.50 + relief_size)`。前者和宽度第一项保留生成器已有必要条件；第二项确保槽顶平面或主弧保留段有正长度，避免侧部外避空与中心固定 R0.50 圆弧相交。`relief_size` 为四处侧部避空的直径（`relief_count` 必须为 `4`），中心固定 R0.50 保持不变。
 2. 含主圆弧的拓扑（`block_to_tile`、`same_r_tile`）必须满足 `slot_width < 2 * R_form`，且侧部避空交点与中心 R0.50 外切点保持严格顺序（`center_left_arc_tangent.x > upper_left_intersection.x`、`lower_left_intersection.x < lower_right_intersection.x`），防止生成反向线段或 `>180°` 绕圈主圆弧。
-3. 所有拓扑均须检查导轨外框上下边界净空：型腔顶部过渡高度（中心 R0.50 圆心/颈部起点及侧部避空上沿）必须严格小于外框高度 `outer_height`，槽底避空下沿必须严格大于 `0`，防止 `bed_618` 等高槽底机台在厚料时型腔顶穿导轨上表面。
+3. 所有拓扑均须检查导轨外框上下边界净空：型腔顶部过渡高度（中心 R0.50 圆心/颈部起点、侧部避空上沿及上弧最高点 `top_y + arc_sagitta`）必须严格小于外框高度 `outer_height`，槽底避空下沿必须严格大于 `0`，防止 `bed_618` 等高槽底机台在厚料或 `triple_double_up_up_up` 大矢高瓦型时型腔顶穿导轨上表面。采用 `fixed_top_gap` 模式的机台（`triple_single_up_up`、`triple_double_up_up_up`）在前置检查、截面重建与侧视投影中统一使用动态槽底 `outer_height - block_fixed_top_gap - guide_thickness`。
+4. 所有拓扑均须检查导轨外框横向净空：`guide_slot_width + relief_size < outer_width - 1e-6`（取机台 `section_outer_width` / `block_outer_width` 及模板实测外框宽度）；并在 `section_contour_audit` 中复核 `PARAM_SLOT` 的精确 X 包络严格落在 `FIXED_TEMPLATE` 外框宽度内，禁止槽腔向左右外框凸出。
+5. `block_to_bread_rectangular`（`slot_reference == "width"`）必须提供磨前宽度上下公差，且磨前方块长度必须与成品长度一致（误差 `<= 0.01 mm`）。
 
 计算与画图调用同一检查函数；输入不满足时返回中文 HTTP 422（`BlockReliefGeometryError`），说明当前槽宽、开口、避空直径/半径或高度超限值，不启动子进程，不创建图纸任务或正式 DXF。检查通过后仍须执行完整几何和正式图校验。
 
@@ -53,7 +55,11 @@ side_clearance_height = guide_outer_height - slot_base_height - guide_thickness 
 ```
 
 侧视型腔投影厚度必须独立对照截面真实导轨厚度。禁止使用同一个派生值同时
-生成投影和校验投影，否则错误厚度会自洽地通过检查。
+生成投影和校验投影，否则错误厚度会自洽地通过检查。所有 7 机台（含单导轨全部 `BlockGuideSection` / `TileSection` 工况及双导轨全部视图）均须通过：
+
+1. 截面 `PARAM_SLOT` 实测侧部避空上下高度与侧视 `SIDE_DERIVED` / `SIDE_CAVITY` 实测投影高度一致（误差 `<= 0.001 mm`，含 `block_to_tile` 下弧 `arc_center_side == "lower"` 的 `arc_sagitta` 上平面抬升）；
+2. 侧视投影线数量与高度审计不得先按 `expected_y` 预过滤观察集，任何多余或缺失投影线均禁止 release；
+3. 单导轨 `_build_triple_single_down_up_flat_arc_dxf_doc` 同样执行 `assert_side_view_consistency`；`double_head_up_down` 在全工艺类型下均须扫除并校验 `(lower_y + 0.5, upper_y - 0.5)` 内残留的 `SIDE_TEMPLATE` 虚线。
 
 默认：
 
@@ -87,7 +93,7 @@ release 中不得残留旧规格参数化槽口图元。单导轨检查 `_check_
 
 三者误差不得超过 0.001 mm。带公差槽宽必须先按标准文件公式计算原始值，再按 0.01 mm 机台精度输出，例如 `4.50(-0.02/-0.05)` 输出 `4.52±0.01`。
 
-`R_form` 原生半径标注数量必须由最终成型磨前型腔拓扑决定，而不是由机台或成品 R 数量决定：矩形槽每节为 `0`，一平一弧每节为 `1`，上下同 R 型腔每节为 `2`（双导轨两节合计分别为 `0`、`2`、`4`，`triple_double_down_up_up` 与 `triple_double_up_up_up` 均严格强制）。每个 `R_form` 标注的定义点必须绑定对应的真实保留主圆弧，且其渲染 `*D` 标注块的引出线/箭头必须与 `defpoint4` 同步一致。主圆弧短弧扫角审计（`0° < sweep < 180°`）同时覆盖单导轨与双导轨的 `block_to_tile` 和 `same_r_tile`。模板 `DIMENSION` 只可复用样式和文字布局；复制前必须移除旧 `DIMASSOC` 关联，再以最终几何重新建立定义点，禁止继承模板历史关联。
+`R_form` 原生半径标注数量必须由最终成型磨前型腔拓扑决定，而不是由机台或成品 R 数量决定：矩形槽每节为 `0`，一平一弧每节为 `1`，上下同 R 型腔每节为 `2`（含 `triple_single_down_up` 的 `same_r_tile` 输出 `2` 个 `R_form`；双导轨两节合计分别为 `0`、`2`、`4`，`triple_double_down_up_up` 与 `triple_double_up_up_up` 均严格强制）。每个 `R_form` 标注的定义点必须绑定对应的真实保留主圆弧，且其渲染 `*D` 标注块的引出线/箭头必须与 `defpoint4` 同步一致；砂轮圆弧与砂轮半径标注统一按图层（`SIDE_TEMPLATE` / `SIDE_DIMENSION`）、视图区域及 `CAD_DIM_ROLE` XDATA（`wheel_radius` vs `section_r_form`）识别，禁止依赖 `R == wheel_radius` 区分，使 `R_form == wheel_radius` 在全部 7 机台上稳定通过。主圆弧短弧扫角审计（`0° < sweep < 180°`）同时覆盖单导轨与双导轨的 `block_to_tile` 和 `same_r_tile`。模板 `DIMENSION` 只可复用样式和文字布局；复制前必须移除旧 `DIMASSOC` 关联，再以最终几何重新建立定义点，禁止继承模板历史关联。
 
 槽宽与导轨厚度的圆角虚拟基准审计（`_rounded_slot_virtual_datum_is_valid`）仅在定义点未直接落于实体几何时生效，且必须校验定义点位于当前节 `PARAM_SLOT` 避空包络内（槽宽对应左右槽壁，导轨厚度须位于槽壁包络内且虚拟角点与避空圆心重合），禁止槽壁外的悬空定义点通过审计。
 
@@ -134,9 +140,9 @@ release 中不得残留旧规格参数化槽口图元。单导轨检查 `_check_
 
 跨机台矩阵审计由 `scripts/dimension_matrix_audit.py` 固定执行：7 机台 × 3 条工艺路径 × 7 档槽宽 × 3 档厚度，双导轨必须复用 `DualGuideTemplateEngine`。`bed_618` 在厚度 `6.55 mm` 时机台 27 mm 截面高度不足以容纳 `20.9 mm` 槽底加导轨厚度，整组记录为已知不可制造组合，不视为回归失败。
 
-弧面槽底的机台固定型腔下沿（例如 `12.0 mm`）是到名义弦线的基准，不是弧面上的实体点。审计允许一个端点绑定真实几何、另一端点位于名义弦线，且该虚拟端点偏离弧面的距离不超过当前槽宽对应的弓高；其他尺寸仍须两端绑定真实几何。`R_form` 引出点必须落在侧部避空保留后的主弧范围内；窄槽小 R 时按 `asin(half_slot / R) - acos(1 - r² / (2R²))` 限制水平偏移，不得落在被避空切除的弧段上。
+弧面槽底的机台固定型腔下沿（例如 `12.0 mm`）是到名义弦线的基准，不是弧面上的实体点。审计允许一个端点绑定真实几何、另一端点位于名义弦线，且该虚拟端点偏离弧面的距离不超过当前槽宽对应的弓高；其他尺寸仍须两端绑定真实几何。`R_form` 引出点必须落在侧部避空保留后、且位于中心 R0.50 切点外侧的真实主弧段内：外侧受侧部避空交点限制，上弧内侧同时受中心 R0.50 切点 `(half_opening + 0.5) * R / (R + 0.5)` 限制，窄槽时自动夹紧至保留弧段内部，不得落在被中心或侧部避空切除的弧段上。
 
-双导轨机型的 `release_allowed = true` 必须同时满足：显式输入规则正确、机台外轮廓为白色 Continuous、型腔投影线为绿色 DASHED、全部尺寸定义点绑定真实几何、上下砂轮缺口安全规则通过、双导轨两节参数同步。
+双导轨机型的 `release_allowed = true` 必须同时满足：共享 DXF 实体审计（`doc.audit()`）、正式图图层白名单（禁止调试/异常图层）、无公式文字残留、两节截面无旧规格参数化图元残留、11 项 `dual_spec_validation`、截面与侧视型腔高度一致、显式输入规则正确、机台外轮廓为白色 Continuous、型腔投影线为绿色 DASHED、全部尺寸定义点绑定真实几何、无未规范产品参考厚度或未绑定 `1.80` 残留尺寸、上下砂轮缺口安全规则通过、双导轨两节参数同步；且无论校验成功或失败都必须先写入 `report.json` 再阻断/删除正式图。双导轨 `_handle_product_reference_dimensions` 与 `_find_dual_slot_base_dimension` 不得误删已分配正式角色或受保护的截面尺寸（如 `preform_thickness_mid == center_opening` 时的 `section_center_opening` 或 `slot_base == 2.00` 时的 `guide_thickness`）。
 
 所有机台及所有磨前形状的砂轮目标吃入量均为 `preform_thickness_mid * 0.6`。若由此得到的 R80 自然开口大于 `product_length * 0.6`，校验必须确认生成器通过移动圆心限制开口，并使报告值、圆心、圆弧端点和相关 DIMENSION 定义点一致；机台配置不得用固定吃入量覆盖该公共规则。
 
@@ -156,7 +162,7 @@ R0.50 决定，不得随槽宽外移；主 R 的实际圆心必须位于 `arc_si
 中点 X 必须在左槽边外、右侧弧的中点 X 必须在右槽边外。任一短内弧、扫角
 反向或只有部分避空被修正时，禁止 release。双导轨的两节必须分别通过。
 
-所有机台 release 均必须执行：参数图元重复审计、完整 DIMENSION 定义点审计、`*D` 标注块箭头与尺寸界线几何完整性审计（`src/dimension_arrow_audit.py::build_dimension_arrow_audit`）、关键尺寸角色审计、侧视砂轮圆弧与外轮廓端点连通性审计（误差 `<= 0.001 mm`，按任务输入砂轮半径而非硬编码 `R80`）、上下砂轮缺口安全审计（含 `BlockGuideSection` 与 `TileSection`）和两位小数显示审计。单导轨与双导轨的失败原因均通过 `src/validation_report.py::build_audit_summary` 与 `validation_failure_message` 输出统一中文诊断。任一失败不得晋级正式 `release.dxf`。砂轮半径审计使用任务输入值，默认 `R80`。
+所有机台 release 均必须执行：参数图元重复审计（含 `FIXED_TEMPLATE` 与 `SIDE_TEMPLATE` 跨层精确重复图元检测）、完整 DIMENSION 定义点审计、`*D` 标注块箭头与尺寸界线几何完整性审计（`src/dimension_arrow_audit.py::build_dimension_arrow_audit`）、关键尺寸角色审计、侧视砂轮圆弧与外轮廓端点连通性审计（误差 `<= 0.001 mm`，按任务输入砂轮半径而非硬编码 `R80`）、上下砂轮缺口安全审计（含 `BlockGuideSection` 与 `TileSection`）和两位小数显示审计。单导轨与双导轨的失败原因均通过 `src/validation_report.py::build_audit_summary` 与 `validation_failure_message` 输出统一中文诊断。任一失败不得晋级正式 `release.dxf`。砂轮半径审计使用任务输入值，默认 `R80`。
 
 ## `*D` 标注块箭头与尺寸界线完整性门禁
 

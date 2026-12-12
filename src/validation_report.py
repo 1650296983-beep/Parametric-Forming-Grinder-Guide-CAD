@@ -69,6 +69,7 @@ _SINGLE_CHECK_LABELS_ZH = {
     "guide_thickness_dimension": "导轨厚度尺寸文字、定义点与实测几何不一致",
     "R_form_dimension": "主弧 R_form 尺寸数量、文字或实测半径不一致",
     "side_cavity_projection_from_pre_grinding_shape": "侧视型腔投影线数量与成型磨前形状规则不符",
+    "section_side_cavity_height_consistency": "截面与侧视型腔投影竖向高度不一致",
     "side_clearance_height_dimension": "侧视上砂轮关键高度尺寸与实测几何不一致",
     "lower_wheel_notch_safety": "下砂轮缺口开口超限或与报告不一致",
     "upper_wheel_notch_safety": "上砂轮缺口开口超限或真实投影交点校验未通过",
@@ -109,6 +110,13 @@ _DUAL_CHECK_LABELS_ZH = {
     "all_required_dimension_roles_pass": "必备尺寸角色审计未通过",
     "main_arc_sweeps_valid": "双导轨主圆弧扫角异常（须为 0°~180° 短弧）",
     "dimension_arrow_integrity": "尺寸标注块（*D）箭头或尺寸界线几何完整性校验未通过",
+    "dxf_audit": "DXF 实体完整性审计未通过",
+    "release_layers_clean": "正式图图层包含禁止的调试/异常图层",
+    "formula_text_absent": "正式图中残留公式或调试说明文字",
+    "old_parametric_geometry_absent": "固定模板层残留旧规格参数化槽口图元",
+    "section_side_height_consistent": "双导轨截面与侧视型腔竖向高度不一致",
+    "dual_spec_validation": "双规格规则校验未通过",
+    "release_hides_unqualified_product_thickness": "正式图残留未规范的产品参考厚度标注",
 }
 
 
@@ -329,10 +337,24 @@ def build_audit_summary(report: dict[str, Any]) -> dict[str, Any]:
                 dual_checks.get("section_contours_are_closed", False),
             )
         )
-        layers_clean = bool(
-            line_type_audit.get(
-                "release_allowed",
-                dual_checks.get("SIDE_DERIVED_release_lines_are_continuous", False),
+        layers_clean = (
+            bool(
+                line_type_audit.get(
+                    "release_allowed",
+                    dual_checks.get("SIDE_DERIVED_release_lines_are_continuous", False),
+                )
+            )
+            and bool(
+                (report.get("release_layers_audit") or {}).get(
+                    "release_allowed",
+                    dual_checks.get("release_layers_clean", True),
+                )
+            )
+            and bool(
+                (report.get("formula_text_audit") or {}).get(
+                    "release_allowed",
+                    dual_checks.get("formula_text_absent", True),
+                )
             )
         )
 
@@ -619,19 +641,58 @@ def _dual_spec_validation_payload(
             if isinstance(profile, BlockGuideSection)
             else profile.finished_spec
         )
+        uses_length_ref = (
+            isinstance(profile, BlockGuideSection)
+            and profile.slot_reference == "length"
+        )
+        expected_ref_nominal = preform.length if uses_length_ref else preform.width
         add(
             "slot_width_uses_pre_grinding_nominal_width",
-            abs(guide.chord_width - preform.width) <= 1e-9,
+            abs(guide.chord_width - expected_ref_nominal) <= 1e-9,
             guide_chord_width=guide.chord_width,
-            pre_grinding_width=preform.width,
+            pre_grinding_width=expected_ref_nominal,
             finished_width=finished.chord_width,
         )
+        if uses_length_ref:
+            tol_upper = (
+                float(preform.length_tolerance_upper)
+                if preform.has_length_tolerance
+                else 0.0
+            )
+            tol_lower = (
+                float(preform.length_tolerance_lower)
+                if preform.has_length_tolerance
+                else 0.0
+            )
+            tol_ok = (
+                abs(guide.preform_tolerance.upper - tol_upper) <= 1e-9
+                and abs(guide.preform_tolerance.lower - tol_lower) <= 1e-9
+            )
+            preform_tol_payload = [
+                preform.length_tolerance_upper,
+                preform.length_tolerance_lower,
+            ]
+        else:
+            tol_ok = (
+                preform.has_width_tolerance
+                and abs(
+                    guide.preform_tolerance.upper - float(preform.width_tolerance_upper)
+                )
+                <= 1e-9
+                and abs(
+                    guide.preform_tolerance.lower - float(preform.width_tolerance_lower)
+                )
+                <= 1e-9
+            )
+            preform_tol_payload = [
+                preform.width_tolerance_upper,
+                preform.width_tolerance_lower,
+            ]
         add(
             "slot_width_uses_pre_grinding_tolerance",
-            abs(guide.preform_tolerance.upper - float(preform.width_tolerance_upper)) <= 1e-9
-            and abs(guide.preform_tolerance.lower - float(preform.width_tolerance_lower)) <= 1e-9,
+            tol_ok,
             guide_tolerance=[guide.preform_tolerance.upper, guide.preform_tolerance.lower],
-            pre_grinding_tolerance=[preform.width_tolerance_upper, preform.width_tolerance_lower],
+            pre_grinding_tolerance=preform_tol_payload,
         )
         add(
             "guide_thickness_uses_pre_grinding_thickness",

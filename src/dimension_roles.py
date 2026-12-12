@@ -17,6 +17,7 @@ LOWER_WHEEL_NOTCH_OPENING = "lower_wheel_notch_opening"
 LOWER_WHEEL_KEY_PROCESS_HEIGHT = "lower_wheel_key_process_height"
 UPPER_WHEEL_KEY_PROCESS_HEIGHT = "upper_wheel_key_process_height"
 UPPER_WHEEL_LOCAL_CUT_IN_DEPTH = "upper_wheel_local_cut_in_depth"
+WHEEL_RADIUS = "wheel_radius"
 
 # Roles carried by the section view itself, whether archived in the template or
 # emitted from a DimensionSpec.

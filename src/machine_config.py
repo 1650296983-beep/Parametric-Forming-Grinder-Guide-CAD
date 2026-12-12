@@ -137,7 +137,9 @@ def load_machine_config(machine_id: str) -> MachineConfig:
             ),
         ),
         wheel_radius=float(raw.get("wheel_radius", DEFAULT_WHEEL_RADIUS)),
-        block_outer_width=float(raw.get("block_outer_width", 35.0)),
+        block_outer_width=float(
+            raw.get("block_outer_width", raw.get("section_outer_width", 33.0))
+        ),
         section_style=str(raw.get("section_style", "standard")),
         section_outer_width=float(raw.get("section_outer_width", 33.0)),
         section_center_opening=float(raw.get("section_center_opening", 1.5)),

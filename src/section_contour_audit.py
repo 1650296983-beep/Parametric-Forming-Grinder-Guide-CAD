@@ -163,12 +163,22 @@ def _audit_component(
         ),
         default=None,
     )
+    param_x_bounds = _component_x_bounds(component, entities)
+    frame_x_bounds = _section_outer_frame_x_bounds(mouth_entries, fixed_lines, tolerance)
+    if frame_x_bounds is None:
+        within_outer_frame_x = False
+    else:
+        within_outer_frame_x = (
+            param_x_bounds[0] > frame_x_bounds[0] + tolerance
+            and param_x_bounds[1] < frame_x_bounds[1] - tolerance
+        )
     closed = (
         len(mouth_entries) == 2
         and not invalid_nodes
         and maximum_parametric_gap <= tolerance
         and all(entry["connected"] for entry in mouth_entries)
         and not fixed_line_bridges_mouth
+        and within_outer_frame_x
     )
     return {
         "entity_count": len(component),
@@ -189,6 +199,13 @@ def _audit_component(
             else round(maximum_fixed_join_gap, 9)
         ),
         "fixed_line_bridges_mouth": fixed_line_bridges_mouth,
+        "param_x_bounds": [round(param_x_bounds[0], 6), round(param_x_bounds[1], 6)],
+        "frame_x_bounds": (
+            None
+            if frame_x_bounds is None
+            else [round(frame_x_bounds[0], 6), round(frame_x_bounds[1], 6)]
+        ),
+        "within_outer_frame_x": within_outer_frame_x,
         "closed": closed,
     }
 
@@ -330,6 +347,66 @@ def _entity_endpoints(entity: Any) -> tuple[tuple[float, float], tuple[float, fl
         (float(entity.start_point.x), float(entity.start_point.y)),
         (float(entity.end_point.x), float(entity.end_point.y)),
     )
+
+
+def _angle_on_ccw_arc(angle_deg: float, start_deg: float, end_deg: float) -> bool:
+    sweep = (end_deg - start_deg) % 360.0
+    if sweep <= 1e-9:
+        return True
+    rel = (angle_deg - start_deg) % 360.0
+    return rel <= sweep + 1e-6 or rel >= 360.0 - 1e-6
+
+
+def _component_x_bounds(
+    component: set[int],
+    entities: list[Any],
+) -> tuple[float, float]:
+    xs: list[float] = []
+    for entity_index in component:
+        entity = entities[entity_index]
+        if entity.dxftype() == "LINE":
+            xs.extend([float(entity.dxf.start.x), float(entity.dxf.end.x)])
+        elif entity.dxftype() == "ARC":
+            xs.extend([float(entity.start_point.x), float(entity.end_point.x)])
+            cx = float(entity.dxf.center.x)
+            radius = float(entity.dxf.radius)
+            start_deg = float(entity.dxf.start_angle) % 360.0
+            end_deg = float(entity.dxf.end_angle) % 360.0
+            if _angle_on_ccw_arc(0.0, start_deg, end_deg):
+                xs.append(cx + radius)
+            if _angle_on_ccw_arc(180.0, start_deg, end_deg):
+                xs.append(cx - radius)
+    return (min(xs), max(xs))
+
+
+def _section_outer_frame_x_bounds(
+    mouth_entries: list[dict[str, Any]],
+    fixed_lines: list[Any],
+    tolerance: float,
+) -> tuple[float, float] | None:
+    if len(mouth_entries) != 2 or not all(entry["connected"] for entry in mouth_entries):
+        return None
+    handle_set = {
+        handle
+        for entry in mouth_entries
+        for handle in entry.get("matching_fixed_line_handles", [])
+    }
+    connected_lines = [
+        line for line in fixed_lines if str(line.dxf.handle) in handle_set
+    ]
+    if len(connected_lines) < 2:
+        return None
+    left_x = min(
+        min(float(line.dxf.start.x), float(line.dxf.end.x))
+        for line in connected_lines
+    )
+    right_x = max(
+        max(float(line.dxf.start.x), float(line.dxf.end.x))
+        for line in connected_lines
+    )
+    if right_x - left_x <= tolerance:
+        return None
+    return (left_x, right_x)
 
 
 def _maximum_point_gap(points: list[tuple[float, float]]) -> float:
