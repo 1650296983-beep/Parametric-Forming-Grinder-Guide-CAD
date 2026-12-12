@@ -16,6 +16,11 @@ import ezdxf
 from ezdxf import path as dxf_path
 from ezdxf.tools.text import plain_text
 
+from .dimension_layout import (
+    compute_dimension_keys,
+    dimension_axis,
+    dimension_text_bounds_cad,
+)
 from .dimension_roles import get_dimension_role
 
 COLORS = {
@@ -119,12 +124,33 @@ def _build_dimension_metadata(
     dim_handle: str,
     values: list[dict[str, Any]],
     audit_by_handle: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    doc: Any | None = None,
+    dim_keys: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     meta: dict[str, Any] = {
         'layer': layer,
         'handle': dim_handle,
         'dim_handle': dim_handle,
     }
+    if dim_keys is not None:
+        dim_key = dim_keys.get(dim_handle)
+        if dim_key:
+            meta['dim_key'] = dim_key
+    axis = dimension_axis(entity)
+    if axis in {'x', 'y', 'radial'}:
+        meta['dim_axis'] = axis
+    resolved_doc = doc if doc is not None else getattr(entity, 'doc', None)
+    if resolved_doc is not None:
+        cad_bounds = dimension_text_bounds_cad(resolved_doc, entity)
+        if cad_bounds is not None and all(isfinite(v) for v in cad_bounds):
+            cad_min_x, cad_min_y, cad_max_x, cad_max_y = cad_bounds
+            meta['text_bounds'] = {
+                'min_x': _round_meta(cad_min_x),
+                'min_y': _round_meta(-cad_max_y),
+                'max_x': _round_meta(cad_max_x),
+                'max_y': _round_meta(-cad_min_y),
+            }
     audit_entry = _lookup_audit_entry(audit_by_handle, dim_handle)
     role = get_dimension_role(entity)
     if not role and audit_entry is not None:
@@ -182,6 +208,8 @@ def _entities(
     parent_layer: str | None = None,
     parent_handle: str | None = None,
     audit_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
+    doc: Any | None = None,
+    dim_keys: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     kind = entity.dxftype()
     raw_layer = str(entity.dxf.get('layer', '0'))
@@ -205,6 +233,8 @@ def _entities(
                     parent_layer=effective_layer,
                     parent_handle=resolved_handle,
                     audit_by_handle=audit_by_handle,
+                    doc=doc,
+                    dim_keys=dim_keys,
                 )
             ]
             if kind == 'DIMENSION':
@@ -222,6 +252,8 @@ def _entities(
                     dim_handle,
                     values,
                     audit_by_handle,
+                    doc=doc,
+                    dim_keys=dim_keys,
                 )
                 for value in values:
                     value.update(dim_meta)
@@ -473,8 +505,9 @@ def scene_from_document(
     audit_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     resolved_machine = _resolve_machine(machine, machine_type)
+    dim_keys = compute_dimension_keys(doc)
     items = [
-        (entity, _entities(entity, audit_by_handle=audit_by_handle))
+        (entity, _entities(entity, audit_by_handle=audit_by_handle, doc=doc, dim_keys=dim_keys))
         for entity in doc.modelspace()
     ]
     items = [(entity, values) for entity, values in items if values]
@@ -701,8 +734,10 @@ def preview_scene(
     machine: Any,
     *,
     audit_by_handle: Mapping[str, Mapping[str, Any]] | None = None,
+    dimension_offsets: Any = None,
 ) -> dict[str, Any]:
     """Disposable actual writer output, never a retained formal artifact."""
+    offset_kwargs = {'dimension_offsets': dimension_offsets} if dimension_offsets else {}
     if machine.guide_sections == 2:
         from .dual_guide_engine import DualGuideTemplateEngine
 
@@ -710,7 +745,7 @@ def preview_scene(
         build_doc = getattr(engine, 'build_dxf_document', None)
         if callable(build_doc):
             try:
-                built = build_doc(profile, output_mode='debug')
+                built = build_doc(profile, output_mode='debug', **offset_kwargs)
                 doc = built[0] if isinstance(built, tuple) else built
                 if hasattr(doc, 'modelspace'):
                     return scene_from_document(
@@ -732,6 +767,7 @@ def preview_scene(
                     output_mode='debug',
                     machine_id=machine.machine_id,
                     machine_config_override=machine,
+                    **offset_kwargs,
                 )
                 doc = built[0] if isinstance(built, tuple) else built
                 if hasattr(doc, 'modelspace'):
@@ -749,7 +785,12 @@ def preview_scene(
         if machine.guide_sections == 2:
             from .dual_guide_engine import DualGuideTemplateEngine
 
-            DualGuideTemplateEngine(machine).write_dxf(profile, path, output_mode='debug')
+            DualGuideTemplateEngine(machine).write_dxf(
+                profile,
+                path,
+                output_mode='debug',
+                **offset_kwargs,
+            )
         else:
             from .dxf_writer import write_dxf
 
@@ -759,6 +800,7 @@ def preview_scene(
                 output_mode='debug',
                 machine_id=machine.machine_id,
                 machine_config_override=machine,
+                **offset_kwargs,
             )
         return scene_from_dxf(
             path,

@@ -15,9 +15,11 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Event, Lock
 import time
 from typing import Any
@@ -48,9 +50,11 @@ from .auth import (
     verify_local_csrf,
 )
 from .block_geometry import BlockGuideSection
+from .dimension_layout import normalize_dimension_offsets
 from .drawing_scene import parsed_values, preview_scene, scene_from_dxf
 from .dual_guide_engine import DualGuideTemplateEngine
 from .dual_guide_input import build_dual_guide_profile_from_input
+from .dual_guide_release_audit import write_dimension_definition_point_audit
 from .dwg_converter import (
     AUTOCAD_2007_DWG_VERSION,
     AUTOCAD_2007_FORMAT_LABEL,
@@ -60,6 +64,7 @@ from .dwg_converter import (
     dwg_conversion_available,
     find_autocad_core_console,
 )
+from .dxf_writer import build_dxf_document
 from .generation_progress import (
     FILENAME as PROGRESS_FILENAME,
     emit,
@@ -83,7 +88,12 @@ from .output_naming import build_profile_output_stem
 from .preview import write_block_png_preview, write_png_preview
 from .spec_parser import parse_company_bread_spec, parse_company_tile_spec
 from . import validation_report as _validation_report
-from .validation_report import WORKFLOW_STEPS, validation_failure_message
+from .validation_report import (
+    WORKFLOW_STEPS,
+    validation_failure_message,
+    write_validation_report_json,
+)
+from .validator import validate_tile_section
 from .web_task_repository import (
     StoredWebTask,
     WebTaskRepository,
@@ -107,6 +117,7 @@ _ACTIVE_JOBS: set[tuple[str, str]] = set()
 _JOB_CANCEL_EVENTS: dict[tuple[str, str], Event] = {}
 _JOB_FUTURES: dict[tuple[str, str], Future[Any]] = {}
 _JOBS_LOCK = Lock()
+_LAYOUT_UPDATE_LOCKS: dict[tuple[str, str], Lock] = {}
 _PREVIEW_WRITE_LOCK = Lock()
 _CURRENT_CANCEL_EVENT: ContextVar[Event | None] = ContextVar(
     "cad_generation_cancel_event",
@@ -171,6 +182,16 @@ class _TaskCancelledError(RuntimeError):
     """Internal signal raised when an operator cancels a running job."""
 
 
+class DimensionOffsetInput(BaseModel):
+    """CAD-coordinate annotation offset override (dx right+, dy UP+, mm)."""
+
+    dim_key: str = Field(min_length=1, max_length=256)
+    handle: str | None = Field(default=None, max_length=64)
+    role: str | None = Field(default=None, max_length=128)
+    dx: float = 0.0
+    dy: float = 0.0
+
+
 class DesignInput(BaseModel):
     """Canonical explicit dual-spec input passed from the UI."""
 
@@ -189,10 +210,15 @@ class DesignInput(BaseModel):
     high_symmetry_requirement: bool = False
     large_tile_clearance: bool = False
     wheel_radius: float = Field(default=DEFAULT_WHEEL_RADIUS, gt=0.0)
+    dimension_offsets: list[DimensionOffsetInput] | None = None
 
 
 class GenerationRequest(BaseModel):
     design: DesignInput
+
+
+class DimensionLayoutUpdateRequest(BaseModel):
+    dimension_offsets: list[DimensionOffsetInput] = Field(default_factory=list)
 
 
 class BulkDeleteRequest(BaseModel):
@@ -253,11 +279,18 @@ def _is_storage_compacted(
     return bool(release_permitted and "release_dwg" in files and "release_dxf" not in files)
 
 
-def _persist_progress_result(task_dir: Path, result: dict[str, Any]) -> None:
+def _persist_progress_result(
+    task_dir: Path,
+    result: dict[str, Any],
+    *,
+    scene: dict[str, Any] | None = None,
+) -> None:
     payload = read_progress(task_dir)
     if not isinstance(payload, dict):
         return
     updated = {**payload, "result": result}
+    if scene is not None:
+        updated["scene"] = scene
     try:
         atomic_write_text(
             task_dir / PROGRESS_FILENAME,
@@ -265,6 +298,37 @@ def _persist_progress_result(task_dir: Path, result: dict[str, Any]) -> None:
         )
     except OSError:
         pass
+
+
+def _serialize_design_input(design: DesignInput) -> dict[str, Any]:
+    payload = design.model_dump()
+    normalized = normalize_dimension_offsets(design.dimension_offsets)
+    payload["dimension_offsets"] = normalized or None
+    return payload
+
+
+def _atomic_copy_file(source: Path, destination: Path) -> None:
+    """Copy one staged file into destination and atomically replace it."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(
+        f".{destination.name}.{os.getpid()}.{uuid4().hex}.tmp"
+    )
+    try:
+        shutil.copy2(source, temporary)
+        for attempt in range(8):
+            try:
+                os.replace(temporary, destination)
+                return
+            except PermissionError:
+                if attempt >= 7:
+                    raise
+                time.sleep(min(0.015 * (2**attempt), 0.2))
+    except BaseException:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 @asynccontextmanager
@@ -455,9 +519,18 @@ def cleanup_storage() -> dict[str, Any]:
 def validate_design(design: DesignInput, include_scene: bool = True) -> dict[str, Any]:
     """Parse and calculate a design without writing any DXF artifacts."""
     machine = _load_matching_machine(design)
+    normalized_offsets = normalize_dimension_offsets(design.dimension_offsets)
     try:
         finished, preform, profile, decision = _build_profile_for_design(design, machine)
-        scene = preview_scene(profile, machine) if include_scene else None
+        scene = (
+            preview_scene(
+                profile,
+                machine,
+                dimension_offsets=normalized_offsets or None,
+            )
+            if include_scene
+            else None
+        )
     except (TypeError, ValueError) as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1104,6 +1177,7 @@ def generate_design(
             "preview": _task_preview_payload(task_id, task_dir, report),
             "files": files,
             "storage_compacted": _is_storage_compacted(release_allowed, files),
+            "dimension_offsets": normalize_dimension_offsets(request.design.dimension_offsets),
         }
     except Exception as error:
         message = f"任务输出整理失败：{error}"
@@ -1257,6 +1331,460 @@ def _run_generator_subprocess(
             )
         except subprocess.TimeoutExpired:
             continue
+
+
+@app.post("/api/tasks/{task_id}/dimension-layout")
+def update_task_dimension_layout(
+    task_id: str,
+    request: DimensionLayoutUpdateRequest,
+    user: AuthenticatedUser = Depends(require_user),
+) -> dict[str, Any]:
+    """Re-export an existing task with custom CAD-safe dimension offsets.
+
+    Rebuilds cleanly from ``input.json`` inside an isolated temporary staging
+    directory so both ``full`` and ``compact`` storage modes work identically.
+    If any release gate fails (for example text overlap), existing formal
+    artifacts on disk remain 100% untouched and HTTP 422 is returned.
+    """
+    output_root = _web_output_root()
+    repository = WebTaskRepository(output_root)
+    record = repository.get(task_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="任务不存在。")
+    key = (str(record.task_dir.parent.resolve()), task_id)
+    with _JOBS_LOCK:
+        active = key in _ACTIVE_JOBS
+        task_lock = _LAYOUT_UPDATE_LOCKS.setdefault(key, Lock())
+    if record.status == "running" or active:
+        raise HTTPException(status_code=409, detail="任务正在生成中，请等待完成后再调整标注位置。")
+
+    with task_lock:
+        with _JOBS_LOCK:
+            if key in _ACTIVE_JOBS:
+                raise HTTPException(status_code=409, detail="任务正在生成中，请等待完成后再调整标注位置。")
+        record = repository.get(task_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="任务不存在。")
+        if record.status == "running":
+            raise HTTPException(status_code=409, detail="任务正在生成中，请等待完成后再调整标注位置。")
+
+        normalized_offsets = normalize_dimension_offsets(request.dimension_offsets)
+        design_payload = dict(record.design)
+        if normalized_offsets:
+            design_payload["dimension_offsets"] = normalized_offsets
+        else:
+            design_payload.pop("dimension_offsets", None)
+        try:
+            updated_design = DesignInput(**design_payload)
+        except Exception as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"任务输入快照无效，无法更新标注位置：{error}",
+            ) from error
+
+        machine = _load_matching_machine(updated_design)
+        try:
+            finished, pre_grinding, profile, input_rule = _build_profile_for_design(
+                updated_design,
+                machine,
+            )
+        except (TypeError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+        task_dir = record.task_dir.resolve()
+        with TemporaryDirectory(prefix="cad-layout-stage-") as temp_dir:
+            stage_root = Path(temp_dir)
+            if machine.guide_sections == 2:
+                staged = _stage_dual_guide_layout_update(
+                    stage_root=stage_root,
+                    task_dir=task_dir,
+                    design=updated_design,
+                    machine=machine,
+                    profile=profile,
+                    pre_grinding=pre_grinding,
+                    input_rule=input_rule,
+                    normalized_offsets=normalized_offsets,
+                )
+            else:
+                staged = _stage_single_guide_layout_update(
+                    stage_root=stage_root,
+                    task_dir=task_dir,
+                    design=updated_design,
+                    machine=machine,
+                    finished=finished,
+                    profile=profile,
+                    input_rule=input_rule,
+                    normalized_offsets=normalized_offsets,
+                )
+
+            report = staged["report"]
+            if not bool(report.get("release_allowed")):
+                detail = _format_validation_failure_message(
+                    report,
+                    "标注位置校验未通过，原正式图纸保持不变。",
+                )
+                raise HTTPException(status_code=422, detail=detail)
+
+            _add_autocad_2007_dwg_export(report)
+            staged_release_dxf: Path = staged["staged_release_dxf"]
+            staged_release_dwg: Path | None = None
+            raw_staged_dwg = report.get("paths", {}).get("release_dwg")
+            if raw_staged_dwg:
+                candidate_dwg = Path(str(raw_staged_dwg))
+                if candidate_dwg.is_file() and candidate_dwg.stat().st_size > 0:
+                    staged_release_dwg = candidate_dwg
+
+            audit_by_handle = _build_dimension_audit_by_handle(report, stage_root)
+            scene = scene_from_dxf(
+                staged_release_dxf,
+                machine,
+                source="release_dxf",
+                audit_by_handle=audit_by_handle,
+            )
+
+            final_debug_dxf: Path = staged["final_debug_dxf"]
+            final_release_dxf: Path = staged["final_release_dxf"]
+            final_preview_png: Path = staged["final_preview_png"]
+            final_report_json: Path = staged["final_report_json"]
+            final_audit_json: Path = staged["final_audit_json"]
+            final_release_dwg: Path | None = (
+                final_release_dxf.with_suffix(".dwg")
+                if staged_release_dwg is not None
+                else None
+            )
+
+            _rewrite_layout_report_paths(
+                report,
+                debug_dxf=final_debug_dxf,
+                release_dxf=final_release_dxf,
+                release_dwg=final_release_dwg,
+                preview_png=final_preview_png,
+            )
+            audit_payload = staged["dimension_audit"]
+            if isinstance(audit_payload, dict):
+                audit_payload = {**audit_payload, "dxf_path": str(final_release_dxf)}
+
+            # Atomically promote verified formal artifacts into task_dir.
+            _atomic_copy_file(staged["staged_debug_dxf"], final_debug_dxf)
+            _atomic_copy_file(staged_release_dxf, final_release_dxf)
+            if staged_release_dwg is not None and final_release_dwg is not None:
+                _atomic_copy_file(staged_release_dwg, final_release_dwg)
+            _atomic_copy_file(staged["staged_preview_png"], final_preview_png)
+            atomic_write_text(
+                final_audit_json,
+                json.dumps(audit_payload, ensure_ascii=False, indent=2) + "\n",
+            )
+            atomic_write_text(
+                final_report_json,
+                json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+            )
+
+            keep_paths = {
+                path.resolve()
+                for path in (
+                    final_debug_dxf,
+                    final_release_dxf,
+                    final_preview_png,
+                    final_report_json,
+                    final_audit_json,
+                    *( [final_release_dwg] if final_release_dwg is not None else [] ),
+                )
+            }
+            _remove_stale_task_artifacts(task_dir / "artifacts", keep_paths)
+
+        atomic_write_text(
+            task_dir / "input.json",
+            json.dumps(_serialize_design_input(updated_design), ensure_ascii=False, indent=2),
+        )
+        repository.finish(task_dir, status="passed")
+
+        if get_storage_mode() == "compact":
+            compact_task_artifacts(task_dir)
+
+        files = _task_file_payload(
+            task_id,
+            task_dir,
+            report,
+            user=user,
+            allow_release=True,
+        )
+        preview = _task_preview_payload(task_id, task_dir, report)
+        audit_summary = _build_audit_summary(report)
+        storage_compacted = _is_storage_compacted(True, files)
+
+        existing_progress = read_progress(task_dir)
+        if isinstance(existing_progress, dict):
+            prev_result = (
+                dict(existing_progress["result"])
+                if isinstance(existing_progress.get("result"), dict)
+                else {}
+            )
+            updated_result = {
+                **prev_result,
+                "task_id": task_id,
+                "ok": True,
+                "release_allowed": True,
+                "stderr": "",
+                "report": report,
+                "audit_summary": audit_summary,
+                "dwg_export": report.get("dwg_export"),
+                "preview": preview,
+                "files": files,
+                "storage_compacted": storage_compacted,
+                "dimension_offsets": normalized_offsets,
+            }
+            _persist_progress_result(task_dir, updated_result, scene=scene)
+
+        return {
+            "ok": True,
+            "release_allowed": True,
+            "task_id": task_id,
+            "scene": scene,
+            "files": files,
+            "preview": preview,
+            "report": report,
+            "audit_summary": audit_summary,
+            "dwg_export": report.get("dwg_export"),
+            "storage_compacted": storage_compacted,
+            "dimension_offsets": normalized_offsets,
+        }
+
+
+def _stage_single_guide_layout_update(
+    *,
+    stage_root: Path,
+    task_dir: Path,
+    design: DesignInput,
+    machine: MachineConfig,
+    finished: Any,
+    profile: TileSection | BlockGuideSection,
+    input_rule: dict[str, Any],
+    normalized_offsets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if isinstance(profile, TileSection):
+        validation = validate_tile_section(profile)
+        if not validation.ok:
+            raise HTTPException(
+                status_code=422,
+                detail="导轨几何校验失败：" + "; ".join(validation.errors),
+            )
+    stem = build_profile_output_stem(design.finished_spec, profile, machine.machine_name)
+    stage_machine_dir = stage_root / "artifacts" / machine.machine_id
+    dxf_dir = stage_machine_dir / "dxf"
+    preview_dir = stage_machine_dir / "preview"
+    report_dir = stage_machine_dir / "reports"
+    dxf_dir.mkdir(parents=True, exist_ok=True)
+    preview_dir.mkdir(parents=True, exist_ok=True)
+    report_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_debug_dxf = dxf_dir / f"{stem}（调试）.dxf"
+    staged_release_dxf = dxf_dir / f"{stem}.dxf"
+    staged_candidate_dxf = dxf_dir / f"{stem}（正式候选）.dxf"
+    staged_preview_png = preview_dir / f"{stem}.png"
+    staged_report_json = report_dir / f"{stem}_report.json"
+    staged_audit_json = report_dir / f"{stem}_dimension_definition_point_audit.json"
+
+    offsets_arg = normalized_offsets or None
+    debug_doc = build_dxf_document(
+        profile,
+        output_mode="debug",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+        dimension_offsets=offsets_arg,
+    )
+    debug_doc.saveas(staged_debug_dxf)
+
+    release_doc = build_dxf_document(
+        profile,
+        output_mode="release",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+        dimension_offsets=offsets_arg,
+    )
+    release_doc.saveas(staged_candidate_dxf)
+
+    with _PREVIEW_WRITE_LOCK:
+        if isinstance(profile, TileSection):
+            write_png_preview(
+                profile,
+                staged_preview_png,
+                side_layout=machine.side_layout,
+                machine_name=f"{machine.machine_id} {machine.guide_length:.0f}mm",
+            )
+        else:
+            write_block_png_preview(profile, machine, staged_preview_png)
+
+    dimension_audit = write_dimension_definition_point_audit(
+        staged_candidate_dxf,
+        profile,
+        machine,
+        staged_audit_json,
+        doc=release_doc,
+    )
+    report = write_validation_report_json(
+        profile,
+        finished,
+        machine,
+        debug_dxf=staged_debug_dxf,
+        release_dxf=staged_release_dxf,
+        preview_png=staged_preview_png,
+        report_path=staged_report_json,
+        release_inspection_dxf=staged_candidate_dxf,
+        input_rule=input_rule,
+        dimension_definition_point_audit=dimension_audit,
+        release_doc=release_doc,
+    )
+    if not bool(report.get("release_allowed")):
+        staged_candidate_dxf.unlink(missing_ok=True)
+        detail = _format_validation_failure_message(
+            report,
+            "完整 DXF 校验未通过，原正式图纸保持不变。",
+        )
+        raise HTTPException(status_code=422, detail=detail)
+
+    staged_candidate_dxf.replace(staged_release_dxf)
+    report["paths"]["release_inspection_dxf"] = str(staged_release_dxf)
+    if isinstance(report.get("inspection"), dict):
+        report["inspection"]["dxf_path"] = str(staged_release_dxf)
+
+    final_machine_dir = task_dir / "artifacts" / machine.machine_id
+    return {
+        "report": report,
+        "dimension_audit": dimension_audit,
+        "staged_debug_dxf": staged_debug_dxf,
+        "staged_release_dxf": staged_release_dxf,
+        "staged_preview_png": staged_preview_png,
+        "final_debug_dxf": final_machine_dir / "dxf" / staged_debug_dxf.name,
+        "final_release_dxf": final_machine_dir / "dxf" / staged_release_dxf.name,
+        "final_preview_png": final_machine_dir / "preview" / staged_preview_png.name,
+        "final_report_json": final_machine_dir / "reports" / staged_report_json.name,
+        "final_audit_json": final_machine_dir / "reports" / staged_audit_json.name,
+    }
+
+
+def _stage_dual_guide_layout_update(
+    *,
+    stage_root: Path,
+    task_dir: Path,
+    design: DesignInput,
+    machine: MachineConfig,
+    profile: TileSection | BlockGuideSection,
+    pre_grinding: Any,
+    input_rule: dict[str, Any],
+    normalized_offsets: list[dict[str, Any]],
+) -> dict[str, Any]:
+    artifact_stem = build_profile_output_stem(
+        design.finished_spec,
+        profile,
+        machine.machine_name,
+    )
+    stage_artifacts = stage_root / "artifacts"
+    staged_preview_png = stage_artifacts / f"{artifact_stem}.png"
+    try:
+        dual_result = DualGuideTemplateEngine(machine).write_debug_release_and_report(
+            profile,
+            pre_grinding,
+            stage_artifacts,
+            input_rule=input_rule,
+            artifact_stem=artifact_stem,
+            dimension_offsets=normalized_offsets or None,
+        )
+    except Exception as error:
+        failure_report = _read_latest_task_report(stage_root)
+        fallback = str(error) or "双导轨标注位置校验未通过，原正式图纸保持不变。"
+        detail = (
+            _format_validation_failure_message(failure_report, fallback)
+            if failure_report is not None and failure_report.get("release_allowed") is False
+            else fallback
+        )
+        raise HTTPException(status_code=422, detail=detail) from error
+
+    with _PREVIEW_WRITE_LOCK:
+        if isinstance(profile, TileSection):
+            write_png_preview(
+                profile,
+                staged_preview_png,
+                side_layout=machine.side_layout,
+                machine_name=f"{machine.machine_id} {machine.guide_length:.0f}mm",
+            )
+        else:
+            write_block_png_preview(profile, machine, staged_preview_png)
+
+    report = dual_result["report"]
+    staged_debug_dxf: Path = dual_result["debug_dxf"]
+    staged_release_dxf: Path = dual_result["release_dxf"]
+    staged_report_json: Path = dual_result["report_json"]
+    staged_audit_json: Path = dual_result["dimension_definition_point_audit_json"]
+    report["paths"] = {
+        "debug_dxf": str(staged_debug_dxf),
+        "release_dxf": str(staged_release_dxf),
+        "preview_png": str(staged_preview_png),
+    }
+    try:
+        dimension_audit = json.loads(read_text_with_retry(staged_audit_json))
+    except (OSError, json.JSONDecodeError):
+        dimension_audit = report.get("dimension_definition_point_audit") or {}
+
+    final_artifacts = task_dir / "artifacts"
+    return {
+        "report": report,
+        "dimension_audit": dimension_audit,
+        "staged_debug_dxf": staged_debug_dxf,
+        "staged_release_dxf": staged_release_dxf,
+        "staged_preview_png": staged_preview_png,
+        "final_debug_dxf": final_artifacts / staged_debug_dxf.name,
+        "final_release_dxf": final_artifacts / staged_release_dxf.name,
+        "final_preview_png": final_artifacts / staged_preview_png.name,
+        "final_report_json": final_artifacts / staged_report_json.name,
+        "final_audit_json": final_artifacts / staged_audit_json.name,
+    }
+
+
+def _rewrite_layout_report_paths(
+    report: dict[str, Any],
+    *,
+    debug_dxf: Path,
+    release_dxf: Path,
+    release_dwg: Path | None,
+    preview_png: Path,
+) -> None:
+    paths = report.setdefault("paths", {})
+    paths["debug_dxf"] = str(debug_dxf)
+    paths["release_dxf"] = str(release_dxf)
+    paths["preview_png"] = str(preview_png)
+    if "debug_dxf" in report:
+        report["debug_dxf"] = str(debug_dxf)
+    if "release_dxf" in report:
+        report["release_dxf"] = str(release_dxf)
+    if "release_inspection_dxf" in paths:
+        paths["release_inspection_dxf"] = str(release_dxf)
+    if release_dwg is not None:
+        paths["release_dwg"] = str(release_dwg)
+    else:
+        paths.pop("release_dwg", None)
+    if isinstance(report.get("inspection"), dict):
+        report["inspection"]["dxf_path"] = str(release_dxf)
+    if isinstance(report.get("dimension_definition_point_audit"), dict):
+        report["dimension_definition_point_audit"]["dxf_path"] = str(release_dxf)
+
+
+def _remove_stale_task_artifacts(artifacts_dir: Path, keep_paths: set[Path]) -> None:
+    if not artifacts_dir.is_dir():
+        return
+    for candidate in list(artifacts_dir.rglob("*")):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in keep_paths:
+            continue
+        if candidate.suffix.lower() in {".dxf", ".dwg", ".png", ".json"}:
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
 
 
 @app.get("/api/tasks/{task_id}/files/{relative_path:path}")
@@ -1477,6 +2005,7 @@ def _generate_dual_guide_design(
             else:
                 write_block_png_preview(profile, machine, preview_path)
 
+    normalized_offsets = normalize_dimension_offsets(design.dimension_offsets)
     try:
         result = DualGuideTemplateEngine(machine).write_debug_release_and_report(
             profile,
@@ -1484,6 +2013,7 @@ def _generate_dual_guide_design(
             task_dir / "artifacts",
             input_rule=input_rule,
             artifact_stem=artifact_stem,
+            dimension_offsets=normalized_offsets or None,
             **({"preview_callback": write_preview} if initialized_task is not None else {}),
         )
     except Exception as error:
@@ -1588,6 +2118,7 @@ def _generate_dual_guide_design(
         "preview": _task_preview_payload(task_id, task_dir, report),
         "files": files,
         "storage_compacted": _is_storage_compacted(release_allowed, files),
+        "dimension_offsets": normalized_offsets,
     }
 
 
@@ -1634,7 +2165,7 @@ def _initialize_task(
     input_path = task_dir / "input.json"
     atomic_write_text(
         input_path,
-        json.dumps(design.model_dump(), ensure_ascii=False, indent=2),
+        json.dumps(_serialize_design_input(design), ensure_ascii=False, indent=2),
     )
     WebTaskRepository(output_root).initialize(
         task_dir,

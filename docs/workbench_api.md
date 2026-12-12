@@ -62,3 +62,19 @@ candidate 阶段继续使用原正式候选文件。尺寸定义点、几何、�
   2. 对已通过任务清理调试 DXF；正式 `release.dxf` 仅在同任务已存在有效非空 `.dwg`（报告/进度确认 `dwg_export.generated` 或 `succeeded` 为真，或历史升级前任务存在同名且 `size >= 4096` 字节的 `.dwg`）时才移除，无有效 DWG 时原样保留 `release.dxf`。
   3. 始终保留 `release.dwg`、`preview.png`、`*_report.json`、`*_dimension_definition_point_audit.json`、`input.json`、`task_status.json`、`generation_progress.json`；遇到 Windows 文件占用（`PermissionError`）跳过锁定文件，不中断启动或生成。
 - 在 `compact` 模式下，新任务完成交付（`scene_from_dxf`、`emit("complete")`、DWG 导出与 `passed` 状态落盘之后）及服务启动 `_application_lifespan` 时均自动执行幂等精简。DXF 被释放后，文件列表不再返回失效链接，任务详情与结果暴露 `storage_compacted: true` 并以 `release_dwg` 作为主图纸展示。
+
+## 标注位置微调与 Step 3 重导
+
+- `DrawingScene` 中由 `DIMENSION` 展开的图元附加以下可选字段（不产生 `null` 字段）：
+  - `dim_key`：基于锁定几何定义点（线性尺寸取排序后的 `defpoint2`/`defpoint3`，半径/直径尺寸取 `defpoint`/`defpoint4`）、XDATA 角色、`dim_axis` 与原生测量值计算的稳定键；重复键按确定顺序附加 `#2`/`#3`。同一图纸在 Step 2 参数预览、debug DXF、release DXF 与 `compact` 模式重建间保持一致，应用偏移后不漂移。
+  - `dim_axis`：`"x"`（竖向线性尺寸，尺寸线沿 X 平移）、`"y"`（横向线性尺寸，尺寸线沿 Y 平移）、`"radial"`（半径/直径尺寸）。
+  - `text_bounds`：SVG Y-down 坐标系下的文字包围盒 `{min_x, min_y, max_x, max_y}`，与图元坐标一致，供画布实时检测 `1.2 mm` 重叠净距。
+- `DesignInput` 新增可选字段 `dimension_offsets?: Array<{dim_key, handle?, role?, dx, dy}>`（CAD 坐标系：`dx` 向右为正、`dy` 向上为正，单位 mm；后端统一钳位至 `[-60.0, 60.0]` mm 并忽略 `|dx|, |dy| < 1e-4` mm）：
+  - 持久化在任务目录 `input.json` 中（无偏移时省略该键）；
+  - 透传至 `POST /api/designs/validate`（Step 2 预览实时返回 ezdxf 重渲染后的尺寸界线与引出线）、`POST /api/designs/jobs`、`POST /api/designs/generate` 及 `python -m src.generate_machine --dimension-offsets-json <path>`。
+- 新增 `POST /api/tasks/{task_id}/dimension-layout`（受 `require_user` 与本地 CSRF 中间件保护）：
+  - 请求体：`{"dimension_offsets": [...]}`；运行中任务返回 HTTP `409`，不存在返回 `404`。
+  - 直接读取任务 `input.json` 在独立临时暂存目录中重建 debug/release DXF 与校验报告，在 `full` 与 `compact` 模式下均可重复调整（不依赖原 `release.dxf` 是否已被精简）。
+  - 任一正式校验门禁失败（例如将两个标注拖至重叠）时，原有正式产物（`release.dwg`/`release.dxf`、`preview.png`、报告、`input.json`）保持 100% 不变，并返回带中文诊断信息的 HTTP `422`。
+  - 全部校验通过后，在暂存目录执行可选 AutoCAD 2007 DWG 转换与重开审计，读取含 `audit_by_handle` 的最终 `scene`，原子替换正式产物并更新 `input.json` 与 `generation_progress.json`；若当前为 `compact` 模式，交付完成后重新执行幂等精简。
+  - 响应 HTTP `200`：`{ok, release_allowed, task_id, scene, files, preview, report, audit_summary, dwg_export, storage_compacted, dimension_offsets}`。
