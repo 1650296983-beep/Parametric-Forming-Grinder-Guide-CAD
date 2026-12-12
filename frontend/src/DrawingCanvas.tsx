@@ -1431,7 +1431,7 @@ export function DrawingCanvas({
       if (isEditableEventTarget(event.target)) return;
       if (document.querySelector("dialog[open]")) return;
       if (document.querySelector(".task-detail-layer.is-visible")) return;
-      if (panelRef.current?.closest("[hidden]")) return;
+      if (panelRef.current?.closest("[hidden], .is-hidden")) return;
 
       // Cmd/Ctrl+Z: undo last dimension reposition when editable.
       if (
@@ -1450,6 +1450,41 @@ export function DrawingCanvas({
       }
 
       if (event.metaKey || event.ctrlKey) {
+        return;
+      }
+
+      if (event.key === "Escape") {
+        if (measureMode) {
+          event.preventDefault();
+          if (measureStart || measureEnd) {
+            clearMeasurement();
+          } else {
+            setMeasureMode(false);
+            setMeasureHover(null);
+            setAnnouncement("已关闭两点测量工具");
+          }
+          return;
+        }
+        if (
+          selectedDimKey !== null ||
+          draggingDimKey !== null ||
+          dimDragPreview !== null ||
+          Boolean(highlightRole) ||
+          Boolean(highlightGroup) ||
+          hoveredPrimitive !== null
+        ) {
+          event.preventDefault();
+          if (drag.current?.mode === "dim-drag") {
+            drag.current = null;
+          }
+          setSelectedDimKey(null);
+          setDraggingDimKey(null);
+          setDimDragPreview(null);
+          setHoveredPrimitive(null);
+          onSelectRole?.(null);
+          setAnnouncement("已取消选中与高亮");
+          return;
+        }
         return;
       }
 
@@ -1505,14 +1540,6 @@ export function DrawingCanvas({
           setAnnouncement(`已复位标注 ${selectedDim.display_text} 位置`);
           return;
         }
-        if (event.key === "Escape" && !measureMode) {
-          event.preventDefault();
-          setSelectedDimKey(null);
-          setDraggingDimKey(null);
-          setDimDragPreview(null);
-          setAnnouncement("已取消选中标注");
-          return;
-        }
       }
 
       if (event.altKey) return;
@@ -1543,16 +1570,6 @@ export function DrawingCanvas({
         }
         return;
       }
-      if (event.key === "Escape" && measureMode) {
-        event.preventDefault();
-        if (measureStart || measureEnd) {
-          clearMeasurement();
-        } else {
-          setMeasureMode(false);
-          setMeasureHover(null);
-          setAnnouncement("已关闭两点测量工具");
-        }
-      }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
@@ -1560,17 +1577,24 @@ export function DrawingCanvas({
     canEditDimensions,
     canUndoDimensionOffsets,
     clearMeasurement,
+    dimDragPreview,
     dimensionLayoutSaving,
     dimensionOffsets,
+    draggingDimKey,
     fit,
     fitCavity,
+    highlightGroup,
+    highlightRole,
+    hoveredPrimitive,
     measureEnd,
     measureMode,
     measureStart,
     onChangeDimensionOffsets,
+    onSelectRole,
     onUndoDimensionOffsets,
     scene,
     selectedDim,
+    selectedDimKey,
     toggleMeasureMode,
     view,
   ]);
@@ -2952,6 +2976,9 @@ export function DrawingCanvas({
                     : "grab",
             }}
             onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                return;
+              }
               if (
                 canEditDimensions &&
                 selectedDimKey &&
@@ -2959,7 +2986,6 @@ export function DrawingCanvas({
                   event.key === "ArrowRight" ||
                   event.key === "ArrowUp" ||
                   event.key === "ArrowDown" ||
-                  event.key === "Escape" ||
                   event.key === "Delete" ||
                   event.key === "Backspace")
               ) {
@@ -2984,13 +3010,6 @@ export function DrawingCanvas({
               } else if (event.key === "-" || event.key === "_") {
                 event.preventDefault();
                 zoom(1 / 1.25);
-              } else if (
-                event.key === "Escape" &&
-                !measureMode &&
-                hoveredPrimitive
-              ) {
-                event.preventDefault();
-                setHoveredPrimitive(null);
               }
             }}
             onDoubleClick={(event) => {
@@ -3208,8 +3227,8 @@ export function DrawingCanvas({
                   setAnnouncement(
                     `已调整标注 ${dim?.display_text ?? ""}：ΔX ${formatSignedDelta(d.lastCadDx)} mm，ΔY ${formatSignedDelta(d.lastCadDy)} mm`,
                   );
-                } else if (dim?.role && onSelectRole) {
-                  onSelectRole(dim.role);
+                } else if (onSelectRole) {
+                  onSelectRole(dim?.role ?? null);
                 }
                 return;
               }
@@ -3240,21 +3259,26 @@ export function DrawingCanvas({
                 return;
               }
 
-              if (!wasMoved && button === 0 && canEditDimensions) {
-                if (d.pressedDimKey) {
+              if (!wasMoved && button === 0) {
+                if (canEditDimensions && d.pressedDimKey) {
                   setSelectedDimKey(d.pressedDimKey);
                   const dim = viewDimensionMap.get(d.pressedDimKey);
-                  if (dim?.role && onSelectRole) {
-                    onSelectRole(dim.role);
-                  }
+                  onSelectRole?.(dim?.role ?? null);
                   setAnnouncement(
                     dim?.dim_axis === "radial"
                       ? `已选中标注 ${dim.display_text}，可拖动折线引出位置`
                       : `已选中标注 ${dim?.display_text ?? ""}，可拖动调远近，按住 Shift 可滑动文字`,
                   );
-                } else if (selectedDimKey !== null) {
+                } else if (
+                  !d.pressedDimKey &&
+                  (selectedDimKey !== null ||
+                    Boolean(highlightRole) ||
+                    Boolean(highlightGroup))
+                ) {
                   setSelectedDimKey(null);
-                  setAnnouncement("已取消选中标注");
+                  setHoveredPrimitive(null);
+                  onSelectRole?.(null);
+                  setAnnouncement("已取消选中与高亮");
                 }
               }
             }}
@@ -3422,6 +3446,13 @@ export function DrawingCanvas({
                         onHoverEnd={() => setHoveredPrimitive(null)}
                         onSelect={(selected) => {
                           if (lastDragMovedRef.current) return;
+                          if (
+                            canEditDimensions &&
+                            selected.group === "dimensions" &&
+                            selected.dim_key
+                          ) {
+                            return;
+                          }
                           if (selected.role && onSelectRole) {
                             onSelectRole(selected.role);
                           }

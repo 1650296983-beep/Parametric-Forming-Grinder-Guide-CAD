@@ -1697,9 +1697,16 @@ export function Workbench({
   );
 
   const handleCanvasSelectRole = useCallback((role: string | null) => {
+    if (role === null) {
+      setPinnedRowKey(null);
+      setHoveredRowKey(null);
+      return;
+    }
     const mapped = mapCanvasRoleToCalcKey(role);
-    if (!mapped) return;
-    setPinnedRowKey((previous) => (previous === mapped ? null : mapped));
+    setPinnedRowKey(mapped);
+    if (!mapped) {
+      setHoveredRowKey(null);
+    }
   }, []);
 
   const focusErrorField = useCallback((message: string | null) => {
