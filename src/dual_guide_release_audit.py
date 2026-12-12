@@ -213,19 +213,23 @@ def build_dimension_definition_point_audit_from_doc(
                     if role == "R_form"
                     else ({"SIDE_TEMPLATE"} if role == "wheel_radius" else None)
                 )
+                block_arcs = _dimension_block_arcs(doc, dimension)
                 radius_match = _nearest_radius_geometry(
                     center,
                     target,
                     target_measurement,
                     geometry,
                     allowed_layers=preferred_layers,
+                    block_arcs=block_arcs,
                 )
             point_error = radius_match["distance"]
             expected_1 = radius_match["center"]
             expected_2 = radius_match["target"]
             defpoint2 = _point_payload(center)
             defpoint3 = _point_payload(target)
-            binding_mode = "radius_or_diameter_entity"
+            binding_mode = str(
+                radius_match.get("binding_mode") or "radius_or_diameter_entity"
+            )
         else:
             point_error = float("inf")
             expected_1 = None
@@ -694,6 +698,121 @@ def _nearest_geometry_point(point: Any, geometry: list[Any]) -> dict[str, Any]:
     return best
 
 
+def _dimension_block_arcs(doc: Any, dimension: Any) -> list[Any]:
+    if doc is None or not dimension.dxf.hasattr("geometry"):
+        return []
+    block_name = dimension.dxf.geometry
+    if not block_name or block_name not in doc.blocks:
+        return []
+    return [ent for ent in doc.blocks[block_name] if ent.dxftype() == "ARC"]
+
+
+def _circular_angle_diff_deg(first_deg: float, second_deg: float) -> float:
+    diff = abs((float(first_deg) - float(second_deg)) % 360.0)
+    return min(diff, 360.0 - diff)
+
+
+def _angle_on_arc_with_tolerance(
+    angle_deg: float,
+    start_deg: float,
+    end_deg: float,
+    tol_deg: float,
+) -> bool:
+    start = float(start_deg) % 360.0
+    end = float(end_deg) % 360.0
+    sweep = (end - start) % 360.0
+    if sweep <= 1e-9:
+        return False
+    rel = (float(angle_deg) - start) % 360.0
+    return rel <= sweep + tol_deg or rel >= 360.0 - tol_deg
+
+
+def _concentric_extension_arc_error(
+    center: Any,
+    target: Any,
+    physical_arc: Any,
+    block_arcs: list[Any],
+) -> tuple[float, list[float]] | None:
+    """Verify concentric extension ``ARC`` binding strictly per GB/ISO + AutoCAD rules.
+
+    Accepted ONLY when:
+      1. ``center`` matches ``physical_arc.center`` within ``0.01 mm`` AND
+         ``|dist(dp4, center) - R| <= 0.01 mm``; AND
+      2. ``*D`` contains a concentric ``ARC`` (center within ``0.01 mm``,
+         radius within ``0.01 mm``) whose angular span connects one endpoint
+         of ``physical_arc`` to ``dp4``'s angle within ``0.02 mm`` arc-length
+         tolerance (allowing ``dimexe`` overshoot beyond ``dp4``).
+    """
+    if physical_arc.dxftype() != "ARC" or not block_arcs:
+        return None
+    candidate_center = physical_arc.dxf.center
+    cx, cy = float(candidate_center.x), float(candidate_center.y)
+    radius = float(physical_arc.dxf.radius)
+    if radius <= 1e-6:
+        return None
+    center_error = hypot(float(center.x) - cx, float(center.y) - cy)
+    if center_error > POINT_TOLERANCE:
+        return None
+    tx, ty = float(target.x), float(target.y)
+    radial_error = abs(hypot(tx - cx, ty - cy) - radius)
+    if radial_error > POINT_TOLERANCE:
+        return None
+
+    phys_start = float(physical_arc.dxf.start_angle) % 360.0
+    phys_end = float(physical_arc.dxf.end_angle) % 360.0
+    dp4_angle = degrees(atan2(ty - cy, tx - cx)) % 360.0
+    ang_tol_deg = degrees(0.02 / max(radius, 1e-6))
+    max_overshoot_mm = 10.0
+
+    best_err: float | None = None
+    for ext_arc in block_arcs:
+        ext_center = ext_arc.dxf.center
+        ext_center_err = hypot(float(ext_center.x) - cx, float(ext_center.y) - cy)
+        ext_radius_err = abs(float(ext_arc.dxf.radius) - radius)
+        if ext_center_err > POINT_TOLERANCE or ext_radius_err > POINT_TOLERANCE:
+            continue
+        ext_start = float(ext_arc.dxf.start_angle) % 360.0
+        ext_end = float(ext_arc.dxf.end_angle) % 360.0
+        ext_sweep = (ext_end - ext_start) % 360.0
+        if ext_sweep <= 1e-6 or ext_sweep >= 360.0 - 1e-6:
+            continue
+        if not _angle_on_arc_with_tolerance(dp4_angle, ext_start, ext_end, ang_tol_deg):
+            continue
+
+        # Case A: extension bridges clockwise from phys_start (ext_end == phys_start).
+        bridges_from_start = False
+        if _circular_angle_diff_deg(ext_end, phys_start) <= ang_tol_deg:
+            overshoot_deg = (dp4_angle - ext_start) % 360.0
+            if overshoot_deg > 360.0 - ang_tol_deg:
+                overshoot_deg = 0.0
+            if radians(overshoot_deg) * radius <= max_overshoot_mm + 0.02:
+                bridges_from_start = True
+
+        # Case B: extension bridges counter-clockwise from phys_end (ext_start == phys_end).
+        bridges_from_end = False
+        if _circular_angle_diff_deg(ext_start, phys_end) <= ang_tol_deg:
+            overshoot_deg = (ext_end - dp4_angle) % 360.0
+            if overshoot_deg > 360.0 - ang_tol_deg:
+                overshoot_deg = 0.0
+            if radians(overshoot_deg) * radius <= max_overshoot_mm + 0.02:
+                bridges_from_end = True
+
+        if not (bridges_from_start or bridges_from_end):
+            continue
+        err = max(center_error, radial_error, ext_center_err, ext_radius_err)
+        if best_err is None or err < best_err:
+            best_err = err
+
+    if best_err is None:
+        return None
+    expected_pt = [
+        round(cx + radius * cos(radians(dp4_angle)), 6),
+        round(cy + radius * sin(radians(dp4_angle)), 6),
+        0.0,
+    ]
+    return best_err, expected_pt
+
+
 def _nearest_radius_geometry(
     center: Any,
     target: Any,
@@ -701,11 +820,13 @@ def _nearest_radius_geometry(
     geometry: list[Any],
     *,
     allowed_layers: set[str] | None = None,
+    block_arcs: list[Any] | None = None,
 ) -> dict[str, Any]:
-    best = {
+    best: dict[str, Any] = {
         "distance": float("inf"),
         "center": None,
         "target": None,
+        "binding_mode": "radius_or_diameter_entity",
     }
     for entity in geometry:
         if entity.dxftype() not in {"ARC", "CIRCLE"}:
@@ -730,15 +851,29 @@ def _nearest_radius_geometry(
             float(target.y) - nearest_target[1],
         )
         error = max(center_error, target_error)
+        mode = "radius_or_diameter_entity"
+        resolved_target = [
+            round(nearest_target[0], 6),
+            round(nearest_target[1], 6),
+            0.0,
+        ]
+        if error > POINT_TOLERANCE and block_arcs:
+            ext_match = _concentric_extension_arc_error(
+                center,
+                target,
+                entity,
+                block_arcs,
+            )
+            if ext_match is not None and ext_match[0] < error:
+                error = ext_match[0]
+                resolved_target = ext_match[1]
+                mode = "concentric_arc_extension"
         if error < best["distance"]:
             best = {
                 "distance": error,
                 "center": _point_payload(candidate_center),
-                "target": [
-                    round(nearest_target[0], 6),
-                    round(nearest_target[1], 6),
-                    0.0,
-                ],
+                "target": resolved_target,
+                "binding_mode": mode,
             }
     return best
 

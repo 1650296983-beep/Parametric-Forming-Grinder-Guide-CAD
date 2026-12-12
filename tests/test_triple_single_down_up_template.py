@@ -87,8 +87,7 @@ def test_triple_single_down_up_release_updates_native_dimensions(tmp_path):
     _assert_required_process_dimensions(doc, profile, machine)
     _assert_required_process_dimensions_are_visible(doc)
     assert _r_form_arc_count(doc, 15.9) == 1
-    assert _r_dimension_text_is_right_of_arc_target(doc, "R15.90")
-    assert _r_dimension_text_is_outside_section(doc, "R15.90", outer_right=3261.351869428413)
+    assert _r_dimension_uses_concave_aligned_radial(doc, "R15.90", radius=15.9)
     _assert_standard_relief_topology(doc, profile)
     _assert_side_lower_wheel_uses_thickness_cut_and_cavity_opening_limit(
         doc,
@@ -541,32 +540,33 @@ def _fixed_template_arc_radius_present(doc, radius: float) -> bool:
     )
 
 
-def _r_dimension_text_is_right_of_arc_target(doc, label: str) -> bool:
+def _r_dimension_uses_concave_aligned_radial(doc, label: str, *, radius: float) -> bool:
+    """Verify GB/T 4458.4 + ISO 129-1 aligned concave radial with concentric extension ARC."""
     for dimension in doc.modelspace().query("DIMENSION"):
         if dimension.dxf.text != label:
             continue
         if not dimension.dxf.hasattr("geometry") or dimension.dxf.geometry not in doc.blocks:
             return False
+        center = dimension.dxf.defpoint
         target = dimension.dxf.defpoint4
-        for entity in doc.blocks[dimension.dxf.geometry]:
-            if entity.dxftype() == "TEXT":
-                insert = entity.dxf.insert
-                return insert.x > target.x and insert.y > target.y
-            if entity.dxftype() == "MTEXT":
-                insert = entity.dxf.insert
-                return insert.x > target.x and insert.y > target.y
-    return False
-
-
-def _r_dimension_text_is_outside_section(doc, label: str, outer_right: float) -> bool:
-    for dimension in doc.modelspace().query("DIMENSION"):
-        if dimension.dxf.text != label:
-            continue
-        if not dimension.dxf.hasattr("geometry") or dimension.dxf.geometry not in doc.blocks:
+        block = doc.blocks[dimension.dxf.geometry]
+        lines = [e for e in block if e.dxftype() == "LINE"]
+        solids = [e for e in block if e.dxftype() == "SOLID"]
+        arcs = [e for e in block if e.dxftype() == "ARC"]
+        mtexts = [e for e in block if e.dxftype() == "MTEXT"]
+        if len(lines) != 1 or len(solids) != 1 or len(mtexts) != 1:
             return False
-        for entity in doc.blocks[dimension.dxf.geometry]:
-            if entity.dxftype() in {"TEXT", "MTEXT"}:
-                return entity.dxf.insert.x > outer_right
+        # Concave side: text sits strictly closer to arc center than dp4 (radius).
+        ins = mtexts[0].dxf.insert
+        dist_text = sqrt((float(ins.x) - float(center.x)) ** 2 + (float(ins.y) - float(center.y)) ** 2)
+        dist_dp4 = sqrt((float(target.x) - float(center.x)) ** 2 + (float(target.y) - float(center.y)) ** 2)
+        if not (dist_dp4 == pytest.approx(radius, abs=0.01) and dist_text < dist_dp4):
+            return False
+        if not (-90.0 < mtexts[0].get_rotation() <= 90.0 + 1e-3):
+            return False
+        if arcs and not all(float(a.dxf.radius) == pytest.approx(radius, abs=0.01) for a in arcs):
+            return False
+        return True
     return False
 
 

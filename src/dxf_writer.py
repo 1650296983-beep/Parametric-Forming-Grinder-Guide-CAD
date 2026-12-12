@@ -24,9 +24,11 @@ from .dimension_writer import (
     add_relief_dimension,
     add_section_template_dimensions,
     add_slot_width_dimension,
+    build_aligned_radial_block,
     detect_linear_outside_direction,
     rebuild_linear_dimension_block,
     render_linear_dimension,
+    select_r_form_aligned_radial_placement,
 )
 from .dimension_layout import (
     apply_custom_dimension_offsets,
@@ -992,6 +994,7 @@ def _apply_flat_arc_section_spec(doc, dimension, spec, geometry) -> None:
             spec.measurement,
             geometry,
             upper_arc=spec.variant == "upper",
+            keep_side_of_center=spec.variant == "upper",
         )
     else:
         raise DimensionSpecError(f"Unsupported flat-arc section role: {role!r}")
@@ -1156,27 +1159,12 @@ def _add_second_down_up_flat_arc_r_dimension(
 ) -> None:
     """Emit the second R_form dimension for same_r_tile on single-carrier templates."""
     center = geometry.lower_radius_center
-    target_xy = _snap_target_to_retained_param_arc(
-        modelspace,
-        center,
-        radius,
-        None,
-    )
-    if target_xy is None:
-        target_dx = min(geometry.slot_width / 2.0 - geometry.relief_radius, radius * 0.95)
-        target_y_offset = sqrt(max(0.0, radius * radius - target_dx * target_dx))
-        target_xy = (
-            geometry.center_x + target_dx,
-            center[1] + target_y_offset,
-        )
-    angle = degrees(atan2(target_xy[1] - center[1], target_xy[0] - center[0])) % 360.0
     label = f"R{radius:.2f}"
-    text_insert = (geometry.outer_right + 8.5, geometry.outer_bottom + 4.5)
     dim = modelspace.add_radius_dim(
         center=(center[0], center[1]),
         radius=radius,
-        angle=angle,
-        location=text_insert,
+        angle=75.0,
+        location=(geometry.outer_right + 8.5, geometry.outer_bottom + 4.5),
         text=label,
         dimstyle=TEMPLATE_DIMENSION_STYLE,
         override={"dimtxt": TEMPLATE_DIMENSION_TEXT_HEIGHT},
@@ -1190,7 +1178,8 @@ def _add_second_down_up_flat_arc_r_dimension(
         radius,
         geometry,
         upper_arc=False,
-        leader_y_override=geometry.outer_bottom + 4.5,
+        prefer_side="right",
+        keep_side_of_center=True,
     )
     set_dimension_role(dimension, SECTION_R_FORM)
 
@@ -1244,40 +1233,33 @@ def _update_down_up_flat_arc_r_dimension(
     upper_arc: bool = False,
     *,
     leader_y_override: float | None = None,
+    prefer_side: str | None = None,
+    keep_side_of_center: bool = False,
 ) -> None:
-    old_center = dimension.dxf.defpoint
+    del leader_y_override
     new_center = geometry.upper_radius_center if upper_arc else geometry.lower_radius_center
-    target_dx = min(geometry.slot_width / 2.0 - geometry.relief_radius, radius * 0.95)
-    target_y_offset = sqrt(max(0.0, radius * radius - target_dx * target_dx))
-    target_points_upward = upper_arc or new_center[1] <= geometry.base_y
-    default_target_xy = (
-        geometry.center_x + target_dx,
-        new_center[1] + (target_y_offset if target_points_upward else -target_y_offset),
-    )
-    snapped_xy = _snap_target_to_retained_param_arc(
-        doc.modelspace(),
-        new_center,
-        radius,
-        default_target_xy,
-    )
-    target_xy = default_target_xy if snapped_xy is None else snapped_xy
-    target = (target_xy[0], target_xy[1], 0.0)
-    leader_y = (
-        leader_y_override
-        if leader_y_override is not None
-        else (geometry.top_y + 6.5 if upper_arc else geometry.outer_top - 4.0)
-    )
-    text_insert = (geometry.outer_right + 8.5, leader_y, 0.0)
-    dimension.dxf.defpoint = (new_center[0], new_center[1], old_center.z)
-    dimension.dxf.defpoint4 = target
-    dimension.dxf.text_midpoint = text_insert
     label = f"R{radius:.2f}"
-    dimension.dxf.text = label
-    _set_dimension_actual_measurement(dimension, radius)
-    rebuild_radial_dogleg_block(
+    resolved_side = prefer_side if prefer_side is not None else ("left" if upper_arc else "right")
+    angle_deg, arc_span = select_r_form_aligned_radial_placement(
+        doc,
+        doc.modelspace(),
+        geometry,
+        center=new_center,
+        radius=float(radius),
+        is_lower=not upper_arc,
+        label=label,
+        dimension=dimension,
+        prefer_side=resolved_side,
+        keep_side_of_center=keep_side_of_center,
+        exclude_dimension=dimension,
+    )
+    build_aligned_radial_block(
         doc,
         dimension,
-        target_text_xy=(text_insert[0], text_insert[1]),
+        center=new_center,
+        radius=float(radius),
+        angle_deg=angle_deg,
+        physical_arc_span=arc_span,
         text_override=label,
     )
 

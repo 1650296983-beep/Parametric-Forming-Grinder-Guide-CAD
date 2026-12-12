@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
-from math import isfinite
+from math import atan2, degrees, hypot, isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -20,8 +20,16 @@ from .dimension_layout import (
     compute_dimension_keys,
     dimension_axis,
     dimension_text_bounds_cad,
+    dimension_text_center_cad,
+    get_dimension_base_text_cad,
+    radial_dimension_style,
 )
-from .dimension_roles import get_dimension_role
+from .dimension_roles import SECTION_R_FORM, WHEEL_RADIUS, get_dimension_role
+from .dimension_writer import (
+    find_matching_physical_arcs,
+    read_radial_extension_xdata,
+    select_nearest_physical_arc,
+)
 
 COLORS = {
     1: '#ef6464',
@@ -187,6 +195,7 @@ def _build_dimension_metadata(
         dimtype = int(entity.dxf.get('dimtype', 0)) & 15
         is_diameter = dimtype == 3
         meta['is_diameter'] = is_diameter
+        meta['radial_style'] = radial_dimension_style(entity)
         p_def = entity.dxf.get('defpoint')
         p_def4 = entity.dxf.get('defpoint4')
         has_def = p_def is not None and isfinite(p_def.x) and isfinite(p_def.y)
@@ -196,6 +205,7 @@ def _build_dimension_metadata(
                 'x': _round_meta(p_def4.x),
                 'y': _round_meta(-p_def4.y),
             }
+        radius_val: float | None = None
         if is_diameter:
             if has_def:
                 meta['radial_opposite'] = {
@@ -207,11 +217,62 @@ def _build_dimension_metadata(
                         'x': _round_meta((float(p_def.x) + float(p_def4.x)) / 2.0),
                         'y': _round_meta(-((float(p_def.y) + float(p_def4.y)) / 2.0)),
                     }
+                    radius_val = hypot(float(p_def4.x) - float(p_def.x), float(p_def4.y) - float(p_def.y)) / 2.0
         elif has_def:
             meta['radial_center'] = {
                 'x': _round_meta(p_def.x),
                 'y': _round_meta(-p_def.y),
             }
+            if has_def4:
+                radius_val = hypot(float(p_def4.x) - float(p_def.x), float(p_def4.y) - float(p_def.y))
+        if radius_val is not None and isfinite(radius_val) and radius_val > 0.0:
+            meta['radius'] = _round_meta(radius_val)
+
+        if not is_diameter and meta['radial_style'] == 'aligned_arc_extension':
+            arc_span = read_radial_extension_xdata(entity)
+            if (
+                arc_span is None
+                and resolved_doc is not None
+                and has_def
+                and has_def4
+                and radius_val is not None
+                and radius_val > 1e-6
+            ):
+                role_lc = (role or '').strip().lower()
+                if role_lc == SECTION_R_FORM.lower():
+                    allowed_layers: set[str] | None = {'PARAM_SLOT'}
+                elif role_lc in {WHEEL_RADIUS.lower(), 'wheel_r80'} or layer.upper() == 'SIDE_DIMENSION':
+                    allowed_layers = {'SIDE_TEMPLATE'}
+                else:
+                    allowed_layers = {'PARAM_SLOT', 'SIDE_TEMPLATE'}
+                matched_arcs = find_matching_physical_arcs(
+                    resolved_doc.modelspace(),
+                    (float(p_def.x), float(p_def.y)),
+                    radius_val,
+                    allowed_layers=allowed_layers,
+                )
+                dp4_angle = degrees(atan2(float(p_def4.y) - float(p_def.y), float(p_def4.x) - float(p_def.x))) % 360.0
+                nearest_arc = select_nearest_physical_arc(matched_arcs, dp4_angle)
+                if nearest_arc is not None:
+                    arc_span = (
+                        float(nearest_arc.dxf.start_angle) % 360.0,
+                        float(nearest_arc.dxf.end_angle) % 360.0,
+                    )
+            if arc_span is not None and isfinite(arc_span[0]) and isfinite(arc_span[1]):
+                meta['arc_span'] = {
+                    'start_angle_deg': _round_meta(arc_span[0] % 360.0),
+                    'end_angle_deg': _round_meta(arc_span[1] % 360.0),
+                }
+
+        base_cad = get_dimension_base_text_cad(entity)
+        if base_cad is None and resolved_doc is not None:
+            base_cad = dimension_text_center_cad(resolved_doc, entity)
+        if base_cad is not None and isfinite(base_cad[0]) and isfinite(base_cad[1]):
+            meta['base_text_position'] = [
+                _round_meta(base_cad[0]),
+                _round_meta(-base_cad[1]),
+            ]
+
         text_height: float | None = None
         for value in values:
             if value.get('kind') == 'text':
@@ -837,7 +898,7 @@ def preview_scene(
             except TypeError:
                 pass
 
-    with TemporaryDirectory(prefix='cad-scene-') as directory:
+    with TemporaryDirectory(prefix='cad-scene-', ignore_cleanup_errors=True) as directory:
         path = Path(directory) / 'preview.dxf'
         if machine.guide_sections == 2:
             from .dual_guide_engine import DualGuideTemplateEngine

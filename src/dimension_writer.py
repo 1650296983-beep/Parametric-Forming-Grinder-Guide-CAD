@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import acos, asin, atan2, cos, degrees, hypot, radians, sin
+from math import acos, asin, atan2, cos, degrees, hypot, isfinite, radians, sin, sqrt
 from pathlib import Path
+from typing import Any
+
+from ezdxf.math import Vec3
+from ezdxf.tools.text import plain_text
 
 from .annotation_metrics import annotation_text_extents
 from .geometry import TileSection
@@ -30,6 +34,7 @@ DIMENSION_TEXT_STYLE = "CAD_DIM_TEXT"
 TEXT_HEIGHT = 1.4
 TEMPLATE_DIMENSION_STYLE = "TH_GBDIM"
 TEMPLATE_DIMENSION_TEXT_HEIGHT = 3.5
+DIMRADIAL_EXTENSION_APPID = "ACAD_DSTYLE_DIMRADIAL_EXTENSION"
 DIMENSION_OVERRIDES = {
     "dimtxt": TEXT_HEIGHT,
     "dimclrt": 3,
@@ -410,6 +415,7 @@ def add_section_template_dimensions(
         not skip_secondary_relief_dimension
         and any(_dimension_text(entity).startswith("2-") for entity in source_dimensions)
     )
+    deferred_r_form: list[tuple[Any, bool]] = []
     for entity in source_doc.modelspace():
         if entity.dxftype() != "DIMENSION":
             continue
@@ -444,6 +450,10 @@ def add_section_template_dimensions(
             continue
         if role is not None:
             set_dimension_role(copied, role)
+        if role == SECTION_R_FORM:
+            r_layout = getattr(copied, "_cad_custom_dimension_layout", None) or {}
+            deferred_r_form.append((copied, bool(r_layout.get("is_lower", False))))
+            continue
         try:
             if (int(copied.dxf.get("dimtype", 0)) & 15) in {0, 1}:
                 render_linear_dimension(copied)
@@ -453,6 +463,37 @@ def add_section_template_dimensions(
             pass
         _sync_custom_dimension_block_layout(copied)
         _sync_dimension_block_text(copied)
+
+    # Build R_form dimensions last (while preserving modelspace entity order) so
+    # obstacle-aware angle selection sees every other rendered section dimension.
+    is_dual_r_form = len(deferred_r_form) >= 2
+    for copied, is_lower in deferred_r_form:
+        center = geometry.lower_radius_center if is_lower else geometry.upper_radius_center
+        radius = float(tile_section.forming_spec.R_form)
+        label = f"R{radius:.2f}"
+        prefer_side = "left" if (is_dual_r_form and not is_lower) else "right"
+        angle_deg, arc_span = select_r_form_aligned_radial_placement(
+            doc,
+            modelspace,
+            geometry,
+            center=center,
+            radius=radius,
+            is_lower=is_lower,
+            label=label,
+            dimension=copied,
+            prefer_side=prefer_side,
+            keep_side_of_center=is_dual_r_form,
+            exclude_dimension=copied,
+        )
+        build_aligned_radial_block(
+            doc,
+            copied,
+            center=center,
+            radius=radius,
+            angle_deg=angle_deg,
+            physical_arc_span=arc_span,
+            text_override=label,
+        )
 
 
 def _safe_measurement(entity) -> float | None:
@@ -490,38 +531,45 @@ def add_bed_618_r_form_dimensions(
         if tile_section.process_type == "block_to_tile"
         else (True, False)
     )
+    is_dual_r_form = len(sides) >= 2
     for is_lower in sides:
         copied = copy_template_dimension_without_associations(source)
         copied.dxf.layer = DIMENSION_LAYER
         center = geometry.lower_radius_center if is_lower else geometry.upper_radius_center
-        target, leader_end, text_midpoint, text_rotation = _r_form_dimension_layout(
-            geometry,
-            tile_section.forming_spec.R_form,
-            is_lower=is_lower,
-            prefer_left=True,
-        )
-        _set_radius_definition_to_target(copied, center, target)
-        copied._cad_custom_dimension_layout = {
-            "kind": "radius",
-            "target": target,
-            "leader_end": leader_end,
-            "text_midpoint": text_midpoint,
-            "text_rotation": text_rotation,
-        }
-        copied.dxf.text = f"R{tile_section.forming_spec.R_form:.2f}"
-        copied.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], 0.0)
-        copied.dxf.actual_measurement = tile_section.forming_spec.R_form
+        radius = float(tile_section.forming_spec.R_form)
+        label = f"R{radius:.2f}"
+        copied.dxf.defpoint = (center[0], center[1], 0.0)
+        copied.dxf.defpoint4 = (center[0], center[1] + radius, 0.0)
+        copied.dxf.text = label
+        copied.dxf.actual_measurement = radius
         try:
             modelspace.add_entity(copied)
         except Exception:
             continue
         set_dimension_role(copied, SECTION_R_FORM)
-        try:
-            copied.render()
-        except Exception:
-            pass
-        _sync_custom_dimension_block_layout(copied)
-        _sync_dimension_block_text(copied)
+        prefer_side = "left" if (is_dual_r_form and not is_lower) else "right"
+        angle_deg, arc_span = select_r_form_aligned_radial_placement(
+            doc,
+            modelspace,
+            geometry,
+            center=center,
+            radius=radius,
+            is_lower=is_lower,
+            label=label,
+            dimension=copied,
+            prefer_side=prefer_side,
+            keep_side_of_center=is_dual_r_form,
+            exclude_dimension=copied,
+        )
+        build_aligned_radial_block(
+            doc,
+            copied,
+            center=center,
+            radius=radius,
+            angle_deg=angle_deg,
+            physical_arc_span=arc_span,
+            text_override=label,
+        )
 
 
 def copy_template_dimension_without_associations(entity):
@@ -741,23 +789,23 @@ def _update_section_dimension(
             else entity.dxf.defpoint.y < 31.7
         )
         center = geometry.lower_radius_center if is_lower else geometry.upper_radius_center
+        radius = float(tile_section.forming_spec.R_form)
         target, leader_end, text_midpoint, text_rotation = _r_form_dimension_layout(
             geometry,
-            tile_section.forming_spec.R_form,
+            radius,
             is_lower=is_lower,
             prefer_left=prefer_upper_r_form_left,
         )
         _set_radius_definition_to_target(entity, center, target)
         entity._cad_custom_dimension_layout = {
-            "kind": "radius",
-            "target": target,
-            "leader_end": leader_end,
-            "text_midpoint": text_midpoint,
-            "text_rotation": text_rotation,
+            "kind": "aligned_radial",
+            "is_lower": is_lower,
+            "center": center,
+            "radius": radius,
         }
         if entity.dxf.hasattr("text_midpoint"):
             entity.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], 0.0)
-        _set_dimension_text(entity, f"R{tile_section.forming_spec.R_form:.2f}")
+        _set_dimension_text(entity, f"R{radius:.2f}")
         return SECTION_R_FORM
     return None
 
@@ -1622,3 +1670,1005 @@ def _dimension_text_style(modelspace) -> str:
 def _projected_distance(start: tuple[float, float], end: tuple[float, float], angle: float) -> float:
     theta = radians(angle)
     return abs((end[0] - start[0]) * cos(theta) + (end[1] - start[1]) * sin(theta))
+
+
+def normalize_readable_deg(angle_deg: float) -> float:
+    """Normalize a CAD CCW angle (degrees) into GB/T 4458.4 readable range (-90, +90]."""
+    if not isfinite(angle_deg):
+        return 0.0
+    angle = float(angle_deg) % 360.0
+    if angle > 180.0:
+        angle -= 360.0
+    if angle > 90.0 + 1e-6:
+        angle -= 180.0
+    elif angle <= -90.0 + 1e-6:
+        angle += 180.0
+    return 0.0 if abs(angle) < 1e-9 else angle
+
+
+def is_angle_inside_ccw_arc(
+    angle_deg: float,
+    start_deg: float,
+    end_deg: float,
+    *,
+    tol_deg: float = 1e-6,
+) -> bool:
+    """Return whether CAD CCW ``angle_deg`` lies inside CCW arc ``[start_deg, end_deg]``."""
+    raw_span = float(end_deg) - float(start_deg)
+    if abs(raw_span) >= 360.0 - 1e-6:
+        return True
+    start = float(start_deg) % 360.0
+    end = float(end_deg) % 360.0
+    sweep = (end - start) % 360.0
+    offset = (float(angle_deg) - start) % 360.0
+    return offset <= sweep + tol_deg or offset >= 360.0 - tol_deg
+
+
+def sync_radial_extension_xdata(
+    doc: Any,
+    dimension: Any,
+    physical_arc_span: tuple[float, float] | None,
+) -> None:
+    """Sync AutoCAD native ``ACAD_DSTYLE_DIMRADIAL_EXTENSION`` XDATA to the rebuilt physical arc."""
+    try:
+        if dimension.has_xdata(DIMRADIAL_EXTENSION_APPID):
+            dimension.discard_xdata(DIMRADIAL_EXTENSION_APPID)
+    except Exception:
+        pass
+    if physical_arc_span is None:
+        return
+    start_deg, end_deg = physical_arc_span
+    if not (isfinite(start_deg) and isfinite(end_deg)):
+        return
+    if doc is not None and DIMRADIAL_EXTENSION_APPID not in doc.appids:
+        doc.appids.add(DIMRADIAL_EXTENSION_APPID)
+    start_rad = radians(float(start_deg) % 360.0)
+    end_rad = radians(float(end_deg) % 360.0)
+    dimension.set_xdata(
+        DIMRADIAL_EXTENSION_APPID,
+        [
+            (1070, 387),
+            (1070, 1),
+            (1070, 388),
+            (1040, start_rad),
+            (1070, 390),
+            (1040, end_rad),
+        ],
+    )
+
+
+def read_radial_extension_xdata(dimension: Any) -> tuple[float, float] | None:
+    """Read ``(start_angle_deg, end_angle_deg)`` in CCW degrees ``[0, 360)`` from native XDATA."""
+    try:
+        tags = list(dimension.get_xdata(DIMRADIAL_EXTENSION_APPID))
+    except Exception:
+        return None
+    if not tags:
+        return None
+    enabled: bool | None = None
+    start_rad: float | None = None
+    end_rad: float | None = None
+    idx = 0
+    while idx < len(tags):
+        tag = tags[idx]
+        if tag.code == 1001:
+            idx += 1
+            continue
+        if tag.code == 1070 and idx + 1 < len(tags):
+            key = int(tag.value)
+            val = tags[idx + 1].value
+            if key == 387:
+                enabled = bool(int(val))
+            elif key == 388:
+                start_rad = float(val)
+            elif key == 390:
+                end_rad = float(val)
+            idx += 2
+            continue
+        idx += 1
+    if enabled is False or start_rad is None or end_rad is None:
+        return None
+    if not (isfinite(start_rad) and isfinite(end_rad)):
+        return None
+    return (degrees(start_rad) % 360.0, degrees(end_rad) % 360.0)
+
+
+def find_matching_physical_arcs(
+    modelspace: Any,
+    center: tuple[float, float],
+    radius: float,
+    *,
+    allowed_layers: set[str] | None = None,
+    center_tol: float = 0.05,
+    radius_tol: float = 0.02,
+) -> list[Any]:
+    """Find rebuilt modelspace ``ARC`` entities concentric with ``(center, radius)``."""
+    cx, cy = float(center[0]), float(center[1])
+    matches: list[Any] = []
+    for entity in modelspace.query("ARC"):
+        if allowed_layers is not None and entity.dxf.layer not in allowed_layers:
+            continue
+        r = float(entity.dxf.radius)
+        if abs(r - radius) > radius_tol:
+            continue
+        c = entity.dxf.center
+        if hypot(float(c.x) - cx, float(c.y) - cy) <= center_tol:
+            matches.append(entity)
+    return matches
+
+
+def _angular_distance_to_arc_deg(angle_deg: float, start_deg: float, end_deg: float) -> float:
+    if is_angle_inside_ccw_arc(angle_deg, start_deg, end_deg):
+        return 0.0
+    start = float(start_deg) % 360.0
+    end = float(end_deg) % 360.0
+    ang = float(angle_deg) % 360.0
+    cw_from_start = (start - ang) % 360.0
+    ccw_from_end = (ang - end) % 360.0
+    return min(cw_from_start, ccw_from_end)
+
+
+def select_nearest_physical_arc(arcs: list[Any], angle_deg: float) -> Any | None:
+    """Pick the physical arc containing ``angle_deg``, or with the shortest bridge to it."""
+    if not arcs:
+        return None
+    return min(
+        arcs,
+        key=lambda arc: _angular_distance_to_arc_deg(
+            angle_deg,
+            float(arc.dxf.start_angle),
+            float(arc.dxf.end_angle),
+        ),
+    )
+
+
+def _ensure_th_gbdim_dimstyle(doc: Any) -> None:
+    if doc is None or TEMPLATE_DIMENSION_STYLE in doc.dimstyles:
+        return
+    try:
+        doc.dimstyles.add(
+            TEMPLATE_DIMENSION_STYLE,
+            dxfattribs={
+                "dimtih": 0,
+                "dimtoh": 0,
+                "dimtad": 1,
+                "dimtofl": 1,
+                "dimatfit": 3,
+                "dimtmove": 0,
+                "dimasz": 2.5,
+                "dimgap": 1.5,
+                "dimtxt": 3.5,
+                "dimcen": 0.0,
+                "dimdec": 2,
+                "dimexe": 2.0,
+                "dimexo": 0.0,
+                "dimupt": 1,
+            },
+        )
+    except Exception:
+        pass
+
+
+def _extract_radial_style_metrics(
+    doc: Any,
+    dimension: Any | None,
+    *,
+    radius: float | None = None,
+    text_height: float | None = None,
+    arrow_len: float | None = None,
+    dim_exe: float | None = None,
+    dim_gap: float | None = None,
+) -> dict[str, Any]:
+    h = float(text_height) if text_height is not None and float(text_height) > 0.1 else 0.0
+    asz = float(arrow_len) if arrow_len is not None and float(arrow_len) > 0.1 else 0.0
+    exe = float(dim_exe) if dim_exe is not None and float(dim_exe) >= 0.0 else None
+    gap = float(dim_gap) if dim_gap is not None and float(dim_gap) >= 0.0 else None
+
+    text_style = ""
+    text_color: Any = 256
+    text_layer = str(dimension.dxf.get("layer", DIMENSION_LAYER) or DIMENSION_LAYER) if dimension is not None else DIMENSION_LAYER
+    line_attribs: dict[str, Any] = {}
+    arrow_attribs: dict[str, Any] = {}
+    point_layer = ""
+
+    if dimension is not None:
+        try:
+            ov = dimension.override()
+            dimscale = float(ov.get("dimscale", 1.0) or 1.0)
+            if dimscale <= 0.0:
+                dimscale = 1.0
+            if h <= 1e-6:
+                raw_txt = float(ov.get("dimtxt", 0.0) or 0.0) * dimscale
+                if raw_txt > 0.1:
+                    h = raw_txt
+            if asz <= 1e-6:
+                raw_asz = float(ov.get("dimasz", 0.0) or 0.0) * dimscale
+                if raw_asz > 0.1:
+                    asz = raw_asz
+            if exe is None:
+                raw_exe = float(ov.get("dimexe", 2.0) or 0.0) * dimscale
+                if raw_exe >= 0.0:
+                    exe = raw_exe
+            if gap is None:
+                raw_gap = abs(float(ov.get("dimgap", 0.0) or 0.0)) * dimscale
+                if raw_gap > 1e-6:
+                    gap = raw_gap
+        except Exception:
+            pass
+
+        bname = dimension.dxf.get("geometry", "") if dimension.dxf.hasattr("geometry") else ""
+        block = doc.blocks.get(bname) if (doc is not None and bname) else None
+        if block is not None:
+            for ent in block:
+                kind = ent.dxftype()
+                if kind in {"MTEXT", "TEXT"}:
+                    if not text_style:
+                        text_style = str(ent.dxf.get("style", "") or "")
+                    if text_color == 256 and ent.dxf.hasattr("color"):
+                        text_color = ent.dxf.get("color")
+                    if ent.dxf.hasattr("layer"):
+                        text_layer = str(ent.dxf.get("layer") or text_layer)
+                    if h <= 1e-6:
+                        raw_h = ent.dxf.get("char_height" if kind == "MTEXT" else "height", 0.0)
+                        try:
+                            if float(raw_h or 0.0) > 0.1:
+                                h = float(raw_h)
+                        except (TypeError, ValueError):
+                            pass
+                elif kind == "LINE" and not line_attribs:
+                    line_attribs = {
+                        key: ent.dxf.get(key)
+                        for key in ("layer", "color", "linetype", "lineweight")
+                        if ent.dxf.hasattr(key)
+                    }
+                elif kind in {"SOLID", "INSERT"} and not arrow_attribs:
+                    arrow_attribs = {
+                        key: ent.dxf.get(key)
+                        for key in ("layer", "color", "linetype", "lineweight")
+                        if ent.dxf.hasattr(key)
+                    }
+                elif kind == "POINT" and not point_layer and ent.dxf.hasattr("layer"):
+                    point_layer = str(ent.dxf.get("layer") or "")
+
+    if h <= 0.1:
+        h = 2.5
+    if asz <= 0.1:
+        asz = max(1.0, min(2.5, h * (2.5 / 3.5)))
+    if exe is None:
+        exe = 2.0
+    if gap is None:
+        gap = max(0.55, min(1.5, h * (1.5 / 3.5)))
+
+    scaled_for_small_radius = False
+    if (
+        radius is not None
+        and text_height is None
+        and arrow_len is None
+    ):
+        r_val = float(radius)
+        if r_val < 10.0 and h > 1.05:
+            # Very small section radii (e.g. R6..R9) need compact dual-section scale
+            # so aligned concave text fits cleanly inside the radius without colliding.
+            h = 1.0
+            asz = 0.8
+            gap = 0.35
+            exe = min(exe, 0.8)
+            scaled_for_small_radius = True
+        elif r_val < 20.0 and h > 1.8:
+            # Small-R section radii (e.g. R10..R18 on triple_single_down_up) cannot fit
+            # 3.5 mm side-view text inside the concave radius; adopt standard section scale.
+            h = 1.5
+            asz = 1.0
+            gap = 0.5
+            exe = min(exe, 1.0)
+            scaled_for_small_radius = True
+    if not line_attribs:
+        line_attribs = dict(arrow_attribs) if arrow_attribs else {"layer": text_layer, "color": 256}
+    if not arrow_attribs:
+        arrow_attribs = dict(line_attribs)
+    if not point_layer:
+        point_layer = str(line_attribs.get("layer") or text_layer)
+
+    return {
+        "text_height": h,
+        "arrow_len": asz,
+        "dim_exe": exe,
+        "dim_gap": gap,
+        "scaled_for_small_radius": scaled_for_small_radius,
+        "text_style": text_style,
+        "text_color": text_color,
+        "text_layer": text_layer,
+        "line_attribs": line_attribs,
+        "arrow_attribs": arrow_attribs,
+        "point_layer": point_layer,
+    }
+
+
+def compute_aligned_radial_geometry(
+    *,
+    center: tuple[float, float],
+    radius: float,
+    angle_deg: float,
+    text: str,
+    physical_arc_span: tuple[float, float] | None = None,
+    target_cursor_xy: tuple[float, float] | None = None,
+    s_text_override: float | None = None,
+    text_height: float = 2.5,
+    arrow_len: float = 2.0,
+    dim_exe: float = 2.0,
+    dim_gap: float | None = None,
+    measured_text_width: float | None = None,
+) -> dict[str, Any]:
+    """Compute GB/T 4458.4 + ISO 129-1 aligned concave radial + concentric arc extension geometry.
+
+    Matches ``frontend/src/dimensionEdit.ts::computeAlignedRadialPreview`` 1:1 so
+    interactive drag previews and saved DXF/DWG geometry agree with zero jump.
+    """
+    cx, cy = float(center[0]), float(center[1])
+    r = max(float(radius), 1e-6)
+    h = float(text_height) if text_height > 0.1 else 2.5
+    resolved_arrow_len = min(float(arrow_len), max(0.4, r * 0.45))
+    arrow_half_w = resolved_arrow_len * (0.42 / 2.5)
+    resolved_exe = max(0.0, float(dim_exe))
+    resolved_gap = (
+        max(0.0, float(dim_gap))
+        if dim_gap is not None and isfinite(float(dim_gap))
+        else max(0.55, min(1.5, h * (1.5 / 3.5)))
+    )
+
+    theta_deg = float(angle_deg) % 360.0
+    theta_rad = radians(theta_deg)
+    ux, uy = cos(theta_rad), sin(theta_rad)
+    dp4 = (cx + r * ux, cy + r * uy)
+
+    is_inside_arc = True
+    extension_arc: tuple[float, float] | None = None
+    if physical_arc_span is not None:
+        phys_start, phys_end = float(physical_arc_span[0]) % 360.0, float(physical_arc_span[1]) % 360.0
+        arc_tol_deg = degrees(0.002 / max(r, 1.0))
+        is_inside_arc = is_angle_inside_ccw_arc(theta_deg, phys_start, phys_end, tol_deg=arc_tol_deg)
+        if not is_inside_arc:
+            arc_sweep = (phys_end - phys_start) % 360.0
+            gap_sweep = max(0.0, 360.0 - arc_sweep)
+            cw_from_start = (phys_start - theta_deg) % 360.0
+            ccw_from_end = (theta_deg - phys_end) % 360.0
+            raw_overshoot_deg = degrees(resolved_exe / r)
+            if cw_from_start <= ccw_from_end:
+                overshoot_deg = min(raw_overshoot_deg, 25.0, max(0.0, gap_sweep - cw_from_start - 0.5))
+                extension_arc = ((theta_deg - overshoot_deg) % 360.0, phys_start)
+            else:
+                overshoot_deg = min(raw_overshoot_deg, 25.0, max(0.0, gap_sweep - ccw_from_end - 0.5))
+                extension_arc = (phys_end, (theta_deg + overshoot_deg) % 360.0)
+
+    clean_text = plain_text(text).strip() if text else ""
+    approx_text_width = max(max(len(clean_text), 1) * h * 0.65, h * 2.2)
+    render_text_width = (
+        max(approx_text_width, float(measured_text_width))
+        if measured_text_width is not None and isfinite(measured_text_width) and measured_text_width > 0.0
+        else approx_text_width
+    )
+    text_pad = max(0.6, h * 0.25)
+    tail_pad = max(0.8, h * 0.3)
+
+    s_start = resolved_arrow_len
+    center_margin = min(1.5, r * 0.1)
+    s_max_line = min(r * 0.95, max(s_start + 0.25, r - center_margin))
+    s_text_min = s_start + text_pad + approx_text_width * 0.5
+    s_text_max = s_max_line - approx_text_width * 0.5 - tail_pad
+
+    if target_cursor_xy is not None:
+        dist_p = hypot(float(target_cursor_xy[0]) - cx, float(target_cursor_xy[1]) - cy)
+        s_cursor = r - dist_p
+    elif s_text_override is not None:
+        s_cursor = float(s_text_override)
+    else:
+        s_cursor = s_text_min + max(0.8, h * 0.35)
+
+    if s_text_min <= s_text_max:
+        s_text = max(s_text_min, min(s_text_max, s_cursor))
+        s_end = min(s_max_line, max(s_start + 0.5, s_text + render_text_width * 0.5 + tail_pad))
+    else:
+        s_end = s_max_line
+        s_text = (s_start + s_end) / 2.0
+
+    line_start = (dp4[0] - s_start * ux, dp4[1] - s_start * uy)
+    line_end = (dp4[0] - s_end * ux, dp4[1] - s_end * uy)
+
+    text_rotation_deg = normalize_readable_deg(theta_deg)
+    rot_rad = radians(text_rotation_deg)
+    n_above = (-sin(rot_rad), cos(rot_rad))
+    perp_offset = resolved_gap + 0.5 * h
+    text_on_line = (dp4[0] - s_text * ux, dp4[1] - s_text * uy)
+    text_anchor = (
+        text_on_line[0] + n_above[0] * perp_offset,
+        text_on_line[1] + n_above[1] * perp_offset,
+    )
+
+    half_w = render_text_width * 0.5
+    half_h = h * 0.5
+    abs_cos = abs(cos(rot_rad))
+    abs_sin = abs(sin(rot_rad))
+    bound_hx = half_w * abs_cos + half_h * abs_sin
+    bound_hy = half_w * abs_sin + half_h * abs_cos
+    text_bounds = (
+        text_anchor[0] - bound_hx,
+        text_anchor[1] - bound_hy,
+        text_anchor[0] + bound_hx,
+        text_anchor[1] + bound_hy,
+    )
+
+    return {
+        "center": (cx, cy),
+        "radius": r,
+        "angle_deg": theta_deg,
+        "u_rad": (ux, uy),
+        "dp4": dp4,
+        "is_inside_arc": is_inside_arc,
+        "extension_arc": extension_arc,
+        "line_start": line_start,
+        "line_end": line_end,
+        "arrow_len": resolved_arrow_len,
+        "arrow_half_w": arrow_half_w,
+        "s_text": s_text,
+        "s_end": s_end,
+        "text_on_line": text_on_line,
+        "text_anchor": text_anchor,
+        "text_rotation_deg": text_rotation_deg,
+        "text_height": h,
+        "text_bounds": text_bounds,
+    }
+
+
+def build_aligned_radial_block(
+    doc: Any,
+    dimension: Any,
+    *,
+    center: tuple[float, float],
+    radius: float,
+    angle_deg: float,
+    physical_arc_span: tuple[float, float] | None = None,
+    text_override: str | None = None,
+    target_cursor_xy: tuple[float, float] | None = None,
+    s_text_override: float | None = None,
+    arrow_len: float | None = None,
+    dim_exe: float | None = None,
+    dim_gap: float | None = None,
+    text_height: float | None = None,
+) -> dict[str, Any]:
+    """Build a GB/T 4458.4 + ISO 129-1 aligned concave radial ``*D`` block.
+
+    Sets ``dimtype=164``, ``dimstyle="TH_GBDIM"``, ``dimtih=0``, ``dimtoh=0``,
+    ``dimtad=1``, ``dimupt=1``, ``dimcen=0``, syncs AutoCAD native
+    ``ACAD_DSTYLE_DIMRADIAL_EXTENSION`` XDATA to ``physical_arc_span``, and emits:
+      - optional concentric extension ``ARC(center, radius)`` when ``angle_deg``
+        lies outside ``physical_arc_span``;
+      - ONE shortened concave straight radial ``LINE`` starting at arrow base
+        ``dp4 - dimasz * u_rad`` (bounded strictly short of ``center``, zero dogleg);
+      - ONE outward-pointing ``SOLID`` arrowhead with tip locked at ``dp4``;
+      - aligned ``MTEXT`` (``rot in (-90, +90]``, ``attachment_point=5``) with
+        ``dimension.dxf.text_midpoint`` synced;
+      - 2 ``POINT`` markers at ``defpoint`` and ``defpoint4``.
+    """
+    metrics = _extract_radial_style_metrics(
+        doc,
+        dimension,
+        radius=float(radius),
+        text_height=text_height,
+        arrow_len=arrow_len,
+        dim_exe=dim_exe,
+        dim_gap=dim_gap,
+    )
+
+    label = (
+        str(text_override).strip()
+        if text_override is not None and str(text_override).strip()
+        else str(dimension.dxf.get("text", "") or "").strip()
+    )
+    if not label or "<>" in label:
+        formatted = f"R{float(radius):.2f}"
+        label = label.replace("<>", formatted) if "<>" in label else formatted
+
+    # Measure STIX width so the shortened radial line covers the rendered text cleanly.
+    measured_w: float | None = None
+    try:
+        probe_block_name = dimension.dxf.get("geometry", "") if dimension.dxf.hasattr("geometry") else ""
+        if probe_block_name and probe_block_name in doc.blocks:
+            for ent in doc.blocks[probe_block_name]:
+                if ent.dxftype() == "MTEXT":
+                    probe = ent.copy()
+                    probe.text = label
+                    probe.dxf.char_height = metrics["text_height"]
+                    probe.dxf.rotation = 0.0
+                    if probe.dxf.hasattr("text_direction"):
+                        probe.dxf.discard("text_direction")
+                    ext = annotation_text_extents(probe)
+                    if ext.has_data and float(ext.size.x) > 1e-4:
+                        measured_w = float(ext.size.x)
+                    break
+    except Exception:
+        measured_w = None
+
+    geom = compute_aligned_radial_geometry(
+        center=center,
+        radius=radius,
+        angle_deg=angle_deg,
+        text=label,
+        physical_arc_span=physical_arc_span,
+        target_cursor_xy=target_cursor_xy,
+        s_text_override=s_text_override,
+        text_height=metrics["text_height"],
+        arrow_len=metrics["arrow_len"],
+        dim_exe=metrics["dim_exe"],
+        dim_gap=metrics["dim_gap"],
+        measured_text_width=measured_w,
+    )
+
+    cx, cy = geom["center"]
+    dp4 = geom["dp4"]
+    ux, uy = geom["u_rad"]
+    line_start = geom["line_start"]
+    line_end = geom["line_end"]
+    text_anchor = geom["text_anchor"]
+    text_rot = geom["text_rotation_deg"]
+    z = float(dimension.dxf.defpoint.z) if dimension.dxf.hasattr("defpoint") else 0.0
+
+    # Ensure TH_GBDIM style and required GB/ISO aligned-radial DSTYLE overrides.
+    _ensure_th_gbdim_dimstyle(doc)
+    if doc is not None and TEMPLATE_DIMENSION_STYLE in doc.dimstyles:
+        dimension.dxf.dimstyle = TEMPLATE_DIMENSION_STYLE
+    dimension.dxf.dimtype = 164  # 4 (radius) | 32 (unique block) | 128 (user text pos)
+    dimension.dxf.defpoint = Vec3(cx, cy, z)
+    dimension.dxf.defpoint4 = Vec3(dp4[0], dp4[1], z)
+    dimension.dxf.text = label
+    dimension.dxf.actual_measurement = float(radius)
+    dimension.dxf.text_midpoint = Vec3(text_anchor[0], text_anchor[1], z)
+
+    try:
+        ov = dimension.override()
+        ov["dimtih"] = 0
+        ov["dimtoh"] = 0
+        ov["dimtad"] = 1
+        ov["dimupt"] = 1
+        ov["dimcen"] = 0.0
+        if metrics.get("scaled_for_small_radius"):
+            ov["dimtxt"] = metrics["text_height"]
+            ov["dimasz"] = metrics["arrow_len"]
+            ov["dimgap"] = metrics["dim_gap"]
+            ov["dimexe"] = metrics["dim_exe"]
+        ov.commit()
+    except Exception:
+        pass
+
+    # Always sync native ACAD_DSTYLE_DIMRADIAL_EXTENSION to actual physical arc (drops stale XDATA).
+    sync_radial_extension_xdata(doc, dimension, physical_arc_span)
+
+    bname = dimension.dxf.get("geometry", "") if dimension.dxf.hasattr("geometry") else ""
+    if not bname or bname not in doc.blocks:
+        block = doc.blocks.new_anonymous_block(type_char="D")
+        dimension.dxf.geometry = block.name
+    else:
+        block = doc.blocks[bname]
+
+    for ent in list(block):
+        block.delete_entity(ent)
+
+    line_attribs = dict(metrics["line_attribs"])
+    arrow_attribs = dict(metrics["arrow_attribs"])
+    point_layer = metrics["point_layer"]
+
+    # 1. Optional concentric extension ARC when dp4 is outside physical arc span.
+    ext_arc = geom["extension_arc"]
+    if ext_arc is not None:
+        block.add_arc(
+            (cx, cy, z),
+            float(radius),
+            ext_arc[0],
+            ext_arc[1],
+            dxfattribs=line_attribs,
+        )
+
+    # 2. ONE shortened concave radial LINE starting at arrow base (zero dogleg).
+    block.add_line(
+        (line_start[0], line_start[1], z),
+        (line_end[0], line_end[1], z),
+        dxfattribs=line_attribs,
+    )
+
+    # 3. Outward-pointing SOLID arrowhead with tip locked at dp4, base inward (-u).
+    a_len = geom["arrow_len"]
+    a_hw = geom["arrow_half_w"]
+    base_x = dp4[0] - ux * a_len
+    base_y = dp4[1] - uy * a_len
+    px = uy * a_hw
+    py = -ux * a_hw
+    block.add_solid(
+        [
+            (dp4[0], dp4[1], z),
+            (base_x + px, base_y + py, z),
+            (base_x - px, base_y - py, z),
+            (base_x - px, base_y - py, z),
+        ],
+        dxfattribs=arrow_attribs,
+    )
+
+    # 4. Aligned MTEXT in (-90, +90], attachment_point=5.
+    mtext_attribs: dict[str, Any] = {
+        "layer": metrics["text_layer"],
+        "color": metrics["text_color"],
+        "char_height": metrics["text_height"],
+        "attachment_point": 5,
+        "rotation": text_rot,
+        "insert": (text_anchor[0], text_anchor[1], z),
+    }
+    if metrics["text_style"] and doc is not None and metrics["text_style"] in doc.styles:
+        mtext_attribs["style"] = metrics["text_style"]
+    block.add_mtext(label, dxfattribs=mtext_attribs)
+
+    # 5. Two POINT markers at defpoint (center) and defpoint4 (dp4).
+    block.add_point((cx, cy, z), dxfattribs={"layer": point_layer})
+    block.add_point((dp4[0], dp4[1], z), dxfattribs={"layer": point_layer})
+
+    return geom
+
+
+def _collect_nearby_dimension_boxes(
+    doc: Any,
+    modelspace: Any,
+    ref_x: float,
+    ref_y: float,
+    *,
+    radius_limit: float = 120.0,
+    exclude_dimension: Any | None = None,
+) -> list[tuple[float, float, float, float]]:
+    boxes: list[tuple[float, float, float, float]] = []
+    for dim in modelspace.query("DIMENSION"):
+        if exclude_dimension is not None and dim is exclude_dimension:
+            continue
+        bname = dim.dxf.get("geometry", "") if dim.dxf.hasattr("geometry") else ""
+        if not bname or bname not in doc.blocks:
+            continue
+        dim_boxes = []
+        for ent in doc.blocks[bname]:
+            if ent.dxftype() not in {"MTEXT", "TEXT"}:
+                continue
+            txt = str(ent.text or "") if ent.dxftype() == "MTEXT" else str(ent.dxf.text or "")
+            if not txt.strip():
+                continue
+            ext = annotation_text_extents(ent)
+            if ext.has_data:
+                dim_boxes.append(
+                    (
+                        float(ext.extmin.x),
+                        float(ext.extmin.y),
+                        float(ext.extmax.x),
+                        float(ext.extmax.y),
+                    )
+                )
+        if not dim_boxes:
+            continue
+        box = (
+            min(b[0] for b in dim_boxes),
+            min(b[1] for b in dim_boxes),
+            max(b[2] for b in dim_boxes),
+            max(b[3] for b in dim_boxes),
+        )
+        bx = (box[0] + box[2]) * 0.5
+        by = (box[1] + box[3]) * 0.5
+        if hypot(bx - ref_x, by - ref_y) <= radius_limit:
+            boxes.append(box)
+    return boxes
+
+
+def _boxes_overlap(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+    margin: float,
+) -> bool:
+    return (
+        first[0] < second[2] + margin
+        and second[0] < first[2] + margin
+        and first[1] < second[3] + margin
+        and second[1] < first[3] + margin
+    )
+
+
+def select_r_form_aligned_radial_placement(
+    doc: Any,
+    modelspace: Any,
+    geometry: SlotDimensionGeometry,
+    *,
+    center: tuple[float, float],
+    radius: float,
+    is_lower: bool,
+    label: str,
+    dimension: Any | None = None,
+    prefer_side: str = "right",
+    keep_side_of_center: bool = False,
+    exclude_dimension: Any | None = None,
+) -> tuple[float, tuple[float, float] | None]:
+    """Choose a clean, non-overlapping GB/ISO aligned-radial angle for ``R_form``.
+
+    Automatically curves a concentric extension ``ARC`` into clean blank guide
+    rail space when the physical arc is narrow/crowded (Image 2), or lands
+    directly on a wide physical arc when clear.  Always keeps ``dp4`` safely
+    inside ``_dimension_attaches_in`` section view bounds.
+    """
+    del is_lower
+    cx, cy = float(center[0]), float(center[1])
+    r = float(radius)
+    metrics = _extract_radial_style_metrics(doc, dimension, radius=r)
+    arcs = find_matching_physical_arcs(
+        modelspace,
+        (cx, cy),
+        r,
+        allowed_layers={"PARAM_SLOT"},
+    )
+    center_below = cy < (geometry.base_y + geometry.top_y) * 0.5
+    base_angle = 90.0 if center_below else 270.0
+
+    # View attachment bounds (stay well inside drawing_scene._dimension_attaches_in:
+    # outer_left - 17 .. outer_right + 17, outer_bottom - 15 .. outer_top + 17).
+    attach_left = geometry.outer_left - 11.0
+    attach_right = geometry.outer_right + 11.0
+    attach_bottom = geometry.outer_bottom - 9.0
+    attach_top = geometry.outer_top + 11.0
+
+    rail_left = geometry.outer_left + 1.0
+    rail_right = geometry.outer_right - 1.0
+    rail_bottom = geometry.outer_bottom + 1.0
+    rail_top = geometry.outer_top - 1.0
+
+    slot_box = (
+        geometry.left_x - geometry.relief_radius - 0.3,
+        geometry.base_y - geometry.relief_radius - 0.3,
+        geometry.right_x + geometry.relief_radius + 0.3,
+        geometry.outer_top + 0.3,
+    )
+
+    obstacles = _collect_nearby_dimension_boxes(
+        doc,
+        modelspace,
+        geometry.center_x,
+        (geometry.outer_bottom + geometry.outer_top) * 0.5,
+        radius_limit=100.0,
+        exclude_dimension=exclude_dimension,
+    )
+
+    # Generate candidate angles:
+    # 1) Inside wide physical arc(s) (if sweep >= 18 deg and off vertical axis)
+    # 2) Concentric extension angles fanning cleanly into blank rail body on preferred side, then opposite side.
+    candidates: list[tuple[float, float]] = []  # (angle_deg, preference_bonus)
+    seen_angles: set[int] = set()
+
+    def _add_candidate(ang: float, bonus: float) -> None:
+        a = float(ang) % 360.0
+        bucket = int(round(a * 4.0))
+        if bucket in seen_angles:
+            return
+        px = cx + r * cos(radians(a))
+        py = cy + r * sin(radians(a))
+        if not (attach_left <= px <= attach_right and attach_bottom <= py <= attach_top):
+            return
+        seen_angles.add(bucket)
+        candidates.append((a, bonus))
+
+    side_order = (1.0, -1.0) if prefer_side == "right" else (-1.0, 1.0)
+
+    # Candidate group A: inside wide physical arc (only when physical arc sweep >= 18 deg).
+    for arc in arcs:
+        start_a = float(arc.dxf.start_angle) % 360.0
+        sweep = (float(arc.dxf.end_angle) - start_a) % 360.0
+        if sweep >= 18.0:
+            for frac in (0.28, 0.72, 0.36, 0.64, 0.20, 0.80):
+                cand_a = (start_a + sweep * frac) % 360.0
+                if abs(((cand_a - base_angle + 180.0) % 360.0) - 180.0) < 5.0:
+                    continue
+                side_sign = 1.0 if cos(radians(cand_a)) >= 0.0 else -1.0
+                side_bonus = 0.0 if side_sign == side_order[0] else 2.0
+                _add_candidate(cand_a, -1.5 + side_bonus)
+
+    # Candidate group B: concentric extension angles chosen by clean horizontal offsets
+    # inside the guide rail body (and slightly outside as fallback for wide slots / large R).
+    half_rail = (geometry.outer_right - geometry.outer_left) * 0.5
+    dx_targets = [
+        11.2, 9.8, 12.6, 8.4, 14.0, 7.0, 15.2, 5.6,
+        half_rail - 1.5, half_rail + 2.0, half_rail + 5.0, half_rail + 8.0,
+    ]
+    for side_idx, sign in enumerate(side_order):
+        side_penalty = 0.0 if side_idx == 0 else 8.0
+        for step_idx, dx_mag in enumerate(dx_targets):
+            if dx_mag <= 0.5 or dx_mag >= r * 0.96:
+                continue
+            delta_deg = degrees(asin(dx_mag / r))
+            if center_below:
+                # Right of 90 deg is smaller angle (90 - delta); left is larger (90 + delta).
+                cand_a = (90.0 - sign * delta_deg) % 360.0
+            else:
+                # Right of 270 deg is larger angle (270 + delta); left is smaller (270 - delta).
+                cand_a = (270.0 + sign * delta_deg) % 360.0
+            _add_candidate(cand_a, side_penalty + step_idx * 0.35)
+
+        # Angular sweep fallback covering full circle for small R (e.g. R6..R18 same_r_tile).
+        for step_idx, delta_deg in enumerate(
+            (16.0, 22.0, 28.0, 34.0, 40.0, 48.0, 56.0, 62.0, 68.0, 74.0, 82.0, 90.0, 95.0, 110.0, 125.0, 140.0, 155.0, 168.0, 10.0)
+        ):
+            if center_below:
+                cand_a = (90.0 - sign * delta_deg) % 360.0
+            else:
+                cand_a = (270.0 + sign * delta_deg) % 360.0
+            extra_pen = 20.0 if delta_deg > 85.0 else 0.0
+            _add_candidate(cand_a, side_penalty + 4.0 + extra_pen + step_idx * 0.4)
+
+    if not candidates:
+        # Ultimate fallback: midpoint of first physical arc or base_angle +/- 12 deg.
+        if arcs:
+            arc = arcs[0]
+            start_a = float(arc.dxf.start_angle) % 360.0
+            sweep = (float(arc.dxf.end_angle) - start_a) % 360.0
+            return (start_a + sweep * 0.5) % 360.0, (start_a, float(arc.dxf.end_angle) % 360.0)
+        return (base_angle - 12.0) % 360.0, None
+
+    best_score = float("inf")
+    best_angle = candidates[0][0]
+    best_span: tuple[float, float] | None = None
+    margin = 1.6
+
+    for cand_a, base_bonus in candidates:
+        matched_arc = select_nearest_physical_arc(arcs, cand_a)
+        span = (
+            (float(matched_arc.dxf.start_angle) % 360.0, float(matched_arc.dxf.end_angle) % 360.0)
+            if matched_arc is not None
+            else None
+        )
+        geom = compute_aligned_radial_geometry(
+            center=(cx, cy),
+            radius=r,
+            angle_deg=cand_a,
+            text=label,
+            physical_arc_span=span,
+            text_height=metrics["text_height"],
+            arrow_len=metrics["arrow_len"],
+            dim_exe=metrics["dim_exe"],
+            dim_gap=metrics["dim_gap"],
+            measured_text_width=len(label) * metrics["text_height"] * 0.74,
+        )
+        dp4 = geom["dp4"]
+        tb = geom["text_bounds"]
+        line_end = geom["line_end"]
+
+        score = base_bonus
+        # Hard penalty for colliding with any other dimension's text box.
+        dim_overlap_count = sum(1 for obs in obstacles if _boxes_overlap(tb, obs, margin))
+        if dim_overlap_count:
+            score += 10000.0 * dim_overlap_count
+        # Soft penalty for tight clearance (< 2.5 mm) to another dimension.
+        tight_count = sum(
+            1
+            for obs in obstacles
+            if not _boxes_overlap(tb, obs, margin) and _boxes_overlap(tb, obs, 2.6)
+        )
+        score += 12.0 * tight_count
+
+        # For dual R_form (same_r_tile), keep each label on its own side of center_x
+        # so the first placed R_form does not encroach on the second R_form's half.
+        if keep_side_of_center:
+            if prefer_side == "left":
+                if dp4[0] > geometry.center_x:
+                    score += 1000.0
+                if tb[2] > geometry.center_x:
+                    score += 600.0 + (tb[2] - geometry.center_x) * 100.0
+                elif tb[2] > geometry.center_x - 0.9:
+                    score += (tb[2] - (geometry.center_x - 0.9)) * 80.0
+            elif prefer_side == "right":
+                if dp4[0] < geometry.center_x:
+                    score += 1000.0
+                if tb[0] < geometry.center_x:
+                    score += 600.0 + (geometry.center_x - tb[0]) * 100.0
+                elif tb[0] < geometry.center_x + 0.9:
+                    score += ((geometry.center_x + 0.9) - tb[0]) * 80.0
+
+        # Prefer dp4 cleanly inside the guide rail body (matching Image 2).
+        if not (rail_left <= dp4[0] <= rail_right and rail_bottom <= dp4[1] <= rail_top):
+            score += 45.0
+        # Prefer text and radial line staying cleanly inside the blank rail body
+        # and clear of the cavity slot & outer frame walls.
+        if _boxes_overlap(tb, slot_box, 0.4):
+            score += 25.0
+        if tb[0] < geometry.outer_left + 0.3 or tb[2] > geometry.outer_right - 0.3:
+            score += 18.0
+        if tb[1] < geometry.outer_bottom + 0.3 or tb[3] > geometry.outer_top - 0.3:
+            score += 18.0
+        if not (geometry.outer_left <= line_end[0] <= geometry.outer_right and geometry.outer_bottom <= line_end[1] <= geometry.outer_top):
+            score += 10.0
+
+        # Avoid excessively long extension arcs (> 55 deg) when shorter clean arcs exist.
+        if matched_arc is not None:
+            ang_dist = _angular_distance_to_arc_deg(cand_a, span[0], span[1])
+            if ang_dist > 45.0:
+                score += (ang_dist - 45.0) * 0.5
+
+        if score < best_score:
+            best_score = score
+            best_angle = cand_a
+            best_span = span
+
+    return best_angle, best_span
+
+
+def select_wheel_radius_aligned_angle(
+    doc: Any,
+    modelspace: Any,
+    arc: Any,
+    *,
+    radius: float,
+    label: str,
+    dimension: Any | None = None,
+    prefer_right: bool = True,
+    exclude_dimension: Any | None = None,
+) -> float:
+    """Select an off-vertical point on the physical wheel ``ARC`` for GB/ISO ``R80`` (Image 3)."""
+    start_a = float(arc.dxf.start_angle) % 360.0
+    end_a = float(arc.dxf.end_angle) % 360.0
+    sweep = (end_a - start_a) % 360.0
+    cx, cy = float(arc.dxf.center.x), float(arc.dxf.center.y)
+    span = (start_a, end_a)
+    metrics = _extract_radial_style_metrics(doc, dimension)
+
+    mid_a = (start_a + sweep * 0.5) % 360.0
+    ref_x = cx + radius * cos(radians(mid_a))
+    ref_y = cy + radius * sin(radians(mid_a))
+    obstacles = _collect_nearby_dimension_boxes(
+        doc,
+        modelspace,
+        ref_x,
+        ref_y,
+        radius_limit=140.0,
+        exclude_dimension=exclude_dimension,
+    )
+
+    # Order fractions so prefer_right tests the side with dp4.x > cx first.
+    is_upper_wheel = sin(radians(mid_a)) < 0.0  # arc near 270 deg (upper wheel)
+    if is_upper_wheel:
+        # For ~237..303 deg: higher fraction = right (dp4.x > cx), lower fraction = left.
+        fracs = (
+            (0.74, 0.26, 0.68, 0.32, 0.80, 0.20, 0.62, 0.38, 0.85, 0.15)
+            if prefer_right
+            else (0.26, 0.74, 0.32, 0.68, 0.20, 0.80, 0.38, 0.62, 0.15, 0.85)
+        )
+    else:
+        # For ~57..123 deg (lower wheel): lower fraction = right (dp4.x > cx), higher = left.
+        fracs = (
+            (0.26, 0.74, 0.32, 0.68, 0.20, 0.80, 0.38, 0.62, 0.15, 0.85)
+            if prefer_right
+            else (0.74, 0.26, 0.68, 0.32, 0.80, 0.20, 0.62, 0.38, 0.85, 0.15)
+        )
+
+    best_score = float("inf")
+    best_angle = (start_a + sweep * fracs[0]) % 360.0
+    margin = 1.6
+    for idx, frac in enumerate(fracs):
+        cand_a = (start_a + sweep * frac) % 360.0
+        geom = compute_aligned_radial_geometry(
+            center=(cx, cy),
+            radius=radius,
+            angle_deg=cand_a,
+            text=label,
+            physical_arc_span=span,
+            text_height=metrics["text_height"],
+            arrow_len=metrics["arrow_len"],
+            dim_exe=metrics["dim_exe"],
+            dim_gap=metrics["dim_gap"],
+            measured_text_width=len(label) * metrics["text_height"] * 0.74,
+        )
+        tb = geom["text_bounds"]
+        overlap_count = sum(1 for obs in obstacles if _boxes_overlap(tb, obs, margin))
+        tight_count = sum(
+            1
+            for obs in obstacles
+            if not _boxes_overlap(tb, obs, margin) and _boxes_overlap(tb, obs, 2.5)
+        )
+        score = overlap_count * 10000.0 + tight_count * 10.0 + idx * 0.5
+        if score < best_score:
+            best_score = score
+            best_angle = cand_a
+    return best_angle

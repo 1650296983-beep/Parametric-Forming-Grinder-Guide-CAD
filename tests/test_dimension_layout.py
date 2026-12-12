@@ -274,12 +274,19 @@ def test_cross_machine_radial_and_process_dimensions_clear_geometry(tmp_path):
     path_uu = tmp_path / "uu_same_r.dxf"
     write_dxf(profile_uu, path_uu, output_mode="release", machine_id="double_head_up_up")
     doc_uu = ezdxf.readfile(path_uu)
-    outer_top = _extract_template_anchor(doc_uu.modelspace(), profile_uu).top
+    # double_head_up_up same_r_tile: both R_form dimensions use GB/ISO aligned concave radial
+    # with concentric extension arcs and zero text overlaps.
     r_dims_uu = [
         d for d in doc_uu.modelspace().query("DIMENSION")
         if d.dxf.layer == "DIMENSION" and (d.dxf.text or "").startswith("R23.57")
     ]
-    assert any(float(d.dxf.text_midpoint.y) > outer_top for d in r_dims_uu)
+    assert len(r_dims_uu) == 2
+    assert find_dimension_text_overlaps(doc_uu) == []
+    assert all(int(d.dxf.dimtype) == 164 for d in r_dims_uu)
+    assert all(
+        any(e.dxftype() == "ARC" for e in doc_uu.blocks[d.dxf.geometry])
+        for d in r_dims_uu
+    )
 
     # triple_single_down_up block_to_tile: R_form right, 4-phi1.00 left, notch opening & local cut-in outside
     machine_du = load_machine_config("triple_single_down_up")

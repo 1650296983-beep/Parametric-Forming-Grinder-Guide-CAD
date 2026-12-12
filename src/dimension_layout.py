@@ -8,7 +8,24 @@ from ezdxf.math import Vec3
 from ezdxf.tools.text import plain_text
 
 from .annotation_metrics import annotation_text_extents
-from .dimension_roles import SECTION_CENTER_OPENING, get_dimension_role
+from .dimension_roles import (
+    SECTION_CENTER_OPENING,
+    SECTION_R_FORM,
+    SECTION_RELIEF_DIAMETER,
+    SECTION_RELIEF_RADIUS,
+    WHEEL_RADIUS,
+    get_dimension_role,
+)
+from .dimension_writer import (
+    build_aligned_radial_block,
+    find_matching_physical_arcs,
+    read_radial_extension_xdata,
+    select_nearest_physical_arc,
+)
+
+CAD_DIM_BASE_TEXT_APPID = "CAD_DIM_BASE_TEXT"
+_ALIGNED_RADIAL_ROLES = frozenset({SECTION_R_FORM.lower(), WHEEL_RADIUS.lower(), "wheel_r80"})
+_DOGLEGGED_RADIAL_ROLES = frozenset({SECTION_RELIEF_DIAMETER.lower(), SECTION_RELIEF_RADIUS.lower(), "relief"})
 
 
 # A little air between neighbouring annotations; drawings are read at plot
@@ -83,6 +100,82 @@ def _text_bounds(doc: Any, dimension: Any) -> tuple[float, float, float, float] 
         max(box[2] for box in boxes),
         max(box[3] for box in boxes),
     )
+
+
+def is_aligned_radial_dimension(dimension: Any) -> bool:
+    """Return True when a DIMENSION uses GB/ISO aligned concave radial + arc-extension style."""
+    dimtype = int(dimension.dxf.get("dimtype", 0)) & 15
+    if dimtype != 4:
+        return False
+    role = (get_dimension_role(dimension) or "").strip().lower()
+    if role in _ALIGNED_RADIAL_ROLES:
+        return True
+    if role in _DOGLEGGED_RADIAL_ROLES:
+        return False
+    raw_text = str(dimension.dxf.get("text", "") or "").strip()
+    if raw_text.startswith(("2-", "4-")) or any(
+        sym in raw_text for sym in ("∅", "Ø", "Φ", "φ", "%%c", "%%C")
+    ):
+        return False
+    try:
+        meas = float(dimension.get_measurement())
+    except Exception:
+        try:
+            meas = float(dimension.dxf.get("actual_measurement", 0.0) or 0.0)
+        except Exception:
+            meas = 0.0
+    return isfinite(meas) and meas > 5.0
+
+
+def radial_dimension_style(dimension: Any) -> str:
+    """Return ``'aligned_arc_extension'`` for large-R radii and ``'dogleg'`` for reliefs/diameters."""
+    return "aligned_arc_extension" if is_aligned_radial_dimension(dimension) else "dogleg"
+
+
+def set_dimension_base_text_cad(
+    doc: Any,
+    dimension: Any,
+    pos_xy: tuple[float, float],
+) -> None:
+    """Persist the un-offset baseline text midpoint (CAD Y-up) in XDATA to prevent 2nd-drag jump."""
+    bx, by = float(pos_xy[0]), float(pos_xy[1])
+    if not (isfinite(bx) and isfinite(by)):
+        return
+    if doc is not None and CAD_DIM_BASE_TEXT_APPID not in doc.appids:
+        doc.appids.add(CAD_DIM_BASE_TEXT_APPID)
+    dimension.set_xdata(
+        CAD_DIM_BASE_TEXT_APPID,
+        [(1040, bx), (1040, by)],
+    )
+
+
+def get_dimension_base_text_cad(dimension: Any) -> tuple[float, float] | None:
+    """Read the un-offset baseline text midpoint (CAD Y-up) from XDATA when present."""
+    try:
+        tags = list(dimension.get_xdata(CAD_DIM_BASE_TEXT_APPID))
+    except Exception:
+        return None
+    coords = [float(tag.value) for tag in tags if tag.code == 1040]
+    if len(coords) >= 2 and isfinite(coords[0]) and isfinite(coords[1]):
+        return (coords[0], coords[1])
+    return None
+
+
+def dimension_text_center_cad(
+    doc: Any,
+    dimension: Any,
+) -> tuple[float, float] | None:
+    """Return the dimension's rendered text center in CAD Y-up coordinates."""
+    bounds = _text_bounds(doc, dimension)
+    if bounds is not None:
+        cx = (bounds[0] + bounds[2]) / 2.0
+        cy = (bounds[1] + bounds[3]) / 2.0
+        if isfinite(cx) and isfinite(cy):
+            return (cx, cy)
+    primary = _primary_text_position(doc, dimension)
+    if primary is not None and isfinite(primary[0]) and isfinite(primary[1]):
+        return (primary[0], primary[1])
+    return None
 
 
 def dimension_text_bounds_cad(
@@ -216,6 +309,17 @@ def _dimension_key_components(
                 round(pts[0][1], 3),
                 round(pts[1][0], 3),
                 round(pts[1][1], 3),
+            )
+        elif is_aligned_radial_dimension(dimension):
+            # Stable across radial angle drags: key strictly on circle center + radius
+            # (never defpoint4, which moves along the concentric circle when dragged).
+            anchor_x = pt1[0]
+            anchor_y = pt1[1]
+            tie = (
+                round(pt1[0], 3),
+                round(pt1[1], 3),
+                round(measurement, 3),
+                0.0,
             )
         else:
             anchor_x = (pt1[0] + pt4[0]) / 2.0
@@ -1553,17 +1657,160 @@ def rebuild_radial_dogleg_block(
     return True
 
 
+def _infer_aligned_radial_view_envelope(
+    doc: Any,
+    dimension: Any,
+    *,
+    center: tuple[float, float],
+    radius: float,
+    physical_arcs: list[Any],
+) -> tuple[float, float, float, float] | None:
+    """Infer safe CAD bounds for ``dp4`` so ``drawing_scene._dimension_attaches_in`` stays valid."""
+    role = (get_dimension_role(dimension) or "").strip().lower()
+    layer = str(dimension.dxf.get("layer", "") or "").upper()
+    is_wheel = role in {WHEEL_RADIUS.lower(), "wheel_r80"} or layer == "SIDE_DIMENSION" or (
+        bool(physical_arcs) and all(a.dxf.layer == "SIDE_TEMPLATE" for a in physical_arcs)
+    )
+    cx, cy = center
+    msp = doc.modelspace()
+
+    if is_wheel:
+        if not physical_arcs:
+            return None
+        arc = physical_arcs[0]
+        p_start = (float(arc.start_point.x), float(arc.start_point.y))
+        p_end = (float(arc.end_point.x), float(arc.end_point.y))
+        edge_y = (p_start[1] + p_end[1]) * 0.5
+        is_upper_wheel = cy > edge_y
+        # Locate nearby SIDE_TEMPLATE rail extents for the same side view band.
+        xs: list[float] = [p_start[0], p_end[0]]
+        ys: list[float] = [p_start[1], p_end[1]]
+        for line in msp.query('LINE[layer=="SIDE_TEMPLATE"]'):
+            sy = float(line.dxf.start.y)
+            ey = float(line.dxf.end.y)
+            if abs((sy + ey) * 0.5 - edge_y) <= 35.0:
+                xs.extend((float(line.dxf.start.x), float(line.dxf.end.x)))
+                ys.extend((sy, ey))
+        left_x = min(xs) - 3.5
+        right_x = max(xs) + 3.5
+        if is_upper_wheel:
+            top_y = max(ys) + 3.5
+            bottom_y = min(ys) - 3.5
+        else:
+            bottom_y = min(ys) - 3.5
+            top_y = max(ys) + 3.5
+        return (left_x, right_x, bottom_y, top_y)
+
+    # Section view (R_form): anchor strictly to the local PARAM_SLOT cluster
+    # so nearby drawing borders / title-block FIXED_TEMPLATE lines can never
+    # widen the envelope past drawing_scene._dimension_attaches_in bounds.
+    ref_x = cx
+    ref_y = float(dimension.dxf.defpoint4.y) if dimension.dxf.hasattr("defpoint4") else cy
+    if physical_arcs:
+        ref_x = (float(physical_arcs[0].start_point.x) + float(physical_arcs[0].end_point.x)) * 0.5
+        ref_y = (float(physical_arcs[0].start_point.y) + float(physical_arcs[0].end_point.y)) * 0.5
+    slot_xs: list[float] = []
+    slot_ys: list[float] = []
+    for entity in msp.query('*[layer=="PARAM_SLOT"]'):
+        kind = entity.dxftype()
+        if kind == "LINE":
+            sx, sy = float(entity.dxf.start.x), float(entity.dxf.start.y)
+            ex, ey = float(entity.dxf.end.x), float(entity.dxf.end.y)
+            if abs((sx + ex) * 0.5 - ref_x) <= 30.0 and abs((sy + ey) * 0.5 - ref_y) <= 30.0:
+                slot_xs.extend((sx, ex))
+                slot_ys.extend((sy, ey))
+        elif kind == "ARC":
+            sx, sy = float(entity.start_point.x), float(entity.start_point.y)
+            ex, ey = float(entity.end_point.x), float(entity.end_point.y)
+            if abs((sx + ex) * 0.5 - ref_x) <= 30.0 and abs((sy + ey) * 0.5 - ref_y) <= 30.0:
+                slot_xs.extend((sx, ex))
+                slot_ys.extend((sy, ey))
+    if slot_xs and slot_ys:
+        slot_cx = (min(slot_xs) + max(slot_xs)) * 0.5
+        slot_top = max(slot_ys)
+        slot_bottom = min(min(slot_ys), slot_top - 22.0)
+        # Smallest machine section_outer_width is 33 mm (half = 16.5 mm);
+        # drawing_scene accepts [center_x ± (outer_w/2 + 17), bottom - 15 .. top + 17].
+        return (
+            slot_cx - 27.5,
+            slot_cx + 27.5,
+            slot_bottom - 9.0,
+            slot_top + 11.0,
+        )
+    return (ref_x - 27.5, ref_x + 27.5, ref_y - 24.0, ref_y + 18.0)
+
+
+def _clamp_aligned_radial_angle_to_envelope(
+    angle_deg: float,
+    *,
+    center: tuple[float, float],
+    radius: float,
+    envelope: tuple[float, float, float, float] | None,
+    physical_arcs: list[Any],
+) -> float:
+    ang = float(angle_deg) % 360.0
+    if envelope is None:
+        return ang
+    left, right, bottom, top = envelope
+    cx, cy = center
+
+    def _inside(a_deg: float) -> bool:
+        a_rad = radians(a_deg)
+        px = cx + radius * cos(a_rad)
+        py = cy + radius * sin(a_rad)
+        return left <= px <= right and bottom <= py <= top
+
+    if _inside(ang):
+        return ang
+
+    # Find anchor angle on the physical arc (known to sit inside the view envelope)
+    # and binary-search along the shorter angular path for the boundary angle.
+    anchor_deg: float | None = None
+    if physical_arcs:
+        arc = select_nearest_physical_arc(physical_arcs, ang)
+        if arc is not None:
+            s = float(arc.dxf.start_angle) % 360.0
+            sw = (float(arc.dxf.end_angle) - s) % 360.0
+            cand = (s + sw * 0.5) % 360.0
+            if _inside(cand):
+                anchor_deg = cand
+    if anchor_deg is None:
+        # Fallback: sample circle every 1 deg and return closest inside angle.
+        inside_angles = [float(i) for i in range(360) if _inside(float(i))]
+        if not inside_angles:
+            return ang
+        return min(
+            inside_angles,
+            key=lambda a: min(abs((a - ang) % 360.0), 360.0 - abs((a - ang) % 360.0)),
+        )
+
+    signed_diff = ((ang - anchor_deg + 180.0) % 360.0) - 180.0
+    lo, hi = 0.0, 1.0
+    for _ in range(24):
+        mid = (lo + hi) * 0.5
+        if _inside((anchor_deg + signed_diff * mid) % 360.0):
+            lo = mid
+        else:
+            hi = mid
+    return (anchor_deg + signed_diff * lo) % 360.0
+
+
 def _translate_radial_dimension_text(
     doc: Any,
     dimension: Any,
     delta_y: float,
     *,
     delta_x: float = 0.0,
+    record_base_text: bool = False,
 ) -> bool:
-    """Rebuild radial/diameter *D block with standard GB/T 4458.4 dogleg geometry.
+    """Relocate a radial/diameter ``*D`` block cleanly according to its GB/ISO style.
 
-    Keeps defpoint and defpoint4 100% locked while reconstructing arrowheads,
-    leader, elbow, horizontal landing shelf, and horizontal text cleanly.
+    - ``aligned_arc_extension`` (``R_form``, ``wheel_radius``): projects target point
+      onto the concentric circle (clamped inside view envelope) and rebuilds via
+      ``build_aligned_radial_block``, preserving aligned concave text + dynamic
+      concentric extension ``ARC`` with zero dogleg.
+    - ``dogleg`` (``4-Ø1.00``, ``2-R0.50``, ``4-R0.50``, small radii): keeps
+      ``defpoint``/``defpoint4`` locked and rebuilds via ``rebuild_radial_dogleg_block``.
     """
     if not (dimension.dxf.hasattr("defpoint") and dimension.dxf.hasattr("defpoint4")):
         return False
@@ -1578,20 +1825,83 @@ def _translate_radial_dimension_text(
         if not name or name not in doc.blocks:
             return False
 
-    orig_bounds = _text_bounds(doc, dimension)
-    if orig_bounds is not None:
-        orig_tx = (orig_bounds[0] + orig_bounds[2]) / 2.0
-        orig_ty = (orig_bounds[1] + orig_bounds[3]) / 2.0
-    else:
-        primary_pos = _primary_text_position(doc, dimension)
-        if primary_pos is None:
+    base_xy = get_dimension_base_text_cad(dimension) if record_base_text else None
+    if base_xy is None:
+        base_xy = dimension_text_center_cad(doc, dimension)
+        if base_xy is None:
             return False
-        orig_tx, orig_ty = primary_pos[0], primary_pos[1]
+        if record_base_text:
+            set_dimension_base_text_cad(doc, dimension, base_xy)
+
+    target_xy = (base_xy[0] + delta_x, base_xy[1] + delta_y)
+
+    if is_aligned_radial_dimension(dimension):
+        p_def = dimension.dxf.defpoint
+        p_def4 = dimension.dxf.defpoint4
+        cx, cy = float(p_def.x), float(p_def.y)
+        radius = hypot(float(p_def4.x) - cx, float(p_def4.y) - cy)
+        if radius <= 1e-6:
+            return False
+
+        vx = target_xy[0] - cx
+        vy = target_xy[1] - cy
+        if hypot(vx, vy) > 1e-6:
+            raw_theta = degrees(atan2(vy, vx)) % 360.0
+        else:
+            raw_theta = degrees(atan2(float(p_def4.y) - cy, float(p_def4.x) - cx)) % 360.0
+
+        role = (get_dimension_role(dimension) or "").strip().lower()
+        if role == SECTION_R_FORM.lower():
+            allowed_layers: set[str] | None = {"PARAM_SLOT"}
+        elif role in {WHEEL_RADIUS.lower(), "wheel_r80"} or str(dimension.dxf.get("layer", "")).upper() == "SIDE_DIMENSION":
+            allowed_layers = {"SIDE_TEMPLATE"}
+        else:
+            allowed_layers = {"PARAM_SLOT", "SIDE_TEMPLATE"}
+
+        physical_arcs = find_matching_physical_arcs(
+            doc.modelspace(),
+            (cx, cy),
+            radius,
+            allowed_layers=allowed_layers,
+        )
+        envelope = _infer_aligned_radial_view_envelope(
+            doc,
+            dimension,
+            center=(cx, cy),
+            radius=radius,
+            physical_arcs=physical_arcs,
+        )
+        clamped_theta = _clamp_aligned_radial_angle_to_envelope(
+            raw_theta,
+            center=(cx, cy),
+            radius=radius,
+            envelope=envelope,
+            physical_arcs=physical_arcs,
+        )
+        matched_arc = select_nearest_physical_arc(physical_arcs, clamped_theta)
+        if matched_arc is not None:
+            arc_span: tuple[float, float] | None = (
+                float(matched_arc.dxf.start_angle) % 360.0,
+                float(matched_arc.dxf.end_angle) % 360.0,
+            )
+        else:
+            arc_span = read_radial_extension_xdata(dimension)
+
+        build_aligned_radial_block(
+            doc,
+            dimension,
+            center=(cx, cy),
+            radius=radius,
+            angle_deg=clamped_theta,
+            physical_arc_span=arc_span,
+            target_cursor_xy=target_xy,
+        )
+        return True
 
     return rebuild_radial_dogleg_block(
         doc,
         dimension,
-        target_text_xy=(orig_tx + delta_x, orig_ty + delta_y),
+        target_text_xy=target_xy,
     )
 
 
@@ -1652,7 +1962,13 @@ def apply_custom_dimension_offsets(
         if axis in {"x", "y"}:
             ok = _apply_linear_custom_offset(doc, dimension, dx, dy, axis)
         elif axis == "radial":
-            ok = _translate_radial_dimension_text(doc, dimension, dy, delta_x=dx)
+            ok = _translate_radial_dimension_text(
+                doc,
+                dimension,
+                dy,
+                delta_x=dx,
+                record_base_text=True,
+            )
         else:
             ok = False
         if not ok:

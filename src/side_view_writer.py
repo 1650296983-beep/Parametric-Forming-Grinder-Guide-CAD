@@ -15,8 +15,10 @@ from .dimension_writer import (
     TEXT_HEIGHT,
     add_linear_dimension_with_text,
     apply_linear_outside_extension,
+    build_aligned_radial_block,
     copy_template_dimension_without_associations,
     render_linear_dimension,
+    select_wheel_radius_aligned_angle,
     sync_aligned_radius_block,
 )
 from .dimension_roles import (
@@ -89,6 +91,7 @@ def add_side_view_to_dxf(
             )
         else:
             _add_triple_single_down_up_process_dimensions(modelspace, geometry)
+    _bind_r80_dimensions_to_formal_arcs(doc, modelspace, geometry)
     return geometry
 
 
@@ -327,14 +330,14 @@ def _copy_side_template_entities(
                     tail_padding=float(custom_layout.get("tail_padding", 1.5)),
                 )
             _sync_dimension_block_text(copied)
-    _bind_r80_dimensions_to_formal_arcs(modelspace, geometry)
 
 
 def _bind_r80_dimensions_to_formal_arcs(
+    doc,
     modelspace,
     geometry: SideViewGeometry,
 ) -> None:
-    radius = geometry.template.wheel_radius
+    radius = float(geometry.template.wheel_radius)
     arcs = [
         entity
         for entity in modelspace.query("ARC")
@@ -365,53 +368,30 @@ def _bind_r80_dimensions_to_formal_arcs(
             ),
         )
         start_angle = float(arc.dxf.start_angle) % 360.0
-        sweep = (float(arc.dxf.end_angle) - start_angle) % 360.0
-        # Place the R80 target off the vertical centerline so the radial leader
-        # never overlaps the red center line or the 90/200 station extensions.
+        end_angle = float(arc.dxf.end_angle) % 360.0
         prefer_right = float(old_target.x) > float(old_center.x) + 1e-3
-        fraction = 0.72 if prefer_right else 0.28
-        angle = radians((start_angle + sweep * fraction) % 360.0)
-        center = arc.dxf.center
-        target_x = float(center.x) + radius * cos(angle)
-        target_y = float(center.y) + radius * sin(angle)
-        dimension.dxf.defpoint = (
-            float(center.x),
-            float(center.y),
-            float(old_center.z),
+        label = f"R{radius:.2f}"
+        angle_deg = select_wheel_radius_aligned_angle(
+            doc,
+            modelspace,
+            arc,
+            radius=radius,
+            label=label,
+            dimension=dimension,
+            prefer_right=prefer_right,
+            exclude_dimension=dimension,
         )
-        dimension.dxf.defpoint4 = (
-            target_x,
-            target_y,
-            float(old_target.z),
-        )
-        ux = (float(center.x) - target_x) / radius
-        uy = (float(center.y) - target_y) / radius
-        line_deg = degrees(atan2(uy, ux))
-        text_rotation = ((line_deg + 90.0) % 180.0) - 90.0
-        leader_len = min(radius * 0.36, 28.0)
-        leader_end = (target_x + ux * leader_len, target_y + uy * leader_len)
-        rot_rad = radians(text_rotation)
-        text_midpoint = (
-            target_x + ux * (leader_len * 0.65) - sin(rot_rad) * 1.4,
-            target_y + uy * (leader_len * 0.65) + cos(rot_rad) * 1.4,
-        )
-        if dimension.dxf.hasattr("text_midpoint"):
-            dimension.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], float(old_target.z))
-        _set_actual_measurement(dimension, radius)
-        dimension.dxf.text = f"R{radius:.2f}"
+        center = (float(arc.dxf.center.x), float(arc.dxf.center.y))
         set_dimension_role(dimension, WHEEL_RADIUS)
-        try:
-            dimension.render()
-        except Exception:
-            pass
-        sync_aligned_radius_block(
+        build_aligned_radial_block(
+            doc,
             dimension,
-            (target_x, target_y),
-            leader_end,
-            text_midpoint,
-            text_rotation,
+            center=center,
+            radius=radius,
+            angle_deg=angle_deg,
+            physical_arc_span=(start_angle, end_angle),
+            text_override=label,
         )
-        _sync_dimension_block_text(dimension)
 
 
 def _is_copyable_side_template_entity(entity) -> bool:

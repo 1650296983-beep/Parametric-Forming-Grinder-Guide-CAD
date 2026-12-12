@@ -226,10 +226,6 @@ def _dimension_by_text(doc, text: str):
 
 
 def _assert_r_dimensions_target_visible_slot_arcs(doc, profile) -> None:
-    guide = profile.guide_spec
-    center_x = 3241.3518694284135
-    left_x = center_x - guide.guide_slot_width / 2.0
-    right_x = center_x + guide.guide_slot_width / 2.0
     radius = profile.forming_spec.R_form
     dimensions = [
         dimension
@@ -237,28 +233,43 @@ def _assert_r_dimensions_target_visible_slot_arcs(doc, profile) -> None:
         if dimension.dxf.text == f"R{radius:.2f}"
     ]
     assert len(dimensions) >= 2
+    slot_arcs = [
+        arc
+        for arc in doc.modelspace().query("ARC")
+        if arc.dxf.layer == "PARAM_SLOT" and arc.dxf.radius == pytest.approx(radius, abs=0.01)
+    ]
+    assert len(slot_arcs) >= 2
     for dimension in dimensions:
+        center = dimension.dxf.defpoint
         target = dimension.dxf.defpoint4
-        assert left_x <= target.x <= right_x
-        assert dimension.dxf.defpoint.y < target.y
-        assert _dimension_block_has_radial_line_to_target(doc, dimension)
+        assert any(
+            abs(float(arc.dxf.center.x) - float(center.x)) <= 0.01
+            and abs(float(arc.dxf.center.y) - float(center.y)) <= 0.01
+            for arc in slot_arcs
+        )
+        assert ((float(target.x) - float(center.x)) ** 2 + (float(target.y) - float(center.y)) ** 2) ** 0.5 == pytest.approx(
+            radius,
+            abs=0.01,
+        )
+        assert center.y < target.y
+        assert _dimension_block_has_aligned_radial_geometry(doc, dimension, radius)
 
 
-def _dimension_block_has_radial_line_to_target(doc, dimension) -> bool:
+def _dimension_block_has_aligned_radial_geometry(doc, dimension, radius: float) -> bool:
     if not dimension.dxf.hasattr("geometry") or dimension.dxf.geometry not in doc.blocks:
         return False
     target = dimension.dxf.defpoint4
-    return any(
-        entity.dxftype() == "LINE"
-        and (
-            (
-                entity.dxf.start.x == pytest.approx(target.x, abs=0.001)
-                and entity.dxf.start.y == pytest.approx(target.y, abs=0.001)
-            )
-            or (
-                entity.dxf.end.x == pytest.approx(target.x, abs=0.001)
-                and entity.dxf.end.y == pytest.approx(target.y, abs=0.001)
-            )
-        )
-        for entity in doc.blocks[dimension.dxf.geometry]
+    block = doc.blocks[dimension.dxf.geometry]
+    lines = [entity for entity in block if entity.dxftype() == "LINE"]
+    solids = [entity for entity in block if entity.dxftype() == "SOLID"]
+    arcs = [entity for entity in block if entity.dxftype() == "ARC"]
+    if len(lines) != 1 or len(solids) != 1:
+        return False
+    tip_matches = any(
+        solid.dxf.vtx0.x == pytest.approx(target.x, abs=0.01)
+        and solid.dxf.vtx0.y == pytest.approx(target.y, abs=0.01)
+        for solid in solids
     )
+    if not tip_matches:
+        return False
+    return all(float(arc.dxf.radius) == pytest.approx(radius, abs=0.01) for arc in arcs)

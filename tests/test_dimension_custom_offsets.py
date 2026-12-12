@@ -168,6 +168,10 @@ def _snapshot_locked_defpoints(doc) -> dict[str, dict[str, object]]:
         elif dt in {3, 4}:
             entry["p1"] = tuple(float(c) for c in dim.dxf.defpoint)
             entry["p4"] = tuple(float(c) for c in dim.dxf.defpoint4)
+            entry["aligned_radial"] = dt == 4 and (
+                float(dim.get_measurement()) > 5.0
+                and not str(dim.dxf.get("text", "")).startswith(("2-", "4-"))
+            )
         snap[keys[handle]] = entry
     return snap
 
@@ -179,6 +183,12 @@ def _assert_locked_defpoints_unchanged(before: dict, doc) -> None:
         actual = after[key]
         assert actual["measurement"] == pytest.approx(expected["measurement"], abs=1e-6)
         assert actual["text"] == expected["text"]
+        if expected.get("aligned_radial"):
+            # Aligned large-R radials lock (center, radius) while defpoint4 glides along the concentric circle.
+            assert actual["p1"] == pytest.approx(expected["p1"], abs=1e-6)
+            p1, p4 = actual["p1"], actual["p4"]
+            assert hypot(p4[0] - p1[0], p4[1] - p1[1]) == pytest.approx(expected["measurement"], abs=1e-4)
+            continue
         for pt_name in ("p1", "p2", "p3", "p4"):
             if pt_name in expected:
                 assert actual[pt_name] == pytest.approx(expected[pt_name], abs=1e-6)
@@ -415,6 +425,37 @@ def _assert_valid_radial_dogleg_block(
     return {"elbow": elbow, "shelf_y": shelf_y, "text_center": (text_cx, text_cy)}
 
 
+def _assert_valid_aligned_radial_block(doc, dim) -> None:
+    """Assert GB/T 4458.4 + ISO 129-1 aligned concave radial *D block integrity (zero dogleg)."""
+    assert int(dim.dxf.dimtype) == 164
+    bname = dim.dxf.get("geometry")
+    assert bname and bname in doc.blocks
+    block = doc.blocks[bname]
+    lines = [e for e in block if e.dxftype() == "LINE"]
+    solids = [e for e in block if e.dxftype() == "SOLID"]
+    texts = [e for e in block if e.dxftype() in {"MTEXT", "TEXT"}]
+    points = [e for e in block if e.dxftype() == "POINT"]
+    assert len(lines) == 1, f"Expected 1 concave radial LINE (no dogleg), found {len(lines)}"
+    assert len(solids) == 1
+    assert len(texts) == 1
+    assert len(points) == 2
+
+    p_def = (float(dim.dxf.defpoint.x), float(dim.dxf.defpoint.y))
+    p_def4 = (float(dim.dxf.defpoint4.x), float(dim.dxf.defpoint4.y))
+    radius = hypot(p_def4[0] - p_def[0], p_def4[1] - p_def[1])
+    tip, base_mid, arrow_len, _ = _solid_arrow_tip_and_base(solids[0])
+    assert hypot(tip[0] - p_def4[0], tip[1] - p_def4[1]) < 1e-3
+    # Line starts at arrow base and runs inward strictly short of center.
+    ln = lines[0]
+    s_pt = (float(ln.dxf.start.x), float(ln.dxf.start.y))
+    e_pt = (float(ln.dxf.end.x), float(ln.dxf.end.y))
+    assert hypot(s_pt[0] - base_mid[0], s_pt[1] - base_mid[1]) < 1e-3
+    assert hypot(e_pt[0] - p_def[0], e_pt[1] - p_def[1]) < radius - arrow_len
+    assert hypot(e_pt[0] - p_def[0], e_pt[1] - p_def[1]) > 0.2
+    rot = texts[0].get_rotation() if texts[0].dxftype() == "MTEXT" else float(texts[0].dxf.get("rotation", 0.0))
+    assert -90.0 < rot <= 90.0 + 1e-4
+
+
 def test_single_guide_linear_radial_and_diameter_offsets_preserve_cad_compliance() -> None:
     machine = load_machine_config("triple_single_down_up")
     _, _, profile, _ = build_single_guide_profile_from_input(_single_tile_design(), machine)
@@ -481,15 +522,21 @@ def test_single_guide_linear_radial_and_diameter_offsets_preserve_cad_compliance
         assert b1 is not None
         actual_dx = (b1[0] + b1[2] - b0[0] - b0[2]) / 2.0
         actual_dy = (b1[1] + b1[3] - b0[1] - b0[3]) / 2.0
-        assert actual_dx == pytest.approx(exp_dx, abs=0.01)
-        assert actual_dy == pytest.approx(exp_dy, abs=0.01)
-        if dimension_axis(by_key[k]) == "radial":
-            txt = str(by_key[k].dxf.get("text", ""))
-            _assert_valid_radial_dogleg_block(
-                shifted_doc,
-                by_key[k],
-                expect_radial_ray=(txt in {"R27.03", "R80.00"}),
-            )
+        dim_obj = by_key[k]
+        txt = str(dim_obj.dxf.get("text", ""))
+        if dimension_axis(dim_obj) == "radial" and txt in {"R27.03", "R80.00"}:
+            _assert_valid_aligned_radial_block(shifted_doc, dim_obj)
+            # Text moves cleanly along the dragged radial direction (concave projection).
+            assert hypot(actual_dx, actual_dy) > 0.5
+        else:
+            assert actual_dx == pytest.approx(exp_dx, abs=0.01)
+            assert actual_dy == pytest.approx(exp_dy, abs=0.01)
+            if dimension_axis(dim_obj) == "radial":
+                _assert_valid_radial_dogleg_block(
+                    shifted_doc,
+                    dim_obj,
+                    expect_radial_ray=False,
+                )
 
     audit = build_dimension_definition_point_audit_from_doc(shifted_doc, profile, machine)
     assert audit["release_allowed"] is True
@@ -842,11 +889,14 @@ def test_bed_618_2_r050_and_dual_guide_r30_r80_offsets_pass_full_audit() -> None
         if dimension_axis(dim_obj) == "radial":
             moved_dual_radial_handles.add(str(dim_obj.dxf.handle))
             txt_obj = str(dim_obj.dxf.get("text", ""))
-            _assert_valid_radial_dogleg_block(
-                dual_shifted,
-                dim_obj,
-                expect_radial_ray=(txt_obj in {"R30.00", "R80.00"}),
-            )
+            if txt_obj in {"R30.00", "R80.00"}:
+                _assert_valid_aligned_radial_block(dual_shifted, dim_obj)
+            else:
+                _assert_valid_radial_dogleg_block(
+                    dual_shifted,
+                    dim_obj,
+                    expect_radial_ray=False,
+                )
     dual_audit = build_dimension_definition_point_audit_from_doc(dual_shifted, dual_profile, dual)
     assert dual_audit["release_allowed"] is True
     assert dual_audit["dimension_text_overlaps"] == []

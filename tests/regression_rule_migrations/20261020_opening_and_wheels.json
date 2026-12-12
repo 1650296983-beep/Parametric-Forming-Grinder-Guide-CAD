@@ -9,7 +9,8 @@
     "2026-11-16 user explicitly changes only triple_double_up_up_up center-opening cap from 1.00 to 2.00 mm; actual opening remains floor(min(slot_width * 0.30, cap), 0.01 mm). Both sections and real definition-point bindings are rebuilt; archived templates stay frozen.",
     "2026-11-16 user requested wire-entry label 1.58 outside the crowded cavity. Both dual-guide types share role-based annotation placement above the opening and to its right; only annotation-line/text coordinates change, real measured endpoints and opening geometry stay unchanged.",
     "2026-12-12 canonical linear defpoint ordering and *D block regeneration (zero vertex warping; near-side top_gap binding; GB/T 4458.4 radial/diameter rebuilds) eliminate all Cause-A and Cause-B arrowhead defects; only annotation definition_points ordering/text_midpoint and extents leaves update while measurements, geometry, and frozen hashes stay unchanged.",
-    "2026-12-12 systemic P0 #6 and P1 #11 fixes: filter single-guide side_template.dxf copies by side-view bounds (eliminating duplicated PCCAD_TEMPLATE INSERT, title-block LINE/TEXT, section MTEXT, empty text, and far-right HATCH/junk from SIDE_TEMPLATE while preserving the side-view GD&T callout) and enforce side_clearance_height_dimension across all single-guide modes (double_head_up_up, triple_single_down_up, triple_single_up_up). Zero geometry, dimension measurement, definition-point, or extent changes; all frozen expected_* SHA-256 hashes stay unchanged."
+    "2026-12-12 systemic P0 #6 and P1 #11 fixes: filter single-guide side_template.dxf copies by side-view bounds (eliminating duplicated PCCAD_TEMPLATE INSERT, title-block LINE/TEXT, section MTEXT, empty text, and far-right HATCH/junk from SIDE_TEMPLATE while preserving the side-view GD&T callout) and enforce side_clearance_height_dimension across all single-guide modes (double_head_up_up, triple_single_down_up, triple_single_up_up). Zero geometry, dimension measurement, definition-point, or extent changes; all frozen expected_* SHA-256 hashes stay unchanged.",
+    "2026-12-12 Wave 2 GB/T 4458.4 + ISO 129-1 aligned concave radial dimensions (R_form and R80/wheel_radius) with AutoCAD native ACAD_DSTYLE_DIMRADIAL_EXTENSION concentric arc extensions: only radial annotation definition_points.defpoint4 and text_midpoint leaves update; geometry, measurements, entity counts, extents, and all frozen expected_* SHA-256 hashes stay unchanged."
   ],
   "provenance": "Values record reviewed local outputs for the approved rule repair; user approval applies to the rules, not an individual review of each golden value. Original expected_* files remain frozen.",
   "cases": {
@@ -424,7 +425,7 @@
             1
           ],
           "before": 62.39412,
-          "after": 69.12585
+          "after": 57.62585
         },
         {
           "path": [
@@ -515,7 +516,7 @@
             0
           ],
           "before": 3238.929969,
-          "after": 3243.773769
+          "after": 3252.551869
         },
         {
           "path": [
@@ -528,7 +529,7 @@
             0
           ],
           "before": 3221.246869,
-          "after": 3246.618014
+          "after": 3248.17555
         },
         {
           "path": [
@@ -541,7 +542,7 @@
             1
           ],
           "before": 53.749685,
-          "after": 52.889347
+          "after": 49.678427
         },
         {
           "path": [
@@ -554,7 +555,7 @@
             0
           ],
           "before": 3239.299369,
-          "after": 3239.334369
+          "after": 3230.151869
         },
         {
           "path": [
@@ -567,7 +568,7 @@
             1
           ],
           "before": 58.737024,
-          "after": 58.741134
+          "after": 54.789577
         },
         {
           "path": [
@@ -580,7 +581,7 @@
             0
           ],
           "before": 3225.246869,
-          "after": 3233.299427
+          "after": 3234.528189
         },
         {
           "path": [
@@ -593,7 +594,7 @@
             1
           ],
           "before": 63.779685,
-          "after": 68.578691
+          "after": 51.508427
         },
         {
           "path": [
@@ -619,7 +620,7 @@
             0
           ],
           "before": 3560.483328,
-          "after": 3549.164753
+          "after": 3548.143684
         },
         {
           "path": [
@@ -632,7 +633,7 @@
             1
           ],
           "before": 57.015577,
-          "after": 58.097879
+          "after": 58.25054
         },
         {
           "path": [
@@ -645,7 +646,7 @@
             0
           ],
           "before": 3557.233328,
-          "after": 3550.353812
+          "after": 3546.694833
         },
         {
           "path": [
@@ -658,7 +659,7 @@
             1
           ],
           "before": 44.615577,
-          "after": 76.312877
+          "after": 70.040109
         },
         {
           "path": [
@@ -1111,7 +1112,7 @@
             1
           ],
           "before": 62.39412,
-          "after": 69.12585
+          "after": 57.62585
         },
         {
           "path": [
@@ -1202,7 +1203,7 @@
             0
           ],
           "before": 3238.929969,
-          "after": 3243.773769
+          "after": 3252.551869
         },
         {
           "path": [
@@ -1215,7 +1216,7 @@
             0
           ],
           "before": 3221.246869,
-          "after": 3246.618014
+          "after": 3248.17555
         },
         {
           "path": [
@@ -1228,7 +1229,7 @@
             1
           ],
           "before": 53.749685,
-          "after": 52.889347
+          "after": 49.678427
         },
         {
           "path": [
@@ -1241,7 +1242,7 @@
             0
           ],
           "before": 3239.299369,
-          "after": 3239.334369
+          "after": 3230.151869
         },
         {
           "path": [
@@ -1254,7 +1255,7 @@
             1
           ],
           "before": 58.737024,
-          "after": 58.741134
+          "after": 54.789577
         },
         {
           "path": [
@@ -1267,7 +1268,7 @@
             0
           ],
           "before": 3225.246869,
-          "after": 3233.299427
+          "after": 3234.528189
         },
         {
           "path": [
@@ -1280,7 +1281,7 @@
             1
           ],
           "before": 63.779685,
-          "after": 68.578691
+          "after": 51.508427
         },
         {
           "path": [
@@ -1306,7 +1307,7 @@
             0
           ],
           "before": 3560.483328,
-          "after": 3549.164753
+          "after": 3548.143684
         },
         {
           "path": [
@@ -1319,7 +1320,7 @@
             1
           ],
           "before": 57.015577,
-          "after": 58.097879
+          "after": 58.25054
         },
         {
           "path": [
@@ -1332,7 +1333,7 @@
             0
           ],
           "before": 3557.233328,
-          "after": 3550.353812
+          "after": 3546.694833
         },
         {
           "path": [
@@ -1345,7 +1346,7 @@
             1
           ],
           "before": 44.615577,
-          "after": 76.312877
+          "after": 70.040109
         },
         {
           "path": [
@@ -1482,6 +1483,32 @@
           ],
           "before": 36,
           "after": 35
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            8,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": 56.859268,
+          "after": 52.959577
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            8,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": 56.859268,
+          "after": 52.959577
         }
       ]
     },
@@ -1909,7 +1936,7 @@
             0
           ],
           "before": 3239.589069,
-          "after": 3243.114669
+          "after": 3244.326463
         },
         {
           "path": [
@@ -1922,7 +1949,7 @@
             0
           ],
           "before": 3222.091869,
-          "after": 3245.958914
+          "after": 3242.170776
         },
         {
           "path": [
@@ -1935,7 +1962,7 @@
             1
           ],
           "before": 44.849685,
-          "after": 43.938558
+          "after": 42.712138
         },
         {
           "path": [
@@ -1948,7 +1975,7 @@
             0
           ],
           "before": 3239.846869,
-          "after": 3242.819369
+          "after": 3230.151869
         },
         {
           "path": [
@@ -1961,7 +1988,7 @@
             1
           ],
           "before": 49.713182,
-          "after": 49.716448
+          "after": 45.610784
         },
         {
           "path": [
@@ -1974,7 +2001,7 @@
             0
           ],
           "before": 3226.091869,
-          "after": 3253.512004
+          "after": 3234.579289
         },
         {
           "path": [
@@ -1987,7 +2014,7 @@
             1
           ],
           "before": 54.829685,
-          "after": 68.526612
+          "after": 42.398919
         },
         {
           "path": [
@@ -2000,7 +2027,7 @@
             0
           ],
           "before": 3644.43868,
-          "after": 3663.816622
+          "after": 3623.339332
         },
         {
           "path": [
@@ -2013,7 +2040,7 @@
             1
           ],
           "before": 47.901541,
-          "after": 45.519164
+          "after": 45.069006
         },
         {
           "path": [
@@ -2026,7 +2053,7 @@
             0
           ],
           "before": 3641.18868,
-          "after": 3658.049832
+          "after": 3629.487511
         },
         {
           "path": [
@@ -2039,7 +2066,7 @@
             1
           ],
           "before": 60.301541,
-          "after": 28.200269
+          "after": 34.905688
         },
         {
           "path": [
@@ -2204,7 +2231,7 @@
             0
           ],
           "before": 3444.43868,
-          "after": 3464.665203
+          "after": 3466.458135
         },
         {
           "path": [
@@ -2217,7 +2244,7 @@
             1
           ],
           "before": 49.577828,
-          "after": 52.325412
+          "after": 52.816267
         },
         {
           "path": [
@@ -2230,7 +2257,7 @@
             0
           ],
           "before": 3441.18868,
-          "after": 3461.418183
+          "after": 3466.437949
         },
         {
           "path": [
@@ -2243,7 +2270,7 @@
             1
           ],
           "before": 37.177828,
-          "after": 70.288064
+          "after": 64.694512
         },
         {
           "path": [
@@ -2612,7 +2639,7 @@
             0
           ],
           "before": 3239.589069,
-          "after": 3243.114669
+          "after": 3244.326463
         },
         {
           "path": [
@@ -2625,7 +2652,7 @@
             0
           ],
           "before": 3222.091869,
-          "after": 3245.958914
+          "after": 3242.170776
         },
         {
           "path": [
@@ -2638,7 +2665,7 @@
             1
           ],
           "before": 44.849685,
-          "after": 43.938558
+          "after": 42.712138
         },
         {
           "path": [
@@ -2651,7 +2678,7 @@
             0
           ],
           "before": 3239.846869,
-          "after": 3242.819369
+          "after": 3230.151869
         },
         {
           "path": [
@@ -2664,7 +2691,7 @@
             1
           ],
           "before": 49.713182,
-          "after": 49.716448
+          "after": 45.610784
         },
         {
           "path": [
@@ -2677,7 +2704,7 @@
             0
           ],
           "before": 3226.091869,
-          "after": 3253.512004
+          "after": 3234.579289
         },
         {
           "path": [
@@ -2690,7 +2717,7 @@
             1
           ],
           "before": 54.829685,
-          "after": 68.526612
+          "after": 42.398919
         },
         {
           "path": [
@@ -2703,7 +2730,7 @@
             0
           ],
           "before": 3644.43868,
-          "after": 3663.816622
+          "after": 3623.339332
         },
         {
           "path": [
@@ -2716,7 +2743,7 @@
             1
           ],
           "before": 47.901541,
-          "after": 45.519164
+          "after": 45.069006
         },
         {
           "path": [
@@ -2729,7 +2756,7 @@
             0
           ],
           "before": 3641.18868,
-          "after": 3658.049832
+          "after": 3629.487511
         },
         {
           "path": [
@@ -2742,7 +2769,7 @@
             1
           ],
           "before": 60.301541,
-          "after": 28.200269
+          "after": 34.905688
         },
         {
           "path": [
@@ -2907,7 +2934,7 @@
             0
           ],
           "before": 3444.43868,
-          "after": 3464.665203
+          "after": 3466.458135
         },
         {
           "path": [
@@ -2920,7 +2947,7 @@
             1
           ],
           "before": 49.577828,
-          "after": 52.325412
+          "after": 52.816267
         },
         {
           "path": [
@@ -2933,7 +2960,7 @@
             0
           ],
           "before": 3441.18868,
-          "after": 3461.418183
+          "after": 3466.437949
         },
         {
           "path": [
@@ -2946,7 +2973,7 @@
             1
           ],
           "before": 37.177828,
-          "after": 70.288064
+          "after": 64.694512
         },
         {
           "path": [
@@ -3086,6 +3113,32 @@
           ],
           "before": 38,
           "after": 24
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            7,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": 47.908479,
+          "after": 47.739179
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            7,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": 47.908479,
+          "after": 47.739179
         }
       ]
     },
@@ -3352,7 +3405,7 @@
             0
           ],
           "before": 3481.69463,
-          "after": 3462.418258
+          "after": 3460.705446
         },
         {
           "path": [
@@ -3365,7 +3418,7 @@
             1
           ],
           "before": -256.96851,
-          "after": -254.61142
+          "after": -254.166011
         },
         {
           "path": [
@@ -3378,7 +3431,7 @@
             0
           ],
           "before": 3478.44463,
-          "after": 3465.444882
+          "after": 3460.566816
         },
         {
           "path": [
@@ -3391,7 +3444,7 @@
             1
           ],
           "before": -269.36851,
-          "after": -236.610321
+          "after": -242.288557
         },
         {
           "path": [
@@ -3495,7 +3548,7 @@
             0
           ],
           "before": 3681.69463,
-          "after": 3700.971002
+          "after": 3702.683813
         },
         {
           "path": [
@@ -3508,7 +3561,7 @@
             1
           ],
           "before": -256.96851,
-          "after": -254.61142
+          "after": -254.166011
         },
         {
           "path": [
@@ -3521,7 +3574,7 @@
             0
           ],
           "before": 3678.44463,
-          "after": 3697.944378
+          "after": 3702.822444
         },
         {
           "path": [
@@ -3534,7 +3587,7 @@
             1
           ],
           "before": -269.36851,
-          "after": -236.610321
+          "after": -242.288557
         },
         {
           "path": [
@@ -3859,7 +3912,7 @@
             0
           ],
           "before": 3481.69463,
-          "after": 3462.418258
+          "after": 3460.705446
         },
         {
           "path": [
@@ -3872,7 +3925,7 @@
             1
           ],
           "before": -256.96851,
-          "after": -254.61142
+          "after": -254.166011
         },
         {
           "path": [
@@ -3885,7 +3938,7 @@
             0
           ],
           "before": 3478.44463,
-          "after": 3465.444882
+          "after": 3460.566816
         },
         {
           "path": [
@@ -3898,7 +3951,7 @@
             1
           ],
           "before": -269.36851,
-          "after": -236.610321
+          "after": -242.288557
         },
         {
           "path": [
@@ -4002,7 +4055,7 @@
             0
           ],
           "before": 3681.69463,
-          "after": 3700.971002
+          "after": 3702.683813
         },
         {
           "path": [
@@ -4015,7 +4068,7 @@
             1
           ],
           "before": -256.96851,
-          "after": -254.61142
+          "after": -254.166011
         },
         {
           "path": [
@@ -4028,7 +4081,7 @@
             0
           ],
           "before": 3678.44463,
-          "after": 3697.944378
+          "after": 3702.822444
         },
         {
           "path": [
@@ -4041,7 +4094,7 @@
             1
           ],
           "before": -269.36851,
-          "after": -236.610321
+          "after": -242.288557
         },
         {
           "path": [
@@ -5004,7 +5057,7 @@
             0
           ],
           "before": 3422.706592,
-          "after": 3422.707
+          "after": 3401.717817
         },
         {
           "path": [
@@ -5017,7 +5070,7 @@
             1
           ],
           "before": -186.387514,
-          "after": -185.614594
+          "after": -182.812095
         },
         {
           "path": [
@@ -5030,7 +5083,7 @@
             0
           ],
           "before": 3420.706592,
-          "after": 3417.499308
+          "after": 3400.929166
         },
         {
           "path": [
@@ -5043,7 +5096,7 @@
             1
           ],
           "before": -191.287514,
-          "after": -169.476132
+          "after": -178.089751
         },
         {
           "path": [
@@ -5082,7 +5135,7 @@
             0
           ],
           "before": 3602.706592,
-          "after": 3602.707
+          "after": 3581.717817
         },
         {
           "path": [
@@ -5095,7 +5148,7 @@
             1
           ],
           "before": -186.387514,
-          "after": -185.614594
+          "after": -182.812095
         },
         {
           "path": [
@@ -5108,7 +5161,7 @@
             0
           ],
           "before": 3600.706592,
-          "after": 3597.499308
+          "after": 3580.929166
         },
         {
           "path": [
@@ -5121,7 +5174,7 @@
             1
           ],
           "before": -191.287514,
-          "after": -169.476132
+          "after": -178.089751
         },
         {
           "path": [
@@ -5134,7 +5187,7 @@
             0
           ],
           "before": 3457.205,
-          "after": 3451.412692
+          "after": 3441.186513
         },
         {
           "path": [
@@ -5147,7 +5200,7 @@
             1
           ],
           "before": -103.048406,
-          "after": -123.009944
+          "after": -114.448361
         },
         {
           "path": [
@@ -5225,7 +5278,7 @@
             0
           ],
           "before": 3486.454,
-          "after": 3480.661692
+          "after": 3470.435513
         },
         {
           "path": [
@@ -5238,7 +5291,7 @@
             1
           ],
           "before": -600.532406,
-          "after": -620.493944
+          "after": -611.932361
         },
         {
           "path": [
@@ -5451,7 +5504,7 @@
             0
           ],
           "before": 3668.4539,
-          "after": 3668.454
+          "after": 3647.464817
         },
         {
           "path": [
@@ -5464,7 +5517,7 @@
             1
           ],
           "before": -603.178672,
-          "after": -602.405594
+          "after": -599.603095
         },
         {
           "path": [
@@ -5477,7 +5530,7 @@
             0
           ],
           "before": 3666.4539,
-          "after": 3663.246308
+          "after": 3646.676166
         },
         {
           "path": [
@@ -5490,7 +5543,7 @@
             1
           ],
           "before": -608.078672,
-          "after": -586.267132
+          "after": -594.880751
         },
         {
           "path": [
@@ -5529,7 +5582,7 @@
             0
           ],
           "before": 3848.4539,
-          "after": 3848.454
+          "after": 3827.464817
         },
         {
           "path": [
@@ -5542,7 +5595,7 @@
             1
           ],
           "before": -603.178672,
-          "after": -602.405594
+          "after": -599.603095
         },
         {
           "path": [
@@ -5555,7 +5608,7 @@
             0
           ],
           "before": 3846.4539,
-          "after": 3843.246308
+          "after": 3826.676166
         },
         {
           "path": [
@@ -5568,7 +5621,7 @@
             1
           ],
           "before": -608.078672,
-          "after": -586.267132
+          "after": -594.880751
         },
         {
           "path": [
@@ -6317,7 +6370,7 @@
             0
           ],
           "before": 3422.706592,
-          "after": 3422.707
+          "after": 3401.717817
         },
         {
           "path": [
@@ -6330,7 +6383,7 @@
             1
           ],
           "before": -186.387514,
-          "after": -185.614594
+          "after": -182.812095
         },
         {
           "path": [
@@ -6343,7 +6396,7 @@
             0
           ],
           "before": 3420.706592,
-          "after": 3417.499308
+          "after": 3400.929166
         },
         {
           "path": [
@@ -6356,7 +6409,7 @@
             1
           ],
           "before": -191.287514,
-          "after": -169.476132
+          "after": -178.089751
         },
         {
           "path": [
@@ -6395,7 +6448,7 @@
             0
           ],
           "before": 3602.706592,
-          "after": 3602.707
+          "after": 3581.717817
         },
         {
           "path": [
@@ -6408,7 +6461,7 @@
             1
           ],
           "before": -186.387514,
-          "after": -185.614594
+          "after": -182.812095
         },
         {
           "path": [
@@ -6421,7 +6474,7 @@
             0
           ],
           "before": 3600.706592,
-          "after": 3597.499308
+          "after": 3580.929166
         },
         {
           "path": [
@@ -6434,7 +6487,7 @@
             1
           ],
           "before": -191.287514,
-          "after": -169.476132
+          "after": -178.089751
         },
         {
           "path": [
@@ -6447,7 +6500,7 @@
             0
           ],
           "before": 3457.205,
-          "after": 3451.412692
+          "after": 3441.186513
         },
         {
           "path": [
@@ -6460,7 +6513,7 @@
             1
           ],
           "before": -103.048406,
-          "after": -123.009944
+          "after": -114.448361
         },
         {
           "path": [
@@ -6538,7 +6591,7 @@
             0
           ],
           "before": 3486.454,
-          "after": 3480.661692
+          "after": 3470.435513
         },
         {
           "path": [
@@ -6551,7 +6604,7 @@
             1
           ],
           "before": -600.532406,
-          "after": -620.493944
+          "after": -611.932361
         },
         {
           "path": [
@@ -6764,7 +6817,7 @@
             0
           ],
           "before": 3668.4539,
-          "after": 3668.454
+          "after": 3647.464817
         },
         {
           "path": [
@@ -6777,7 +6830,7 @@
             1
           ],
           "before": -603.178672,
-          "after": -602.405594
+          "after": -599.603095
         },
         {
           "path": [
@@ -6790,7 +6843,7 @@
             0
           ],
           "before": 3666.4539,
-          "after": 3663.246308
+          "after": 3646.676166
         },
         {
           "path": [
@@ -6803,7 +6856,7 @@
             1
           ],
           "before": -608.078672,
-          "after": -586.267132
+          "after": -594.880751
         },
         {
           "path": [
@@ -6842,7 +6895,7 @@
             0
           ],
           "before": 3848.4539,
-          "after": 3848.454
+          "after": 3827.464817
         },
         {
           "path": [
@@ -6855,7 +6908,7 @@
             1
           ],
           "before": -603.178672,
-          "after": -602.405594
+          "after": -599.603095
         },
         {
           "path": [
@@ -6868,7 +6921,7 @@
             0
           ],
           "before": 3846.4539,
-          "after": 3843.246308
+          "after": 3826.676166
         },
         {
           "path": [
@@ -6881,7 +6934,7 @@
             1
           ],
           "before": -608.078672,
-          "after": -586.267132
+          "after": -594.880751
         },
         {
           "path": [
@@ -7145,6 +7198,110 @@
           ],
           "before": 91,
           "after": 87
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3459.205,
+          "after": 3438.110269
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -107.948406,
+          "after": -110.77968
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            22,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3488.454,
+          "after": 3467.359269
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            22,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -605.432406,
+          "after": -608.26368
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3459.205,
+          "after": 3438.110269
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -107.948406,
+          "after": -110.77968
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            22,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3488.454,
+          "after": 3467.359269
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            22,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -605.432406,
+          "after": -608.26368
         }
       ]
     },
@@ -7653,7 +7810,7 @@
             0
           ],
           "before": 3456.455,
-          "after": 3453.997308
+          "after": 3447.054935
         },
         {
           "path": [
@@ -7666,7 +7823,7 @@
             1
           ],
           "before": -106.041594,
-          "after": -79.903132
+          "after": -86.175067
         },
         {
           "path": [
@@ -7679,7 +7836,7 @@
             0
           ],
           "before": 3456.455,
-          "after": 3453.997308
+          "after": 3447.054935
         },
         {
           "path": [
@@ -7692,7 +7849,7 @@
             1
           ],
           "before": -201.675594,
-          "after": -175.537132
+          "after": -181.809067
         },
         {
           "path": [
@@ -7705,7 +7862,7 @@
             0
           ],
           "before": 3636.455,
-          "after": 3633.997308
+          "after": 3627.054935
         },
         {
           "path": [
@@ -7718,7 +7875,7 @@
             1
           ],
           "before": -201.675594,
-          "after": -175.537132
+          "after": -181.809067
         },
         {
           "path": [
@@ -7874,7 +8031,7 @@
             0
           ],
           "before": 3474.188,
-          "after": 3471.730308
+          "after": 3464.787935
         },
         {
           "path": [
@@ -7887,7 +8044,7 @@
             1
           ],
           "before": -490.730594,
-          "after": -464.592132
+          "after": -470.864067
         },
         {
           "path": [
@@ -7952,7 +8109,7 @@
             0
           ],
           "before": 3654.188,
-          "after": 3651.730308
+          "after": 3644.787935
         },
         {
           "path": [
@@ -7965,7 +8122,7 @@
             1
           ],
           "before": -490.730594,
-          "after": -464.592132
+          "after": -470.864067
         },
         {
           "path": [
@@ -7978,7 +8135,7 @@
             0
           ],
           "before": 3834.188,
-          "after": 3831.730308
+          "after": 3824.787935
         },
         {
           "path": [
@@ -7991,7 +8148,7 @@
             1
           ],
           "before": -490.730594,
-          "after": -464.592132
+          "after": -470.864067
         },
         {
           "path": [
@@ -8558,7 +8715,7 @@
             0
           ],
           "before": 3456.455,
-          "after": 3453.997308
+          "after": 3447.054935
         },
         {
           "path": [
@@ -8571,7 +8728,7 @@
             1
           ],
           "before": -106.041594,
-          "after": -79.903132
+          "after": -86.175067
         },
         {
           "path": [
@@ -8584,7 +8741,7 @@
             0
           ],
           "before": 3456.455,
-          "after": 3453.997308
+          "after": 3447.054935
         },
         {
           "path": [
@@ -8597,7 +8754,7 @@
             1
           ],
           "before": -201.675594,
-          "after": -175.537132
+          "after": -181.809067
         },
         {
           "path": [
@@ -8610,7 +8767,7 @@
             0
           ],
           "before": 3636.455,
-          "after": 3633.997308
+          "after": 3627.054935
         },
         {
           "path": [
@@ -8623,7 +8780,7 @@
             1
           ],
           "before": -201.675594,
-          "after": -175.537132
+          "after": -181.809067
         },
         {
           "path": [
@@ -8779,7 +8936,7 @@
             0
           ],
           "before": 3474.188,
-          "after": 3471.730308
+          "after": 3464.787935
         },
         {
           "path": [
@@ -8792,7 +8949,7 @@
             1
           ],
           "before": -490.730594,
-          "after": -464.592132
+          "after": -470.864067
         },
         {
           "path": [
@@ -8857,7 +9014,7 @@
             0
           ],
           "before": 3654.188,
-          "after": 3651.730308
+          "after": 3644.787935
         },
         {
           "path": [
@@ -8870,7 +9027,7 @@
             1
           ],
           "before": -490.730594,
-          "after": -464.592132
+          "after": -470.864067
         },
         {
           "path": [
@@ -8883,7 +9040,7 @@
             0
           ],
           "before": 3834.188,
-          "after": 3831.730308
+          "after": 3824.787935
         },
         {
           "path": [
@@ -8896,7 +9053,7 @@
             1
           ],
           "before": -490.730594,
-          "after": -464.592132
+          "after": -470.864067
         },
         {
           "path": [
@@ -8978,6 +9135,318 @@
           ],
           "before": 92,
           "after": 88
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            16,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3459.205,
+          "after": 3448.604718
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            16,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -96.041594,
+          "after": -95.336197
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            17,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3459.205,
+          "after": 3448.604718
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            17,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -191.675594,
+          "after": -190.970197
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3639.205,
+          "after": 3628.604718
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -191.675594,
+          "after": -190.970197
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            28,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3476.938,
+          "after": 3466.337718
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            28,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -480.730594,
+          "after": -480.025197
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            34,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3656.938,
+          "after": 3646.337718
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            34,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -480.730594,
+          "after": -480.025197
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            35,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3836.938,
+          "after": 3826.337718
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            35,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -480.730594,
+          "after": -480.025197
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            16,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3459.205,
+          "after": 3448.604718
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            16,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -96.041594,
+          "after": -95.336197
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            17,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3459.205,
+          "after": 3448.604718
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            17,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -191.675594,
+          "after": -190.970197
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3639.205,
+          "after": 3628.604718
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            18,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -191.675594,
+          "after": -190.970197
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            26,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3476.938,
+          "after": 3466.337718
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            26,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -480.730594,
+          "after": -480.025197
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            32,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3656.938,
+          "after": 3646.337718
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            32,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -480.730594,
+          "after": -480.025197
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            33,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3836.938,
+          "after": 3826.337718
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            33,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": -480.730594,
+          "after": -480.025197
         }
       ]
     },
@@ -9444,7 +9913,7 @@
             0
           ],
           "before": 3264.351869,
-          "after": 3269.851869
+          "after": 3249.688177
         },
         {
           "path": [
@@ -9457,7 +9926,7 @@
             1
           ],
           "before": 54.549685,
-          "after": 58.849685
+          "after": 56.875563
         },
         {
           "path": [
@@ -9470,7 +9939,7 @@
             0
           ],
           "before": 3467.210204,
-          "after": 3486.616174
+          "after": 3488.339951
         },
         {
           "path": [
@@ -9483,7 +9952,7 @@
             1
           ],
           "before": 47.936222,
-          "after": 45.546841
+          "after": 45.095367
         },
         {
           "path": [
@@ -9496,7 +9965,7 @@
             0
           ],
           "before": 3463.960204,
-          "after": 3480.84313
+          "after": 3482.187769
         },
         {
           "path": [
@@ -9509,7 +9978,7 @@
             1
           ],
           "before": 60.336222,
-          "after": 28.23003
+          "after": 34.934473
         },
         {
           "path": [
@@ -9522,7 +9991,7 @@
             0
           ],
           "before": 3647.210204,
-          "after": 3667.34584
+          "after": 3669.131135
         },
         {
           "path": [
@@ -9535,7 +10004,7 @@
             1
           ],
           "before": 49.843148,
-          "after": 52.418629
+          "after": 52.905038
         },
         {
           "path": [
@@ -9548,7 +10017,7 @@
             0
           ],
           "before": 3643.960204,
-          "after": 3664.119912
+          "after": 3669.126163
         },
         {
           "path": [
@@ -9561,7 +10030,7 @@
             1
           ],
           "before": 37.443148,
-          "after": 70.385081
+          "after": 64.7833
         },
         {
           "path": [
@@ -9895,7 +10364,7 @@
             0
           ],
           "before": 3264.351869,
-          "after": 3269.851869
+          "after": 3249.688177
         },
         {
           "path": [
@@ -9908,7 +10377,7 @@
             1
           ],
           "before": 54.549685,
-          "after": 58.849685
+          "after": 56.875563
         },
         {
           "path": [
@@ -9921,7 +10390,7 @@
             0
           ],
           "before": 3467.210204,
-          "after": 3486.616174
+          "after": 3488.339951
         },
         {
           "path": [
@@ -9934,7 +10403,7 @@
             1
           ],
           "before": 47.936222,
-          "after": 45.546841
+          "after": 45.095367
         },
         {
           "path": [
@@ -9947,7 +10416,7 @@
             0
           ],
           "before": 3463.960204,
-          "after": 3480.84313
+          "after": 3482.187769
         },
         {
           "path": [
@@ -9960,7 +10429,7 @@
             1
           ],
           "before": 60.336222,
-          "after": 28.23003
+          "after": 34.934473
         },
         {
           "path": [
@@ -9973,7 +10442,7 @@
             0
           ],
           "before": 3647.210204,
-          "after": 3667.34584
+          "after": 3669.131135
         },
         {
           "path": [
@@ -9986,7 +10455,7 @@
             1
           ],
           "before": 49.843148,
-          "after": 52.418629
+          "after": 52.905038
         },
         {
           "path": [
@@ -9999,7 +10468,7 @@
             0
           ],
           "before": 3643.960204,
-          "after": 3664.119912
+          "after": 3669.126163
         },
         {
           "path": [
@@ -10012,7 +10481,7 @@
             1
           ],
           "before": 37.443148,
-          "after": 70.385081
+          "after": 64.7833
         },
         {
           "path": [
@@ -10400,6 +10869,58 @@
           ],
           "before": 35,
           "after": 33
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            6,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3243.651869,
+          "after": 3252.551869
+        },
+        {
+          "path": [
+            "summaries",
+            "debug",
+            "dimension_measurements",
+            6,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": 47.768434,
+          "after": 52.21537
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            6,
+            "definition_points",
+            "defpoint4",
+            0
+          ],
+          "before": 3243.651869,
+          "after": 3252.551869
+        },
+        {
+          "path": [
+            "summaries",
+            "release",
+            "dimension_measurements",
+            6,
+            "definition_points",
+            "defpoint4",
+            1
+          ],
+          "before": 47.768434,
+          "after": 52.21537
         }
       ]
     },
@@ -10640,7 +11161,7 @@
             0
           ],
           "before": 3468.204666,
-          "after": 3458.483167
+          "after": 3457.604384
         },
         {
           "path": [
@@ -10653,7 +11174,7 @@
             1
           ],
           "before": -96.04117,
-          "after": -95.448301
+          "after": -95.335772
         },
         {
           "path": [
@@ -10666,7 +11187,7 @@
             0
           ],
           "before": 3465.704666,
-          "after": 3459.305183
+          "after": 3456.093704
         },
         {
           "path": [
@@ -10679,7 +11200,7 @@
             1
           ],
           "before": -104.34117,
-          "after": -77.213052
+          "after": -87.768881
         },
         {
           "path": [
@@ -10692,7 +11213,7 @@
             0
           ],
           "before": 3648.204666,
-          "after": 3638.483167
+          "after": 3637.604384
         },
         {
           "path": [
@@ -10705,7 +11226,7 @@
             1
           ],
           "before": -96.04117,
-          "after": -95.448301
+          "after": -95.335772
         },
         {
           "path": [
@@ -10718,7 +11239,7 @@
             0
           ],
           "before": 3645.704666,
-          "after": 3639.305183
+          "after": 3636.093704
         },
         {
           "path": [
@@ -10731,7 +11252,7 @@
             1
           ],
           "before": -104.34117,
-          "after": -77.213052
+          "after": -87.768881
         },
         {
           "path": [
@@ -11124,7 +11645,7 @@
             0
           ],
           "before": 3468.204666,
-          "after": 3458.483167
+          "after": 3457.604384
         },
         {
           "path": [
@@ -11137,7 +11658,7 @@
             1
           ],
           "before": -96.04117,
-          "after": -95.448301
+          "after": -95.335772
         },
         {
           "path": [
@@ -11150,7 +11671,7 @@
             0
           ],
           "before": 3465.704666,
-          "after": 3459.305183
+          "after": 3456.093704
         },
         {
           "path": [
@@ -11163,7 +11684,7 @@
             1
           ],
           "before": -104.34117,
-          "after": -77.213052
+          "after": -87.768881
         },
         {
           "path": [
@@ -11176,7 +11697,7 @@
             0
           ],
           "before": 3648.204666,
-          "after": 3638.483167
+          "after": 3637.604384
         },
         {
           "path": [
@@ -11189,7 +11710,7 @@
             1
           ],
           "before": -96.04117,
-          "after": -95.448301
+          "after": -95.335772
         },
         {
           "path": [
@@ -11202,7 +11723,7 @@
             0
           ],
           "before": 3645.704666,
-          "after": 3639.305183
+          "after": 3636.093704
         },
         {
           "path": [
@@ -11215,7 +11736,7 @@
             1
           ],
           "before": -104.34117,
-          "after": -77.213052
+          "after": -87.768881
         },
         {
           "path": [

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from math import sqrt
+from math import atan2, degrees, sqrt
 
 import ezdxf
 import pytest
@@ -331,14 +331,37 @@ def _assert_r80_dimensions_and_process_dimensions_hit_crowns(doc) -> None:
     assert radius_dimensions
     assert process_dimensions
     for dimension in radius_dimensions:
+        center = dimension.dxf.defpoint
         target = dimension.dxf.defpoint4
-        assert min(
-            sqrt(
-                (float(target.x) - x) ** 2
-                + (float(target.y) - y) ** 2
-            )
-            for x, y in crowns
+        matched_arc = min(
+            arcs,
+            key=lambda arc: sqrt(
+                (float(center.x) - float(arc.dxf.center.x)) ** 2
+                + (float(center.y) - float(arc.dxf.center.y)) ** 2
+            ),
+        )
+        assert sqrt(
+            (float(center.x) - float(matched_arc.dxf.center.x)) ** 2
+            + (float(center.y) - float(matched_arc.dxf.center.y)) ** 2
         ) <= 0.001
+        assert abs(
+            sqrt(
+                (float(target.x) - float(matched_arc.dxf.center.x)) ** 2
+                + (float(target.y) - float(matched_arc.dxf.center.y)) ** 2
+            )
+            - float(matched_arc.dxf.radius)
+        ) <= 0.001
+        # Off-vertical target sits directly on the physical wheel arc span.
+        angle = degrees(
+            atan2(
+                float(target.y) - float(matched_arc.dxf.center.y),
+                float(target.x) - float(matched_arc.dxf.center.x),
+            )
+        ) % 360.0
+        start_a = float(matched_arc.dxf.start_angle) % 360.0
+        sweep = (float(matched_arc.dxf.end_angle) - start_a) % 360.0
+        rel = (angle - start_a) % 360.0
+        assert rel <= sweep + 0.05 or rel >= 360.0 - 0.05
     for dimension in process_dimensions:
         p2 = dimension.dxf.defpoint2
         p3 = dimension.dxf.defpoint3

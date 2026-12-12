@@ -105,7 +105,7 @@ release 模式禁止：
 - 既有单导轨机型按各自模板规则使用 `SIDE_DERIVED`。
 - 双导轨机型的机台外轮廓必须使用 `SIDE_TEMPLATE`，颜色 `7`，线型 `Continuous`；型腔投影线必须使用 `SIDE_CAVITY`，颜色 `3`，线型 `DASHED`。
 - `SIDE_CAVITY` 中禁止存在端点完全相同的重复线；618 与双头机（上下）的型腔虚线禁止穿过 R80 砂轮弧。
-- R80 半径尺寸必须定义到真实弧顶；吃入量和关键高度尺寸必须使用与弧顶同 X 的真实几何基准点。
+- 侧视砂轮半径标注（`R80` / `wheel_radius`）采用 GB/T 4458.4 + ISO 129-1 凹侧对齐径向样式（`build_aligned_radial_block`，`dimtype=164`、`TH_GBDIM`），默认落在避开竖直中心线的物理砂轮弧段上，并同步 `ACAD_DSTYLE_DIMRADIAL_EXTENSION` XDATA；吃入量和关键高度线性尺寸必须使用与砂轮弧顶同 X 的真实几何基准点。
 - 该双导轨机型的隐藏辅助线和 debug 线使用 `SIDE_DEBUG`，线型 `DASHED`，不得作为正式 release 轮廓。
 
 这些规范来自干净模板，适用于所有机型模板；复制模板时不得把中心线或内部槽线压成普通实线层。
@@ -120,7 +120,7 @@ release 模式禁止：
 - DIMENSION 定义点到对应真实几何的误差不大于 `0.01 mm`。
 - 尺寸文字之间保留至少 `1.2 mm` 净间隙；线性尺寸只能沿法向平移尺寸线，不得移动定义点。
 - 所有线性 `DIMENSION` 在调用 `.render()` 前必须经过统一规范化入口（`src/dimension_writer.py::canonicalize_linear_defpoints` / `render_linear_dimension`），保证 `(defpoint3 - defpoint2) · (cos(angle), sin(angle)) >= 0`，防止上游 `ezdxf` 渲染反向/挤压箭头；严禁对历史 `*D` 标注块顶点做分段坐标扭曲或只改文字/引线而不重建箭头。
-- 半径与直径标注（`R_form`、`4-∅`、`2-R0.50`、`R80`）在参数更新后必须完整重建 `*D` 标注块（GB/T 4458.4 折线引出或对齐引线），保证所有实心三角形箭头严格锚定在 `defpoint4`（及双箭头直径的 `defpoint`）上且尺寸符合样式 `dimasz`。
+- 半径与直径标注在参数更新后必须完整重建 `*D` 标注块，保证所有实心三角形箭头严格锚定在 `defpoint4`（及双箭头直径的 `defpoint`）上且尺寸符合样式 `dimasz`：其中大半径 `R_form` 与 `wheel_radius`（`R80`）统一使用 GB/T 4458.4 + ISO 129-1 凹侧对齐直引线 + 按需同心延伸 `ARC`（`build_aligned_radial_block` + `ACAD_DSTYLE_DIMRADIAL_EXTENSION` 同步，严禁水平折线基准台），小避空标注（`4-∅`、`2-R0.50`、`4-R0.50`）保留 GB/T 4458.4 折线引出（`rebuild_radial_dogleg_block`）。
 
 不得只改文字。
 

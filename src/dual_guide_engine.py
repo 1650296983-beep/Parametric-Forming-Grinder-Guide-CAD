@@ -20,7 +20,10 @@ from .dimension_writer import (
     TEXT_NOTE_LAYER,
     add_linear_dimension_with_text,
     apply_linear_outside_extension,
+    build_aligned_radial_block,
     render_linear_dimension,
+    select_r_form_aligned_radial_placement,
+    select_wheel_radius_aligned_angle,
     sync_aligned_radius_block,
 )
 from .dimension_roles import (
@@ -908,7 +911,9 @@ class DualGuideTemplateEngine:
                 if profile.process_type in {"block_to_tile", "block_to_bread"}
                 else (False, True)
             )
+            is_dual_r_form = len(required_upper_flags) >= 2
             for idx, is_upper in enumerate(required_upper_flags):
+                prefer_side = "left" if (is_dual_r_form and is_upper) else "right"
                 if idx == 0 and radius_dim is not None:
                     _update_dual_section_r_form_dimension(
                         doc,
@@ -917,6 +922,8 @@ class DualGuideTemplateEngine:
                         profile.forming_spec.R_form,
                         geometry,
                         upper_arc=is_upper,
+                        prefer_side=prefer_side,
+                        keep_side_of_center=is_dual_r_form,
                     )
                     protected.add(radius_dim)
                 else:
@@ -926,6 +933,8 @@ class DualGuideTemplateEngine:
                         profile.forming_spec.R_form,
                         geometry,
                         upper_arc=is_upper,
+                        prefer_side=prefer_side,
+                        keep_side_of_center=is_dual_r_form,
                     )
                     if added_r is not None:
                         protected.add(added_r)
@@ -2176,49 +2185,31 @@ class DualGuideTemplateEngine:
                     _r80_expected_crown_y(entity) - float(old_target.y),
                 ),
             )
-            center = arc.dxf.center
-            crown_y = _r80_expected_crown_y(arc)
-            dimension.dxf.defpoint = (
-                center.x,
-                center.y,
-                old_center.z,
+            center = (float(arc.dxf.center.x), float(arc.dxf.center.y))
+            start_angle = float(arc.dxf.start_angle) % 360.0
+            end_angle = float(arc.dxf.end_angle) % 360.0
+            prefer_right = float(old_target.x) > float(old_center.x) + 1e-3
+            label = f"R{radius:.2f}"
+            angle_deg = select_wheel_radius_aligned_angle(
+                modelspace.doc,
+                modelspace,
+                arc,
+                radius=float(radius),
+                label=label,
+                dimension=dimension,
+                prefer_right=prefer_right,
+                exclude_dimension=dimension,
             )
-            dimension.dxf.defpoint4 = (
-                float(center.x),
-                crown_y,
-                old_center.z,
-            )
-            dimension.dxf.text = f"R{radius:.2f}"
-            _set_dimension_actual_measurement(dimension, radius)
             set_dimension_role(dimension, WHEEL_RADIUS)
-            _clear_dimension_block_texts(modelspace.doc, dimension)
-            try:
-                dimension.render()
-            except Exception:
-                pass
-            is_upper_wheel = crown_y < float(center.y)
-            target_pt = (float(center.x), crown_y)
-            leader_end = (
-                float(center.x) - 10.0,
-                crown_y + (24.0 if is_upper_wheel else -24.0),
-            )
-            line_deg = degrees(
-                atan2(leader_end[1] - target_pt[1], leader_end[0] - target_pt[0])
-            )
-            text_rotation = ((line_deg + 90.0) % 180.0) - 90.0
-            rot_rad = radians(text_rotation)
-            text_midpoint = (
-                target_pt[0] + (leader_end[0] - target_pt[0]) * 0.65 - sin(rot_rad) * 1.4,
-                target_pt[1] + (leader_end[1] - target_pt[1]) * 0.65 + cos(rot_rad) * 1.4,
-            )
-            sync_aligned_radius_block(
+            build_aligned_radial_block(
+                modelspace.doc,
                 dimension,
-                target_pt,
-                leader_end,
-                text_midpoint,
-                text_rotation,
+                center=center,
+                radius=float(radius),
+                angle_deg=angle_deg,
+                physical_arc_span=(start_angle, end_angle),
+                text_override=label,
             )
-            _set_dimension_block_text(modelspace.doc, dimension, dimension.dxf.text)
 
     def _bind_section_radius_dimensions(self, modelspace: Any) -> None:
         """Bind R-form dimensions to a retained slot arc and keep *D blocks synced."""
@@ -2274,20 +2265,34 @@ class DualGuideTemplateEngine:
                 arc,
                 tolerance=1e-4,
             )
-            if center_err <= 1e-4 and target_on_arc:
+            target_on_ext_arc = (
+                not target_on_arc
+                and center_err <= 1e-4
+                and _dimension_has_valid_concentric_extension_arc(
+                    modelspace.doc,
+                    dimension,
+                    arc,
+                )
+            )
+            if center_err <= 1e-4 and (target_on_arc or target_on_ext_arc):
                 _set_dimension_actual_measurement(dimension, float(arc.dxf.radius))
                 set_dimension_role(dimension, SECTION_R_FORM)
                 continue
             target_pt = _retained_arc_point(arc, fraction=0.5)
-            dimension.dxf.defpoint = (
-                float(center.x),
-                float(center.y),
-                old_center.z,
-            )
-            dimension.dxf.defpoint4 = (target_pt[0], target_pt[1], old_center.z)
-            _set_dimension_actual_measurement(dimension, float(arc.dxf.radius))
+            angle_deg = degrees(atan2(target_pt[1] - float(center.y), target_pt[0] - float(center.x))) % 360.0
             set_dimension_role(dimension, SECTION_R_FORM)
-            _resync_radius_block_to_target(dimension, target_pt)
+            build_aligned_radial_block(
+                modelspace.doc,
+                dimension,
+                center=(float(center.x), float(center.y)),
+                radius=float(arc.dxf.radius),
+                angle_deg=angle_deg,
+                physical_arc_span=(
+                    float(arc.dxf.start_angle) % 360.0,
+                    float(arc.dxf.end_angle) % 360.0,
+                ),
+                text_override=f"R{float(arc.dxf.radius):.2f}",
+            )
 
     def _remove_unexplained_release_side_dimensions(self, doc: Any, modelspace: Any) -> dict[str, Any]:
         removed = []
@@ -3244,35 +3249,39 @@ def _apply_dual_r_form_geometry(
     geometry: Any,
     *,
     upper_arc: bool,
+    prefer_side: str = "right",
+    keep_side_of_center: bool = False,
 ) -> None:
-    target, leader_end, text_midpoint, text_rotation = _dual_section_r_form_layout(
-        arc,
+    center = (float(arc.dxf.center.x), float(arc.dxf.center.y))
+    label = f"R{float(radius):.2f}"
+    angle_deg, arc_span = select_r_form_aligned_radial_placement(
+        doc,
+        doc.modelspace(),
         geometry,
-        upper_arc=upper_arc,
+        center=center,
+        radius=float(radius),
+        is_lower=not upper_arc,
+        label=label,
+        dimension=dimension,
+        prefer_side=prefer_side,
+        keep_side_of_center=keep_side_of_center,
+        exclude_dimension=dimension,
     )
-    center = arc.dxf.center
-    old_z = float(dimension.dxf.defpoint.z) if dimension.dxf.hasattr("defpoint") else 0.0
-    dimension.dxf.defpoint = (float(center.x), float(center.y), old_z)
-    dimension.dxf.defpoint4 = (target[0], target[1], old_z)
-    dimension.dxf.dimtype = (int(dimension.dxf.dimtype) & ~0x0F) | 4
-    label = f"R{radius:.2f}"
-    dimension.dxf.text = label
-    dimension.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], old_z)
-    _set_dimension_actual_measurement(dimension, radius)
+    if arc_span is None:
+        arc_span = (
+            float(arc.dxf.start_angle) % 360.0,
+            float(arc.dxf.end_angle) % 360.0,
+        )
     set_dimension_role(dimension, SECTION_R_FORM)
-    _clear_dimension_block_texts(doc, dimension)
-    try:
-        dimension.render()
-    except Exception:
-        pass
-    sync_aligned_radius_block(
+    build_aligned_radial_block(
+        doc,
         dimension,
-        target,
-        leader_end,
-        text_midpoint,
-        text_rotation,
+        center=center,
+        radius=float(radius),
+        angle_deg=angle_deg,
+        physical_arc_span=arc_span,
+        text_override=label,
     )
-    _set_dimension_block_text(doc, dimension, label)
 
 
 def _update_dual_section_r_form_dimension(
@@ -3283,6 +3292,8 @@ def _update_dual_section_r_form_dimension(
     geometry: Any,
     *,
     upper_arc: bool,
+    prefer_side: str = "right",
+    keep_side_of_center: bool = False,
 ) -> None:
     arc = _select_dual_section_main_arc(
         modelspace,
@@ -3297,6 +3308,8 @@ def _update_dual_section_r_form_dimension(
             radius,
             geometry,
             upper_arc=upper_arc,
+            prefer_side=prefer_side,
+            keep_side_of_center=keep_side_of_center,
         )
         set_dimension_role(dimension, SECTION_R_FORM)
         return
@@ -3307,6 +3320,8 @@ def _update_dual_section_r_form_dimension(
         radius,
         geometry,
         upper_arc=upper_arc,
+        prefer_side=prefer_side,
+        keep_side_of_center=keep_side_of_center,
     )
 
 
@@ -3317,6 +3332,8 @@ def _add_dual_section_r_form_dimension(
     geometry: Any,
     *,
     upper_arc: bool,
+    prefer_side: str = "right",
+    keep_side_of_center: bool = False,
 ):
     arc = _select_dual_section_main_arc(
         modelspace,
@@ -3326,22 +3343,18 @@ def _add_dual_section_r_form_dimension(
     )
     if arc is None:
         return None
-    target, _, text_midpoint, _ = _dual_section_r_form_layout(
-        arc,
-        geometry,
-        upper_arc=upper_arc,
-    )
     center = (float(arc.dxf.center.x), float(arc.dxf.center.y))
-    angle = degrees(atan2(target[1] - center[1], target[0] - center[0])) % 360.0
-    label = f"R{radius:.2f}"
+    start_angle = float(arc.dxf.start_angle) % 360.0
+    label = f"R{float(radius):.2f}"
+    # Match archived dual-section radial text scale (~1.0-1.5 mm) rather than 3.5 mm side scale.
     dim = modelspace.add_radius_dim(
         center=center,
         radius=radius,
-        angle=angle,
-        location=text_midpoint,
+        angle=start_angle,
+        location=(geometry.outer_right + 4.0, geometry.outer_top),
         text=label,
         dimstyle=TEMPLATE_DIMENSION_STYLE,
-        override={"dimtxt": TEMPLATE_DIMENSION_TEXT_HEIGHT},
+        override={"dimtxt": 1.0, "dimasz": 1.0, "dimgap": 0.5, "dimexe": 1.0},
         dxfattribs={"layer": DIMENSION_LAYER},
     )
     dim.render()
@@ -3353,6 +3366,8 @@ def _add_dual_section_r_form_dimension(
         radius,
         geometry,
         upper_arc=upper_arc,
+        prefer_side=prefer_side,
+        keep_side_of_center=keep_side_of_center,
     )
     return dimension
 
@@ -3680,6 +3695,56 @@ def _side_view_dimension_audit(
     return audit
 
 
+def _dimension_has_valid_concentric_extension_arc(
+    doc: Any,
+    dimension: Any,
+    physical_arc: Any,
+    *,
+    tolerance: float = 0.01,
+) -> bool:
+    if doc is None or not dimension.dxf.hasattr("geometry"):
+        return False
+    bname = dimension.dxf.geometry
+    if not bname or bname not in doc.blocks:
+        return False
+    center = physical_arc.dxf.center
+    cx, cy = float(center.x), float(center.y)
+    radius = float(physical_arc.dxf.radius)
+    dp4 = dimension.dxf.defpoint4
+    px, py = float(dp4.x), float(dp4.y)
+    if abs(hypot(px - cx, py - cy) - radius) > tolerance:
+        return False
+    phys_start = float(physical_arc.dxf.start_angle) % 360.0
+    phys_end = float(physical_arc.dxf.end_angle) % 360.0
+    dp4_angle = degrees(atan2(py - cy, px - cx)) % 360.0
+    ang_tol_deg = degrees(0.02 / max(radius, 1e-6))
+
+    def _ang_diff(a: float, b: float) -> float:
+        d = abs((a - b) % 360.0)
+        return min(d, 360.0 - d)
+
+    def _on_arc(ang: float, s: float, e: float) -> bool:
+        sw = (e - s) % 360.0
+        rel = (ang - s) % 360.0
+        return rel <= sw + ang_tol_deg or rel >= 360.0 - ang_tol_deg
+
+    for ent in doc.blocks[bname]:
+        if ent.dxftype() != "ARC":
+            continue
+        ec = ent.dxf.center
+        if hypot(float(ec.x) - cx, float(ec.y) - cy) > tolerance:
+            continue
+        if abs(float(ent.dxf.radius) - radius) > tolerance:
+            continue
+        es = float(ent.dxf.start_angle) % 360.0
+        ee = float(ent.dxf.end_angle) % 360.0
+        if not _on_arc(dp4_angle, es, ee):
+            continue
+        if _ang_diff(ee, phys_start) <= ang_tol_deg or _ang_diff(es, phys_end) <= ang_tol_deg:
+            return True
+    return False
+
+
 def _r80_radius_dimension_audit(
     modelspace: Any,
     wheel_radius: float,
@@ -3717,13 +3782,41 @@ def _r80_radius_dimension_audit(
                 float(entity.dxf.center.y) - float(center.y),
             ),
         )
-        expected = (
-            float(arc.dxf.center.x),
-            _r80_expected_crown_y(arc),
+        cx, cy = float(arc.dxf.center.x), float(arc.dxf.center.y)
+        r = float(arc.dxf.radius)
+        center_error = hypot(float(center.x) - cx, float(center.y) - cy)
+        tx, ty = float(target.x), float(target.y)
+        radial_error = abs(hypot(tx - cx, ty - cy) - r)
+        on_physical_arc = _point_on_arc_within_tolerance(tx, ty, arc, tolerance=0.001)
+        on_extension_arc = (
+            not on_physical_arc
+            and center_error <= 0.01
+            and _dimension_has_valid_concentric_extension_arc(
+                modelspace.doc,
+                dimension,
+                arc,
+                tolerance=0.01,
+            )
         )
-        error = hypot(
-            float(target.x) - expected[0],
-            float(target.y) - expected[1],
+        if on_physical_arc:
+            error = max(center_error, radial_error)
+            bound = error <= 0.001
+        elif on_extension_arc:
+            error = max(center_error, radial_error)
+            bound = error <= 0.01
+        else:
+            # Clamp to nearest physical arc endpoint for diagnostic error reporting.
+            p_start = (float(arc.start_point.x), float(arc.start_point.y))
+            p_end = (float(arc.end_point.x), float(arc.end_point.y))
+            endpoint_err = min(
+                hypot(tx - p_start[0], ty - p_start[1]),
+                hypot(tx - p_end[0], ty - p_end[1]),
+            )
+            error = max(center_error, endpoint_err)
+            bound = False
+        expected = (
+            cx,
+            _r80_expected_crown_y(arc),
         )
         audit.append(
             {
@@ -3733,11 +3826,11 @@ def _r80_radius_dimension_audit(
                     round(expected[1], 3),
                 ],
                 "radius_target_point": [
-                    round(float(target.x), 3),
-                    round(float(target.y), 3),
+                    round(tx, 3),
+                    round(ty, 3),
                 ],
                 "point_error": round(error, 6),
-                "is_bound_to_wheel_crown": error <= 0.001,
+                "is_bound_to_wheel_crown": bound,
             }
         )
     return audit
