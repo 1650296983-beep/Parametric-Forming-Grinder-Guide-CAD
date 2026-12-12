@@ -71,7 +71,7 @@ declare const __APP_VERSION__: string | undefined;
 const FALLBACK_APP_VERSION =
   typeof __APP_VERSION__ === "string" && __APP_VERSION__
     ? __APP_VERSION__
-    : "1.3.1";
+    : "1.3.2";
 
 type Page = "workspace" | "history" | "templates" | "rules" | "settings";
 type ThemeMode = "system" | "light" | "dark";
