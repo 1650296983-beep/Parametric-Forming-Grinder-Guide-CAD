@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan2, ceil, degrees, hypot, isfinite
+from math import atan2, ceil, cos, degrees, hypot, isfinite, radians, sin
 from typing import Any
 
 from ezdxf.math import Vec3
+from ezdxf.tools.text import plain_text
 
 from .annotation_metrics import annotation_text_extents
 from .dimension_roles import SECTION_CENTER_OPENING, get_dimension_role
@@ -606,6 +607,21 @@ def _sync_linear_dimension_tail(
                 pos_arrow_outer = max(pos_arrow_outer or max(coords), max(coords))
             if min(coords) < ext_min - 0.1 and max(coords) <= ext_min + 0.05:
                 neg_arrow_outer = min(neg_arrow_outer or min(coords), min(coords))
+        elif entity.dxftype() == "INSERT" and entity.dxf.hasattr("insert"):
+            ins = entity.dxf.insert
+            rot_rad = radians(float(entity.dxf.get("rotation", 0.0) or 0.0))
+            scale = abs(float(entity.dxf.get("xscale", 1.0) or 1.0))
+            if scale <= 1e-6:
+                continue
+            tip_c = float(ins.x) if is_horizontal else float(ins.y)
+            base_x = float(ins.x) - cos(rot_rad) * scale
+            base_y = float(ins.y) - sin(rot_rad) * scale
+            base_c = base_x if is_horizontal else base_y
+            c_min, c_max = sorted((tip_c, base_c))
+            if c_max > ext_max + 0.1 and c_min >= ext_max - 0.05:
+                pos_arrow_outer = max(pos_arrow_outer or c_max, c_max)
+            if c_min < ext_min - 0.1 and c_max <= ext_min + 0.05:
+                neg_arrow_outer = min(neg_arrow_outer or c_min, c_min)
 
     line_attribs: dict[str, Any] = {}
     pos_tail_starts: list[float] = []
@@ -632,7 +648,7 @@ def _sync_linear_dimension_tail(
         if not line_attribs:
             line_attribs = {
                 key: entity.dxf.get(key)
-                for key in ("color", "linetype", "lineweight")
+                for key in ("layer", "color", "linetype", "lineweight")
                 if entity.dxf.hasattr(key)
             }
         if c0 >= ext_max - 1e-3 and c1 > ext_max + 1e-3:
@@ -683,6 +699,150 @@ def _sync_linear_dimension_tail(
             block.add_line((dim_coord, neg_start, 0.0), (dim_coord, stem_end, 0.0), dxfattribs=line_attribs)
 
 
+def _relocate_linear_block_in_place(
+    dimension: Any,
+    block: Any,
+    axis: str,
+    old_defpoint: Vec3,
+    perp_delta: float,
+) -> None:
+    """Relocate a linear dimension's existing *D block in-place by perp_delta.
+
+    Preserves exact original arrowhead geometry/blocks, extension-line gaps and
+    overshoots, font, height, and colors while keeping defpoint2/defpoint3
+    100% locked.
+    """
+    is_horizontal = axis == "y"
+    p2 = dimension.dxf.defpoint2
+    p3 = dimension.dxf.defpoint3
+    p2_xy = (float(p2.x), float(p2.y))
+    p3_xy = (float(p3.x), float(p3.y))
+    old_dp_xy = (float(old_defpoint.x), float(old_defpoint.y))
+
+    old_dim_coord = old_dp_xy[1] if is_horizontal else old_dp_xy[0]
+    new_dim_coord = old_dim_coord + perp_delta
+    p2_para, p2_perp = (p2_xy[0], p2_xy[1]) if is_horizontal else (p2_xy[1], p2_xy[0])
+    p3_para, p3_perp = (p3_xy[0], p3_xy[1]) if is_horizontal else (p3_xy[1], p3_xy[0])
+    perp_dx = 0.0 if is_horizontal else perp_delta
+    perp_dy = perp_delta if is_horizontal else 0.0
+
+    locked_p2 = False
+    locked_p3 = False
+    for entity in block:
+        kind = entity.dxftype()
+        if kind == "POINT" and entity.dxf.hasattr("location"):
+            loc = entity.dxf.location
+            lx, ly, lz = float(loc.x), float(loc.y), float(loc.z)
+            if not locked_p2 and hypot(lx - p2_xy[0], ly - p2_xy[1]) <= 1e-3:
+                locked_p2 = True
+                continue
+            if not locked_p3 and hypot(lx - p3_xy[0], ly - p3_xy[1]) <= 1e-3:
+                locked_p3 = True
+                continue
+            if hypot(lx - old_dp_xy[0], ly - old_dp_xy[1]) <= 1e-3:
+                entity.dxf.location = Vec3(lx + perp_dx, ly + perp_dy, lz)
+            continue
+
+        if kind == "LINE":
+            start = entity.dxf.start
+            end = entity.dxf.end
+            sx, sy, sz = float(start.x), float(start.y), float(start.z)
+            ex, ey, ez = float(end.x), float(end.y), float(end.z)
+            s_para, s_perp = (sx, sy) if is_horizontal else (sy, sx)
+            e_para, e_perp = (ex, ey) if is_horizontal else (ey, ex)
+            avg_para = (s_para + e_para) / 2.0
+            dist_p2 = abs(avg_para - p2_para)
+            dist_p3 = abs(avg_para - p3_para)
+            is_extension = (
+                abs(s_para - e_para) <= 0.02
+                and abs(s_perp - e_perp) > 1e-4
+                and min(dist_p2, dist_p3) <= 0.05
+            )
+            if is_extension:
+                ref_perp = p2_perp if dist_p2 <= dist_p3 else p3_perp
+                old_dir = old_dim_coord - ref_perp
+                if abs(old_dir) > 1e-6:
+                    old_sign = 1.0 if old_dir > 0.0 else -1.0
+                    s_proj = (s_perp - ref_perp) * old_sign
+                    e_proj = (e_perp - ref_perp) * old_sign
+                    start_is_outer = s_proj > e_proj
+                else:
+                    start_is_outer = abs(s_perp - ref_perp) > abs(e_perp - ref_perp)
+                    outer_tmp = s_perp if start_is_outer else e_perp
+                    inner_tmp = e_perp if start_is_outer else s_perp
+                    old_sign = 1.0 if (outer_tmp - inner_tmp) >= 0.0 else -1.0
+
+                outer_perp = s_perp if start_is_outer else e_perp
+                inner_perp = e_perp if start_is_outer else s_perp
+                orig_gap = (inner_perp - ref_perp) * old_sign
+                orig_overshoot = (outer_perp - old_dim_coord) * old_sign
+
+                new_dir = new_dim_coord - ref_perp
+                if abs(new_dir) <= 1e-6:
+                    new_sign = old_sign
+                else:
+                    new_sign = 1.0 if new_dir > 0.0 else -1.0
+
+                if new_sign == old_sign:
+                    if orig_gap <= 0.0 or abs(new_dir) >= orig_gap:
+                        new_inner_perp = inner_perp
+                    else:
+                        new_inner_perp = ref_perp + new_sign * max(0.0, abs(new_dir))
+                else:
+                    flipped_gap = min(max(0.0, orig_gap), max(0.0, abs(new_dir)))
+                    new_inner_perp = ref_perp + new_sign * flipped_gap
+
+                new_outer_perp = new_dim_coord + new_sign * orig_overshoot
+                new_s_perp = new_outer_perp if start_is_outer else new_inner_perp
+                new_e_perp = new_inner_perp if start_is_outer else new_outer_perp
+                if is_horizontal:
+                    entity.dxf.start = Vec3(sx, new_s_perp, sz)
+                    entity.dxf.end = Vec3(ex, new_e_perp, ez)
+                else:
+                    entity.dxf.start = Vec3(new_s_perp, sy, sz)
+                    entity.dxf.end = Vec3(new_e_perp, ey, ez)
+            else:
+                entity.dxf.start = Vec3(sx + perp_dx, sy + perp_dy, sz)
+                entity.dxf.end = Vec3(ex + perp_dx, ey + perp_dy, ez)
+            continue
+
+        if kind == "SOLID":
+            for attr in ("vtx0", "vtx1", "vtx2", "vtx3"):
+                if entity.dxf.hasattr(attr):
+                    v = entity.dxf.get(attr)
+                    entity.dxf.set(
+                        attr,
+                        Vec3(float(v.x) + perp_dx, float(v.y) + perp_dy, float(v.z)),
+                    )
+            continue
+
+        if kind == "INSERT" and entity.dxf.hasattr("insert"):
+            ins = entity.dxf.insert
+            entity.dxf.insert = Vec3(
+                float(ins.x) + perp_dx,
+                float(ins.y) + perp_dy,
+                float(ins.z),
+            )
+            continue
+
+        if kind in {"ARC", "CIRCLE"} and entity.dxf.hasattr("center"):
+            ctr = entity.dxf.center
+            entity.dxf.center = Vec3(
+                float(ctr.x) + perp_dx,
+                float(ctr.y) + perp_dy,
+                float(ctr.z),
+            )
+
+    _shift_block_text_entities(block, perp_dx, perp_dy)
+    if dimension.dxf.hasattr("text_midpoint"):
+        tm = dimension.dxf.text_midpoint
+        dimension.dxf.text_midpoint = Vec3(
+            float(tm.x) + perp_dx,
+            float(tm.y) + perp_dy,
+            float(tm.z),
+        )
+
+
 def _apply_linear_custom_offset(
     doc: Any,
     dimension: Any,
@@ -690,7 +850,13 @@ def _apply_linear_custom_offset(
     dy: float,
     axis: str,
 ) -> bool:
-    """Apply a CAD-safe (dx, dy) offset to a linear dimension without touching defpoint2/3."""
+    """Apply a CAD-safe (dx, dy) offset to a linear dimension without touching defpoint2/3.
+
+    Uses QCAD-style in-place relocation of the existing *D block whenever a
+    valid block is present so arrowhead size/shape, extension-line gaps and
+    overshoots, fonts, and colors stay 100% preserved without visual jumps or
+    spurious tails on pure perpendicular drags.
+    """
     if not (
         dimension.dxf.hasattr("defpoint")
         and dimension.dxf.hasattr("defpoint2")
@@ -698,14 +864,69 @@ def _apply_linear_custom_offset(
     ):
         return False
 
+    is_horizontal = axis == "y"
+    perp_delta = dy if is_horizontal else dx
+    para_delta = dx if is_horizontal else dy
+    if abs(perp_delta) < CUSTOM_OFFSET_EPS and abs(para_delta) < CUSTOM_OFFSET_EPS:
+        return False
+
     orig_defpoint = Vec3(dimension.dxf.defpoint)
+    name = dimension.dxf.get("geometry")
+    has_block = bool(name and name in doc.blocks and len(doc.blocks[name]) > 0)
+
+    if has_block:
+        block = doc.blocks[name]
+        if abs(perp_delta) >= CUSTOM_OFFSET_EPS:
+            if is_horizontal:
+                dimension.dxf.defpoint = Vec3(
+                    float(orig_defpoint.x),
+                    float(orig_defpoint.y) + dy,
+                    float(orig_defpoint.z),
+                )
+            else:
+                dimension.dxf.defpoint = Vec3(
+                    float(orig_defpoint.x) + dx,
+                    float(orig_defpoint.y),
+                    float(orig_defpoint.z),
+                )
+            _relocate_linear_block_in_place(
+                dimension,
+                block,
+                axis,
+                orig_defpoint,
+                perp_delta,
+            )
+
+        if abs(para_delta) >= CUSTOM_OFFSET_EPS:
+            para_dx = para_delta if is_horizontal else 0.0
+            para_dy = 0.0 if is_horizontal else para_delta
+            _shift_block_text_entities(block, para_dx, para_dy)
+            if dimension.dxf.hasattr("text_midpoint"):
+                tm = dimension.dxf.text_midpoint
+                dimension.dxf.text_midpoint = Vec3(
+                    float(tm.x) + para_dx,
+                    float(tm.y) + para_dy,
+                    float(tm.z),
+                )
+            else:
+                cur_pos = _primary_text_position(doc, dimension)
+                if cur_pos is not None:
+                    dimension.dxf.text_midpoint = Vec3(
+                        cur_pos[0],
+                        cur_pos[1],
+                        float(orig_defpoint.z),
+                    )
+            dimension.dxf.dimtype = int(dimension.dxf.dimtype) | 128
+            _sync_linear_dimension_tail(doc, dimension, axis)
+        return True
+
+    # Fallback ONLY when the *D block is missing or empty.
     text_payload = _capture_texts(doc, dimension)
     before_text_pos = _primary_text_position(doc, dimension)
     custom_layout = getattr(dimension, "_cad_custom_dimension_layout", None)
-    perp_delta = dy if axis == "y" else dx
 
     if abs(perp_delta) >= CUSTOM_OFFSET_EPS:
-        if axis == "y":
+        if is_horizontal:
             dimension.dxf.defpoint = Vec3(
                 float(orig_defpoint.x),
                 float(orig_defpoint.y) + dy,
@@ -739,28 +960,28 @@ def _apply_linear_custom_offset(
         return abs(perp_delta) >= CUSTOM_OFFSET_EPS
     block = doc.blocks[name]
 
-    current_text_pos = _primary_text_position(doc, dimension)
-    if before_text_pos is not None and current_text_pos is not None:
-        target_tx = before_text_pos[0] + dx
-        target_ty = before_text_pos[1] + dy
-        shift_x = target_tx - current_text_pos[0]
-        shift_y = target_ty - current_text_pos[1]
-        if abs(shift_x) >= 1e-6 or abs(shift_y) >= 1e-6:
-            _shift_block_text_entities(block, shift_x, shift_y)
-        dimension.dxf.text_midpoint = Vec3(target_tx, target_ty, float(orig_defpoint.z))
-    elif current_text_pos is not None:
-        para_dx = dx if axis == "y" else 0.0
-        para_dy = dy if axis == "x" else 0.0
-        if abs(para_dx) >= 1e-6 or abs(para_dy) >= 1e-6:
-            _shift_block_text_entities(block, para_dx, para_dy)
-        dimension.dxf.text_midpoint = Vec3(
-            current_text_pos[0] + para_dx,
-            current_text_pos[1] + para_dy,
-            float(orig_defpoint.z),
-        )
-
-    dimension.dxf.dimtype = int(dimension.dxf.dimtype) | 128
-    _sync_linear_dimension_tail(doc, dimension, axis)
+    if abs(para_delta) >= CUSTOM_OFFSET_EPS:
+        current_text_pos = _primary_text_position(doc, dimension)
+        if before_text_pos is not None and current_text_pos is not None:
+            target_tx = before_text_pos[0] + dx
+            target_ty = before_text_pos[1] + dy
+            shift_x = target_tx - current_text_pos[0]
+            shift_y = target_ty - current_text_pos[1]
+            if abs(shift_x) >= 1e-6 or abs(shift_y) >= 1e-6:
+                _shift_block_text_entities(block, shift_x, shift_y)
+            dimension.dxf.text_midpoint = Vec3(target_tx, target_ty, float(orig_defpoint.z))
+        elif current_text_pos is not None:
+            para_dx = para_delta if is_horizontal else 0.0
+            para_dy = 0.0 if is_horizontal else para_delta
+            if abs(para_dx) >= 1e-6 or abs(para_dy) >= 1e-6:
+                _shift_block_text_entities(block, para_dx, para_dy)
+            dimension.dxf.text_midpoint = Vec3(
+                current_text_pos[0] + para_dx,
+                current_text_pos[1] + para_dy,
+                float(orig_defpoint.z),
+            )
+        dimension.dxf.dimtype = int(dimension.dxf.dimtype) | 128
+        _sync_linear_dimension_tail(doc, dimension, axis)
     return True
 
 
@@ -809,11 +1030,6 @@ def _translate_dimension(
     return True
 
 
-def _point_near(point: Any, anchors: list[tuple[float, float]], tol: float = 0.02) -> bool:
-    px, py = float(point.x), float(point.y)
-    return any(hypot(px - ax, py - ay) <= tol for ax, ay in anchors)
-
-
 def _solid_arrow_geometry(
     entity: Any,
 ) -> tuple[tuple[float, float], tuple[float, float], float, float, float] | None:
@@ -848,30 +1064,165 @@ def _solid_arrow_geometry(
     return tip, base_mid, arrow_len, half_w, z
 
 
-def _realign_solid_arrow(
-    entity: Any,
+def _add_solid_arrow(
+    block: Any,
     tip: tuple[float, float],
-    free_end: tuple[float, float],
+    dir_to_base: tuple[float, float],
     arrow_len: float,
     half_w: float,
     z: float,
-) -> tuple[float, float] | None:
-    dx = free_end[0] - tip[0]
-    dy = free_end[1] - tip[1]
-    length = hypot(dx, dy)
-    if length <= 1e-9:
-        return None
-    ux = dx / length
-    uy = dy / length
+    dxfattribs: dict[str, Any],
+) -> tuple[float, float]:
+    """Add a filled triangular SOLID arrowhead with tip pinned at ``tip``."""
+    ux, uy = dir_to_base
+    norm = hypot(ux, uy)
+    if norm <= 1e-9:
+        ux, uy = 1.0, 0.0
+    else:
+        ux, uy = ux / norm, uy / norm
     base_x = tip[0] + ux * arrow_len
     base_y = tip[1] + uy * arrow_len
     px = -uy * half_w
     py = ux * half_w
-    entity.dxf.vtx0 = (tip[0], tip[1], z)
-    entity.dxf.vtx1 = (base_x + px, base_y + py, z)
-    entity.dxf.vtx2 = (base_x - px, base_y - py, z)
-    entity.dxf.vtx3 = (base_x - px, base_y - py, z)
+    block.add_solid(
+        [
+            (tip[0], tip[1], z),
+            (base_x + px, base_y + py, z),
+            (base_x - px, base_y - py, z),
+            (base_x - px, base_y - py, z),
+        ],
+        dxfattribs=dxfattribs,
+    )
     return (base_x, base_y)
+
+
+def _measure_horizontal_text_width(
+    text_entity: Any | None,
+    text_str: str,
+    text_height: float,
+) -> float:
+    """Measure clean horizontal text width using STIX metrics with safe fallback."""
+    if text_entity is not None:
+        try:
+            probe = text_entity.copy()
+            probe.dxf.rotation = 0.0
+            if probe.dxftype() == "MTEXT" and probe.dxf.hasattr("text_direction"):
+                probe.dxf.discard("text_direction")
+            extent = annotation_text_extents(probe)
+            if extent.has_data and float(extent.size.x) > 1e-4:
+                return float(extent.size.x)
+        except Exception:
+            pass
+    cleaned = plain_text(text_str).strip() if text_str else ""
+    return max(len(cleaned) * text_height * 0.68, text_height * 2.5)
+
+
+def _compute_radial_dogleg_geometry(
+    *,
+    is_diameter: bool,
+    defpoint_xy: tuple[float, float],
+    defpoint4_xy: tuple[float, float],
+    target_text_xy: tuple[float, float],
+    text_width: float,
+    text_height: float,
+    arrow_len: float,
+) -> dict[str, Any] | None:
+    """Compute GB/T 4458.4 / QCAD / FreeCAD TechDraw dogleg leader geometry."""
+    tx, ty = target_text_xy
+    if is_diameter:
+        p1 = defpoint_xy
+        p2 = defpoint4_xy
+        diam = hypot(p2[0] - p1[0], p2[1] - p1[1])
+        radius = diam / 2.0
+        if radius <= 1e-9:
+            return None
+        center = ((p1[0] + p2[0]) / 2.0, (p1[1] + p2[1]) / 2.0)
+        u = ((p2[0] - p1[0]) / diam, (p2[1] - p1[1]) / diam)
+        if (tx - center[0]) * u[0] + (ty - center[1]) * u[1] >= 0.0:
+            p_outer, p_other = p2, p1
+            u_out = u
+        else:
+            p_outer, p_other = p1, p2
+            u_out = (-u[0], -u[1])
+        p_attach = p_outer
+        ray = u_out
+    else:
+        center = defpoint_xy
+        p_arc = defpoint4_xy
+        radius = hypot(p_arc[0] - center[0], p_arc[1] - center[1])
+        if radius <= 1e-9:
+            return None
+        u_out = ((p_arc[0] - center[0]) / radius, (p_arc[1] - center[1]) / radius)
+        p_attach = p_arc
+        dot_out = (tx - p_arc[0]) * u_out[0] + (ty - p_arc[1]) * u_out[1]
+        ray = u_out if dot_out >= 0.0 else (-u_out[0], -u_out[1])
+        p1, p2 = center, p_arc
+        diam = 2.0 * radius
+        u = u_out
+        p_outer, p_other = p_arc, center
+
+    text_gap = max(0.55, text_height * 0.25)
+    shelf_pad = max(0.8, text_height * 0.35)
+    shelf_len = text_width + 2.0 * shelf_pad
+    ey = ty - text_gap - 0.5 * text_height
+    min_lead = max(arrow_len * 0.8, 1.5)
+
+    use_radial_ray = False
+    elbow_x = 0.0
+    side = 1.0 if tx >= p_attach[0] else -1.0
+    if (is_diameter or radius > 5.0) and abs(ray[1]) >= 0.22:
+        t_hit = (ey - p_attach[1]) / ray[1]
+        if min_lead < t_hit <= 45.0:
+            cand_ex = p_attach[0] + t_hit * ray[0]
+            if abs(ray[0]) > 0.5:
+                cand_side = 1.0 if ray[0] > 0.0 else -1.0
+                ray_side_ok = cand_side * (tx - cand_ex) >= 0.0
+            else:
+                cand_side = 1.0 if tx >= cand_ex else -1.0
+                ray_side_ok = True
+            if ray_side_ok:
+                use_radial_ray = True
+                elbow_x = cand_ex
+                side = cand_side
+
+    if use_radial_ray:
+        reach = max(shelf_len, side * (tx - elbow_x) + text_width * 0.5 + shelf_pad)
+        shelf_end_x = elbow_x + side * reach
+        half_span = text_width * 0.5 + shelf_pad
+        if side > 0.0:
+            text_cx = max(elbow_x + half_span, min(shelf_end_x - half_span, tx))
+        else:
+            text_cx = max(shelf_end_x + half_span, min(elbow_x - half_span, tx))
+    else:
+        side = 1.0 if tx >= p_attach[0] else -1.0
+        ex_raw = tx - side * (shelf_len * 0.5)
+        if side > 0.0:
+            elbow_x = max(ex_raw, p_attach[0] + min_lead)
+        else:
+            elbow_x = min(ex_raw, p_attach[0] - min_lead)
+        shelf_end_x = elbow_x + side * shelf_len
+        text_cx = (elbow_x + shelf_end_x) / 2.0
+
+    text_cy = ey + text_gap + 0.5 * text_height
+    return {
+        "is_diameter": is_diameter,
+        "center": center,
+        "radius": radius,
+        "diameter": diam,
+        "p1": p1,
+        "p2": p2,
+        "u": u,
+        "u_out": u_out,
+        "p_outer": p_outer,
+        "p_other": p_other,
+        "p_attach": p_attach,
+        "ray": ray,
+        "use_radial_ray": use_radial_ray,
+        "side": side,
+        "elbow": (elbow_x, ey),
+        "shelf_end": (shelf_end_x, ey),
+        "text_center": (text_cx, text_cy),
+    }
 
 
 def _translate_radial_dimension_text(
@@ -881,178 +1232,304 @@ def _translate_radial_dimension_text(
     *,
     delta_x: float = 0.0,
 ) -> bool:
-    """Shift radial/diameter text in 2D and realign external leader without moving defpoints."""
+    """Rebuild radial/diameter *D block with standard GB/T 4458.4 dogleg geometry.
+
+    Keeps defpoint and defpoint4 100% locked while reconstructing arrowheads,
+    leader, elbow, horizontal landing shelf, and horizontal text cleanly.
+    """
+    if not (dimension.dxf.hasattr("defpoint") and dimension.dxf.hasattr("defpoint4")):
+        return False
+
     name = dimension.dxf.get("geometry")
     if not name or name not in doc.blocks:
-        return False
+        try:
+            dimension.render()
+        except Exception:
+            return False
+        name = dimension.dxf.get("geometry")
+        if not name or name not in doc.blocks:
+            return False
+
     dimtype = int(dimension.dxf.get("dimtype", 0)) & 15
     is_diameter = dimtype == 3
-
-    center_anchors: list[tuple[float, float]] = []
-    target_anchors: list[tuple[float, float]] = []
-    if dimension.dxf.hasattr("defpoint"):
-        pt = dimension.dxf.defpoint
-        pt_xy = (float(pt.x), float(pt.y))
-        if is_diameter:
-            target_anchors.append(pt_xy)
-        else:
-            center_anchors.append(pt_xy)
-    if dimension.dxf.hasattr("defpoint4"):
-        pt = dimension.dxf.defpoint4
-        target_anchors.append((float(pt.x), float(pt.y)))
-
-    if dimension.dxf.hasattr("text_midpoint"):
-        midpoint = dimension.dxf.text_midpoint
-        dimension.dxf.text_midpoint = Vec3(
-            float(midpoint.x) + delta_x,
-            float(midpoint.y) + delta_y,
-            float(midpoint.z),
-        )
-    dimension.dxf.dimtype = int(dimension.dxf.dimtype) | 128
-
     block = doc.blocks[name]
-    solid_arrows: list[tuple[Any, tuple[float, float], tuple[float, float], float, float, float]] = []
-    if not is_diameter:
-        for entity in block:
-            if entity.dxftype() == "SOLID":
-                geom = _solid_arrow_geometry(entity)
-                if geom is not None:
-                    solid_arrows.append((entity, *geom))
 
-    moved = _shift_block_text_entities(block, delta_x, delta_y)
+    # Locate original text center before rebuilding.
+    orig_bounds = _text_bounds(doc, dimension)
+    if orig_bounds is not None:
+        orig_tx = (orig_bounds[0] + orig_bounds[2]) / 2.0
+        orig_ty = (orig_bounds[1] + orig_bounds[3]) / 2.0
+    else:
+        primary_pos = _primary_text_position(doc, dimension)
+        if primary_pos is None:
+            return False
+        orig_tx, orig_ty = primary_pos[0], primary_pos[1]
 
-    leader_target: tuple[float, float] | None = None
-    old_leader_free_end: tuple[float, float] | None = None
-    leader_free_end: tuple[float, float] | None = None
-    realigned_solids: set[int] = set()
+    # Capture original text string, font style, height, colors, layers, and arrow size.
+    primary_text_entity: Any | None = None
+    text_str = ""
+    text_height = 0.0
+    text_style = ""
+    text_color: Any = 256
+    text_layer = str(dimension.dxf.get("layer", "0") or "0")
+
+    line_attribs: dict[str, Any] = {}
+    arrow_attribs: dict[str, Any] = {}
+    point_layer = ""
+    measured_arrow: tuple[float, float] | None = None
 
     for entity in block:
-        if entity.dxftype() != "LINE":
-            continue
-        start = entity.dxf.start
-        end = entity.dxf.end
-        start_at_center = _point_near(start, center_anchors)
-        end_at_center = _point_near(end, center_anchors)
-        if start_at_center or end_at_center:
-            # Internal radius bar from arc center toward arrow tip/base: leave pinned
-            # to avoid detaching it from the arrowhead on defpoint4.
-            continue
+        kind = entity.dxftype()
+        if primary_text_entity is None and kind in {"MTEXT", "TEXT"}:
+            primary_text_entity = entity
+            text_str = (
+                str(entity.text or "")
+                if kind == "MTEXT"
+                else str(entity.dxf.text or "")
+            )
+            raw_h = (
+                entity.dxf.get("char_height", 0.0)
+                if kind == "MTEXT"
+                else entity.dxf.get("height", 0.0)
+            )
+            try:
+                text_height = float(raw_h or 0.0)
+            except (TypeError, ValueError):
+                text_height = 0.0
+            text_style = str(entity.dxf.get("style", "") or "")
+            if entity.dxf.hasattr("color"):
+                text_color = entity.dxf.get("color")
+            if entity.dxf.hasattr("layer"):
+                text_layer = str(entity.dxf.get("layer") or text_layer)
+        elif kind == "LINE" and not line_attribs:
+            line_attribs = {
+                key: entity.dxf.get(key)
+                for key in ("layer", "color", "linetype", "lineweight")
+                if entity.dxf.hasattr(key)
+            }
+        elif kind == "SOLID":
+            if not arrow_attribs:
+                arrow_attribs = {
+                    key: entity.dxf.get(key)
+                    for key in ("layer", "color", "linetype", "lineweight")
+                    if entity.dxf.hasattr(key)
+                }
+            if measured_arrow is None:
+                geom = _solid_arrow_geometry(entity)
+                if geom is not None and 0.2 <= geom[2] <= 10.0:
+                    measured_arrow = (geom[2], geom[3])
+        elif kind == "INSERT":
+            if not arrow_attribs:
+                arrow_attribs = {
+                    key: entity.dxf.get(key)
+                    for key in ("layer", "color", "linetype", "lineweight")
+                    if entity.dxf.hasattr(key)
+                }
+            if measured_arrow is None:
+                try:
+                    sx = abs(float(entity.dxf.get("xscale", 0.0) or 0.0))
+                except (TypeError, ValueError):
+                    sx = 0.0
+                if 0.2 <= sx <= 10.0:
+                    measured_arrow = (sx, sx / 6.0)
+        elif kind == "POINT" and not point_layer and entity.dxf.hasattr("layer"):
+            point_layer = str(entity.dxf.get("layer") or "")
 
-        start_at_target = _point_near(start, target_anchors, tol=0.05)
-        end_at_target = _point_near(end, target_anchors, tol=0.05)
-        if start_at_target and end_at_target:
-            # Internal diameter bar connecting defpoint and defpoint4: leave pinned.
-            continue
-        if start_at_target and not end_at_target:
-            old_free = (float(end.x), float(end.y))
-            new_end = Vec3(float(end.x) + delta_x, float(end.y) + delta_y, float(end.z))
-            entity.dxf.end = new_end
-            leader_target = (float(start.x), float(start.y))
-            old_leader_free_end = old_free
-            leader_free_end = (float(new_end.x), float(new_end.y))
-            continue
-        if end_at_target and not start_at_target:
-            old_free = (float(start.x), float(start.y))
-            new_start = Vec3(float(start.x) + delta_x, float(start.y) + delta_y, float(start.z))
-            entity.dxf.start = new_start
-            leader_target = (float(end.x), float(end.y))
-            old_leader_free_end = old_free
-            leader_free_end = (float(new_start.x), float(new_start.y))
-            continue
+    if not text_str.strip():
+        raw_dim_text = str(dimension.dxf.get("text", "") or "").strip()
+        try:
+            meas_val = float(dimension.get_measurement())
+        except Exception:
+            meas_val = float(dimension.dxf.get("actual_measurement", 0.0) or 0.0)
+        prefix = "∅" if is_diameter else "R"
+        formatted = f"{prefix}{meas_val:.2f}"
+        if raw_dim_text:
+            text_str = raw_dim_text.replace("<>", formatted) if "<>" in raw_dim_text else raw_dim_text
+        else:
+            text_str = formatted
 
-        # Handle AutoCAD template radial leaders anchored at the SOLID arrow base
-        # (for example 2-R0.50 / R15.00 where the internal bar stops at the arrow tip
-        # and the external leader starts at the arrowhead base midpoint).
-        matched_arrow = None
-        anchored_end = None
-        for solid_entry in solid_arrows:
-            _, tip, base_mid, _, _, _ = solid_entry
-            if _point_near(start, [base_mid], tol=0.06):
-                matched_arrow = solid_entry
-                anchored_end = "start"
-                break
-            if _point_near(end, [base_mid], tol=0.06):
-                matched_arrow = solid_entry
-                anchored_end = "end"
-                break
+    if text_height <= 1e-6:
+        try:
+            ov = dimension.override()
+            dimscale = float(ov.get("dimscale", 1.0) or 1.0)
+            if dimscale <= 0.0:
+                dimscale = 1.0
+            text_height = float(ov.get("dimtxt", 2.5) or 2.5) * dimscale
+        except Exception:
+            text_height = 2.5
+    if text_height <= 1e-6:
+        text_height = 2.5
 
-        if matched_arrow is not None and anchored_end is not None:
-            solid_entity, tip, _, arrow_len, half_w, solid_z = matched_arrow
-            if anchored_end == "start":
-                new_free = Vec3(float(end.x) + delta_x, float(end.y) + delta_y, float(end.z))
-                entity.dxf.end = new_free
-                new_base = _realign_solid_arrow(
-                    solid_entity, tip, (float(new_free.x), float(new_free.y)), arrow_len, half_w, solid_z
-                )
-                if new_base is not None:
-                    realigned_solids.add(id(solid_entity))
-                    if hypot(float(new_free.x) - tip[0], float(new_free.y) - tip[1]) > arrow_len:
-                        entity.dxf.start = Vec3(new_base[0], new_base[1], float(start.z))
-                    else:
-                        entity.dxf.start = Vec3(tip[0], tip[1], float(start.z))
-            else:
-                new_free = Vec3(float(start.x) + delta_x, float(start.y) + delta_y, float(start.z))
-                entity.dxf.start = new_free
-                new_base = _realign_solid_arrow(
-                    solid_entity, tip, (float(new_free.x), float(new_free.y)), arrow_len, half_w, solid_z
-                )
-                if new_base is not None:
-                    realigned_solids.add(id(solid_entity))
-                    if hypot(float(new_free.x) - tip[0], float(new_free.y) - tip[1]) > arrow_len:
-                        entity.dxf.end = Vec3(new_base[0], new_base[1], float(end.z))
-                    else:
-                        entity.dxf.end = Vec3(tip[0], tip[1], float(end.z))
-            continue
+    if measured_arrow is not None:
+        arrow_len, arrow_half_w = measured_arrow
+    else:
+        arrow_len = min(2.5, max(1.0, text_height * (2.5 / 3.5)))
+        arrow_half_w = arrow_len / 6.0
 
-        # Free text-landing shelf line: translate cleanly with the text.
-        entity.dxf.start = Vec3(
-            float(start.x) + delta_x,
-            float(start.y) + delta_y,
-            float(start.z),
+    if not line_attribs:
+        line_attribs = dict(arrow_attribs) if arrow_attribs else {
+            "layer": str(dimension.dxf.get("layer", "0") or "0"),
+            "color": 256,
+        }
+    if not arrow_attribs:
+        arrow_attribs = dict(line_attribs)
+    if not point_layer:
+        point_layer = str(line_attribs.get("layer") or dimension.dxf.get("layer", "0") or "0")
+
+    text_width = _measure_horizontal_text_width(primary_text_entity, text_str, text_height)
+
+    p_def = dimension.dxf.defpoint
+    p_def4 = dimension.dxf.defpoint4
+    z = float(p_def4.z)
+    dogleg = _compute_radial_dogleg_geometry(
+        is_diameter=is_diameter,
+        defpoint_xy=(float(p_def.x), float(p_def.y)),
+        defpoint4_xy=(float(p_def4.x), float(p_def4.y)),
+        target_text_xy=(orig_tx + delta_x, orig_ty + delta_y),
+        text_width=text_width,
+        text_height=text_height,
+        arrow_len=arrow_len,
+    )
+    if dogleg is None:
+        return False
+
+    elbow_x, ey = dogleg["elbow"]
+    shelf_end_x, _ = dogleg["shelf_end"]
+    text_cx, text_cy = dogleg["text_center"]
+
+    # Clear stale *D entities and rebuild clean GB/T 4458.4 geometry.
+    for entity in list(block):
+        block.delete_entity(entity)
+
+    if is_diameter:
+        p1 = dogleg["p1"]
+        p2 = dogleg["p2"]
+        u = dogleg["u"]
+        u_out = dogleg["u_out"]
+        p_outer = dogleg["p_outer"]
+        p_other = dogleg["p_other"]
+        diam = dogleg["diameter"]
+
+        if diam < 2.2 * arrow_len:
+            # Small hole (e.g. 4-Ø1.00): internal diameter bar + opposing external arrows.
+            block.add_line(
+                (p1[0], p1[1], z),
+                (p2[0], p2[1], z),
+                dxfattribs=line_attribs,
+            )
+            _add_solid_arrow(
+                block,
+                p_other,
+                (-u_out[0], -u_out[1]),
+                arrow_len,
+                arrow_half_w,
+                z,
+                arrow_attribs,
+            )
+            outer_base = _add_solid_arrow(
+                block,
+                p_outer,
+                u_out,
+                arrow_len,
+                arrow_half_w,
+                z,
+                arrow_attribs,
+            )
+            leader_start = (
+                outer_base
+                if hypot(elbow_x - p_outer[0], ey - p_outer[1]) > arrow_len
+                else p_outer
+            )
+            block.add_line(
+                (leader_start[0], leader_start[1], z),
+                (elbow_x, ey, z),
+                dxfattribs=line_attribs,
+            )
+        else:
+            # Large hole: inward arrowheads touching P1 and P2 + diameter bar + external leader.
+            b1 = _add_solid_arrow(
+                block,
+                p1,
+                u,
+                arrow_len,
+                arrow_half_w,
+                z,
+                arrow_attribs,
+            )
+            b2 = _add_solid_arrow(
+                block,
+                p2,
+                (-u[0], -u[1]),
+                arrow_len,
+                arrow_half_w,
+                z,
+                arrow_attribs,
+            )
+            block.add_line(
+                (b1[0], b1[1], z),
+                (b2[0], b2[1], z),
+                dxfattribs=line_attribs,
+            )
+            block.add_line(
+                (p_outer[0], p_outer[1], z),
+                (elbow_x, ey, z),
+                dxfattribs=line_attribs,
+            )
+    else:
+        p_arc = dogleg["p_attach"]
+        dx_e = elbow_x - p_arc[0]
+        dy_e = ey - p_arc[1]
+        dist_e = hypot(dx_e, dy_e)
+        arrow_dir = (dx_e / dist_e, dy_e / dist_e) if dist_e > 1e-6 else dogleg["ray"]
+        arrow_base = _add_solid_arrow(
+            block,
+            p_arc,
+            arrow_dir,
+            arrow_len,
+            arrow_half_w,
+            z,
+            arrow_attribs,
         )
-        entity.dxf.end = Vec3(
-            float(end.x) + delta_x,
-            float(end.y) + delta_y,
-            float(end.z),
+        leader_start = arrow_base if dist_e > arrow_len else p_arc
+        block.add_line(
+            (leader_start[0], leader_start[1], z),
+            (elbow_x, ey, z),
+            dxfattribs=line_attribs,
         )
 
-    if (
-        not is_diameter
-        and leader_target is not None
-        and leader_free_end is not None
-        and old_leader_free_end is not None
-    ):
-        old_dx = old_leader_free_end[0] - leader_target[0]
-        old_dy = old_leader_free_end[1] - leader_target[1]
-        new_dx = leader_free_end[0] - leader_target[0]
-        new_dy = leader_free_end[1] - leader_target[1]
-        old_len = hypot(old_dx, old_dy)
-        new_len = hypot(new_dx, new_dy)
-        if new_len > 1e-9:
-            for solid_entity, tip, _, arrow_len, half_w, solid_z in solid_arrows:
-                if id(solid_entity) in realigned_solids:
-                    continue
-                if hypot(tip[0] - leader_target[0], tip[1] - leader_target[1]) > 0.05:
-                    continue
-                _realign_solid_arrow(
-                    solid_entity,
-                    leader_target,
-                    leader_free_end,
-                    max(arrow_len, 1.0),
-                    half_w,
-                    solid_z,
-                )
-            if old_len > 1e-9:
-                delta_theta = degrees(atan2(new_dy, new_dx)) - degrees(atan2(old_dy, old_dx))
-                for entity in block:
-                    if entity.dxftype() != "INSERT" or not entity.dxf.hasattr("insert"):
-                        continue
-                    ins = entity.dxf.insert
-                    if hypot(float(ins.x) - leader_target[0], float(ins.y) - leader_target[1]) > 0.05:
-                        continue
-                    old_rot = float(entity.dxf.get("rotation", 0.0))
-                    entity.dxf.rotation = (old_rot + delta_theta) % 360.0
-    return moved
+    # Crisp horizontal landing shelf E -> L.
+    block.add_line(
+        (elbow_x, ey, z),
+        (shelf_end_x, ey, z),
+        dxfattribs=line_attribs,
+    )
+
+    # Horizontal middle-center MTEXT sitting cleanly above the horizontal shelf.
+    mtext_attribs: dict[str, Any] = {
+        "layer": text_layer,
+        "color": text_color,
+        "char_height": text_height,
+        "attachment_point": 5,
+        "rotation": 0.0,
+        "insert": (text_cx, text_cy, z),
+    }
+    if text_style and text_style in doc.styles:
+        mtext_attribs["style"] = text_style
+    block.add_mtext(text_str, dxfattribs=mtext_attribs)
+
+    # Preserve locked definition-point markers inside *D block.
+    block.add_point(
+        (float(p_def.x), float(p_def.y), float(p_def.z)),
+        dxfattribs={"layer": point_layer},
+    )
+    block.add_point(
+        (float(p_def4.x), float(p_def4.y), float(p_def4.z)),
+        dxfattribs={"layer": point_layer},
+    )
+
+    dimension.dxf.text_midpoint = Vec3(text_cx, text_cy, z)
+    dimension.dxf.dimtype = int(dimension.dxf.dimtype) | 128
+    return True
 
 
 def apply_custom_dimension_offsets(

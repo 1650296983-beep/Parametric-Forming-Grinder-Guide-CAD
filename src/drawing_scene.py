@@ -183,6 +183,63 @@ def _build_dimension_metadata(
     if defpoints:
         meta['defpoints'] = defpoints
 
+    if axis == 'radial':
+        dimtype = int(entity.dxf.get('dimtype', 0)) & 15
+        is_diameter = dimtype == 3
+        meta['is_diameter'] = is_diameter
+        p_def = entity.dxf.get('defpoint')
+        p_def4 = entity.dxf.get('defpoint4')
+        has_def = p_def is not None and isfinite(p_def.x) and isfinite(p_def.y)
+        has_def4 = p_def4 is not None and isfinite(p_def4.x) and isfinite(p_def4.y)
+        if has_def4:
+            meta['radial_target'] = {
+                'x': _round_meta(p_def4.x),
+                'y': _round_meta(-p_def4.y),
+            }
+        if is_diameter:
+            if has_def:
+                meta['radial_opposite'] = {
+                    'x': _round_meta(p_def.x),
+                    'y': _round_meta(-p_def.y),
+                }
+                if has_def4:
+                    meta['radial_center'] = {
+                        'x': _round_meta((float(p_def.x) + float(p_def4.x)) / 2.0),
+                        'y': _round_meta(-((float(p_def.y) + float(p_def4.y)) / 2.0)),
+                    }
+        elif has_def:
+            meta['radial_center'] = {
+                'x': _round_meta(p_def.x),
+                'y': _round_meta(-p_def.y),
+            }
+        text_height: float | None = None
+        for value in values:
+            if value.get('kind') == 'text':
+                raw_h = value.get('height')
+                try:
+                    h_val = float(raw_h)
+                    if isfinite(h_val) and h_val > 0.0:
+                        text_height = h_val
+                        break
+                except (TypeError, ValueError):
+                    pass
+        if text_height is None and resolved_doc is not None:
+            geom_name = entity.dxf.get('geometry')
+            if geom_name and geom_name in resolved_doc.blocks:
+                for blk_ent in resolved_doc.blocks[geom_name]:
+                    bk = blk_ent.dxftype()
+                    if bk in {'MTEXT', 'TEXT'}:
+                        raw_h = blk_ent.dxf.get('char_height' if bk == 'MTEXT' else 'height')
+                        try:
+                            h_val = float(raw_h)
+                            if isfinite(h_val) and h_val > 0.0:
+                                text_height = h_val
+                                break
+                        except (TypeError, ValueError):
+                            pass
+        if text_height is not None:
+            meta['text_height'] = _round_meta(text_height)
+
     if audit_entry is not None:
         audit_ok = audit_entry.get('audit_ok')
         if audit_ok is None and 'bound_to_geometry' in audit_entry:
