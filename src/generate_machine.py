@@ -64,6 +64,12 @@ def main() -> int:
     parser.add_argument("--relief", default="4-1")
     parser.add_argument("--output-dir", type=Path, default=Path("output/machine_validation"))
     parser.add_argument("--name", default=None)
+    parser.add_argument(
+        "--dimension-offsets-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file containing custom dimension_offsets overrides.",
+    )
     args = parser.parse_args()
     if bool(args.spec) == bool(args.input_json):
         parser.error("provide exactly one of --spec or --input-json")
@@ -84,6 +90,7 @@ def main() -> int:
         if args.input_json is not None
         else None
     )
+    dimension_offsets = _load_dimension_offsets(args.dimension_offsets_json, explicit_input)
     if explicit_input is not None:
         machine = replace(
             machine,
@@ -133,6 +140,7 @@ def main() -> int:
         output_mode="debug",
         machine_id=args.machine_id,
         machine_config_override=machine,
+        dimension_offsets=dimension_offsets,
     )
     debug_dxf.parent.mkdir(parents=True, exist_ok=True)
     debug_doc.saveas(debug_dxf)
@@ -147,6 +155,7 @@ def main() -> int:
         output_mode="release",
         machine_id=args.machine_id,
         machine_config_override=machine,
+        dimension_offsets=dimension_offsets,
     )
     release_doc.saveas(release_candidate_dxf)
     emit("preview")
@@ -392,6 +401,24 @@ def _build_profile(
             else thickness_clearance_mid
         ),
     )
+
+
+def _load_dimension_offsets(
+    offsets_path: Path | None,
+    explicit_input: dict[str, object] | None,
+) -> list[dict[str, object]] | None:
+    raw: object = None
+    if offsets_path is not None:
+        loaded = json.loads(offsets_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw = loaded.get("dimension_offsets")
+        else:
+            raw = loaded
+    elif explicit_input is not None:
+        raw = explicit_input.get("dimension_offsets")
+    if isinstance(raw, list) and raw:
+        return raw
+    return None
 
 
 def _parse_width_tolerance(value: str | None) -> ProductPreFormTolerance | None:

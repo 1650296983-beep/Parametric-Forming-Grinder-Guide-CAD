@@ -22,7 +22,11 @@ from .dimension_writer import (
     sync_aligned_radius_block,
 )
 from .dimension_roles import SECTION_CENTER_OPENING, SECTION_R_FORM, set_dimension_role
-from .dimension_layout import place_center_opening_dimensions_outside, resolve_dimension_text_overlaps
+from .dimension_layout import (
+    apply_custom_dimension_offsets,
+    place_center_opening_dimensions_outside,
+    resolve_dimension_text_overlaps,
+)
 from .dimension_precision import (
     build_dimension_precision_audit,
     normalize_dimension_display_precision,
@@ -235,6 +239,7 @@ class DualGuideTemplateEngine:
         input_rule: dict[str, Any] | None = None,
         artifact_stem: str | None = None,
         preview_callback: Any | None = None,
+        dimension_offsets: Any = None,
     ) -> dict[str, Any]:
         profile = self._with_machine_center_opening(profile)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -249,6 +254,7 @@ class DualGuideTemplateEngine:
         debug_doc, debug_result = self._build_dxf_document_with_metadata(
             profile,
             output_mode="debug",
+            dimension_offsets=dimension_offsets,
         )
         debug_doc.saveas(debug_path)
         geometry_ready(debug_path, self.machine)
@@ -256,6 +262,7 @@ class DualGuideTemplateEngine:
         release_doc, release_result = self._build_dxf_document_with_metadata(
             profile,
             output_mode="release",
+            dimension_offsets=dimension_offsets,
         )
         release_doc.saveas(release_candidate_path)
         if preview_callback is not None:
@@ -323,13 +330,28 @@ class DualGuideTemplateEngine:
         self,
         profile: DualGuideProfile,
         output_mode: str = "release",
+        dimension_offsets: Any = None,
     ) -> Any:
         """Build and return an in-memory ezdxf.Document without writing to disk."""
-        doc, _ = self._build_dxf_document_with_metadata(profile, output_mode)
+        doc, _ = self._build_dxf_document_with_metadata(
+            profile,
+            output_mode,
+            dimension_offsets=dimension_offsets,
+        )
         return doc
 
-    def write_dxf(self, profile: DualGuideProfile, output_path: Path, output_mode: str) -> dict[str, Any]:
-        doc, result = self._build_dxf_document_with_metadata(profile, output_mode)
+    def write_dxf(
+        self,
+        profile: DualGuideProfile,
+        output_path: Path,
+        output_mode: str,
+        dimension_offsets: Any = None,
+    ) -> dict[str, Any]:
+        doc, result = self._build_dxf_document_with_metadata(
+            profile,
+            output_mode,
+            dimension_offsets=dimension_offsets,
+        )
         doc.saveas(output_path)
         return result
 
@@ -337,6 +359,7 @@ class DualGuideTemplateEngine:
         self,
         profile: DualGuideProfile,
         output_mode: str,
+        dimension_offsets: Any = None,
     ) -> tuple[Any, dict[str, Any]]:
         profile = self._with_machine_center_opening(profile)
         if output_mode not in {"debug", "release"}:
@@ -391,6 +414,8 @@ class DualGuideTemplateEngine:
         normalize_dimension_display_precision(doc, modelspace)
         place_center_opening_dimensions_outside(doc)
         resolve_dimension_text_overlaps(doc)
+        if dimension_offsets:
+            apply_custom_dimension_offsets(doc, dimension_offsets)
         normalize_dimension_display_precision(doc, modelspace)
         wheel_notch_geometry_audit = self._audit_wheel_notch_geometry(modelspace, profile)
         dimension_precision_audit = build_dimension_precision_audit(

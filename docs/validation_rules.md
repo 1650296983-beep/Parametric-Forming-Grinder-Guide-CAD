@@ -130,6 +130,8 @@ release 中不得残留旧规格参数化槽口图元。单导轨检查 `_check_
 
 所有尺寸文字之间必须保留至少 `1.2 mm` 的净间隙。保存 DXF 前统一执行布局：线性尺寸沿其尺寸线法向平移 `group 10`，`defpoint2`/`defpoint3` 保持绑定实测几何，测量值不变；半径/直径尺寸仅在碰撞不可避免时平移文字，并同步更新标注块引出线自由端与箭头方向，保持 `defpoint`/`defpoint4` 绑定实测圆弧不变。单次位移不超过 `24 mm`，仍无法消除碰撞时保留原布局并由 `dimension_text_overlaps` 禁止 release。双导轨全部精度、侧视、重复图元及轮廓审计均必须在最终布局完成后执行。布局结果和剩余碰撞写入尺寸审计 JSON。
 
+操作员通过 `dimension_offsets` 提交的自定义标注偏移（`apply_custom_dimension_offsets`）在 `resolve_dimension_text_overlaps` 之后、所有最终正式审计（`inspect_release_doc`、`dimension_definition_point_audit`、`find_dimension_text_overlaps`、`dimension_precision_audit`）之前应用，使人工微调优先于自动布局且不绕过任何 release 门禁。每项偏移按稳定 `dim_key` 匹配，单轴位移钳位在 `[-60.0, 60.0]` mm 内（忽略 `< 1e-4` mm）：横向线性尺寸以 `dy` 平移 `defpoint.y` 重渲染界线并以 `dx` 沿尺寸线平移文字与引出尾线；竖向线性尺寸以 `dx` 平移 `defpoint.x` 并以 `dy` 沿尺寸线平移文字与引出尾线；半径/直径尺寸按二维 `(dx, dy)` 平移 `text_midpoint`、文字与外部引出线自由端并同步旋转箭头。整个过程严禁改动测量值或几何定义点（`defpoint2`/`defpoint3`、`defpoint`/`defpoint4`），若偏移后产生文字重叠（`< 1.2 mm`）或任一审计失败，仍禁止输出正式图纸并在任务重导接口中保持原正式文件不被改动。
+
 跨机台矩阵审计由 `scripts/dimension_matrix_audit.py` 固定执行：7 机台 × 3 条工艺路径 × 7 档槽宽 × 3 档厚度，双导轨必须复用 `DualGuideTemplateEngine`。`bed_618` 在厚度 `6.55 mm` 时机台 27 mm 截面高度不足以容纳 `20.9 mm` 槽底加导轨厚度，整组记录为已知不可制造组合，不视为回归失败。
 
 弧面槽底的机台固定型腔下沿（例如 `12.0 mm`）是到名义弦线的基准，不是弧面上的实体点。审计允许一个端点绑定真实几何、另一端点位于名义弦线，且该虚拟端点偏离弧面的距离不超过当前槽宽对应的弓高；其他尺寸仍须两端绑定真实几何。`R_form` 引出点必须落在侧部避空保留后的主弧范围内；窄槽小 R 时按 `asin(half_slot / R) - acos(1 - r² / (2R²))` 限制水平偏移，不得落在被避空切除的弧段上。

@@ -23,7 +23,10 @@ from .dimension_writer import (
     add_section_template_dimensions,
     add_slot_width_dimension,
 )
-from .dimension_layout import resolve_dimension_text_overlaps
+from .dimension_layout import (
+    apply_custom_dimension_offsets,
+    resolve_dimension_text_overlaps,
+)
 from .dimension_precision import normalize_dimension_display_precision
 from .dimension_roles import (
     SECTION_CENTER_OPENING,
@@ -171,6 +174,7 @@ def build_dxf_document(
     output_mode: str = "debug",
     machine_id: str | None = None,
     machine_config_override: MachineConfig | None = None,
+    dimension_offsets: Any = None,
 ) -> Any:
     """Build and return an in-memory ezdxf.Document without writing to disk."""
     try:
@@ -194,6 +198,7 @@ def build_dxf_document(
             ezdxf,
             machine_config,
             output_mode=output_mode,
+            dimension_offsets=dimension_offsets,
         )
 
     template_path = machine_config.section_template_path if machine_config is not None else _resolve_template_path()
@@ -204,6 +209,7 @@ def build_dxf_document(
                 ezdxf,
                 machine_config,
                 output_mode=output_mode,
+                dimension_offsets=dimension_offsets,
             )
         return _build_template_based_dxf_doc(
             profile,
@@ -211,6 +217,7 @@ def build_dxf_document(
             template_path,
             output_mode=output_mode,
             machine_config=machine_config,
+            dimension_offsets=dimension_offsets,
         )
 
     doc = ezdxf.new("R12")
@@ -248,6 +255,8 @@ def build_dxf_document(
             assert_side_view_consistency(doc, profile)
     normalize_dimension_display_precision(doc, modelspace)
     resolve_dimension_text_overlaps(doc)
+    if dimension_offsets:
+        apply_custom_dimension_offsets(doc, dimension_offsets)
     normalize_dimension_display_precision(doc, modelspace)
     return doc
 
@@ -258,6 +267,7 @@ def write_dxf(
     output_mode: str = "debug",
     machine_id: str | None = None,
     machine_config_override: MachineConfig | None = None,
+    dimension_offsets: Any = None,
 ) -> Path:
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,6 +276,7 @@ def write_dxf(
         output_mode=output_mode,
         machine_id=machine_id,
         machine_config_override=machine_config_override,
+        dimension_offsets=dimension_offsets,
     )
     doc.saveas(output_path)
     return output_path
@@ -284,6 +295,7 @@ def _build_template_based_dxf_doc(
     template_path: Path,
     output_mode: str,
     machine_config: MachineConfig | None = None,
+    dimension_offsets: Any = None,
 ) -> Any:
     del ezdxf
     doc = load_cached_template_writable(
@@ -382,6 +394,8 @@ def _build_template_based_dxf_doc(
         assert_side_view_consistency(doc, tile_section, machine_config=machine_config)
     normalize_dimension_display_precision(doc, modelspace)
     resolve_dimension_text_overlaps(doc)
+    if dimension_offsets:
+        apply_custom_dimension_offsets(doc, dimension_offsets)
     normalize_dimension_display_precision(doc, modelspace)
     return doc
 
@@ -393,6 +407,7 @@ def _write_template_based_dxf(
     template_path: Path,
     output_mode: str,
     machine_config: MachineConfig | None = None,
+    dimension_offsets: Any = None,
 ) -> Path:
     doc = _build_template_based_dxf_doc(
         tile_section,
@@ -400,6 +415,7 @@ def _write_template_based_dxf(
         template_path,
         output_mode=output_mode,
         machine_config=machine_config,
+        dimension_offsets=dimension_offsets,
     )
     doc.saveas(output_path)
     return output_path
@@ -420,6 +436,7 @@ def _build_triple_single_down_up_flat_arc_dxf_doc(
     ezdxf,
     machine_config: MachineConfig,
     output_mode: str,
+    dimension_offsets: Any = None,
 ) -> Any:
     del ezdxf
     doc = load_cached_template_writable(
@@ -493,6 +510,8 @@ def _build_triple_single_down_up_flat_arc_dxf_doc(
         _simplify_release_layers(doc)
     normalize_dimension_display_precision(doc, modelspace)
     resolve_dimension_text_overlaps(doc)
+    if dimension_offsets:
+        apply_custom_dimension_offsets(doc, dimension_offsets)
     normalize_dimension_display_precision(doc, modelspace)
     return doc
 
@@ -503,12 +522,14 @@ def _write_triple_single_down_up_flat_arc_dxf(
     ezdxf,
     machine_config: MachineConfig,
     output_mode: str,
+    dimension_offsets: Any = None,
 ) -> Path:
     doc = _build_triple_single_down_up_flat_arc_dxf_doc(
         tile_section,
         ezdxf,
         machine_config,
         output_mode=output_mode,
+        dimension_offsets=dimension_offsets,
     )
     doc.saveas(output_path)
     return output_path
@@ -1184,6 +1205,7 @@ def _build_block_template_based_dxf_doc(
     ezdxf,
     machine_config: MachineConfig,
     output_mode: str,
+    dimension_offsets: Any = None,
 ) -> Any:
     del ezdxf
     doc = load_cached_template_writable(
@@ -1279,6 +1301,8 @@ def _build_block_template_based_dxf_doc(
         )
     normalize_dimension_display_precision(doc, modelspace)
     resolve_dimension_text_overlaps(doc)
+    if dimension_offsets:
+        apply_custom_dimension_offsets(doc, dimension_offsets)
     normalize_dimension_display_precision(doc, modelspace)
     return doc
 
@@ -1289,12 +1313,14 @@ def _write_block_template_based_dxf(
     ezdxf,
     machine_config: MachineConfig,
     output_mode: str,
+    dimension_offsets: Any = None,
 ) -> Path:
     doc = _build_block_template_based_dxf_doc(
         block_section,
         ezdxf,
         machine_config,
         output_mode=output_mode,
+        dimension_offsets=dimension_offsets,
     )
     doc.saveas(output_path)
     return output_path
