@@ -1890,6 +1890,20 @@ details[open] > :not(summary) {
 .cad-dim-edit-overlays {
   pointer-events: none;
 }
+.cad-dim-ext-preview line {
+  pointer-events: none;
+  vector-effect: non-scaling-stroke;
+}
+.cad-dim-dogleg-preview {
+  pointer-events: none;
+}
+.cad-dim-dogleg-preview line,
+.cad-dim-dogleg-preview polygon {
+  vector-effect: non-scaling-stroke;
+}
+.cad-dim-dogleg-preview text {
+  font-variant-numeric: tabular-nums;
+}
 @media (max-width: 960px) {
   .cad-dim-edit-bar {
     bottom: 44px;

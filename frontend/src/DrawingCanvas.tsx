@@ -33,19 +33,23 @@ import {
   DIM_NUDGE_NORMAL_MM,
   DIM_OFFSET_SNAP_FINE_MM,
   DIM_OFFSET_SNAP_NORMAL_MM,
+  TEXT_OVERLAP_MARGIN_MM,
+  computeConstrainedDragOffset,
+  computeLinearExtensionPreview,
+  computeViewDimensionDoglegPreview,
   computeVisualSvgDeltaMap,
   extractViewDimensions,
   findSceneDimensionOverlaps,
   findViewDimensionOverlaps,
+  getEffectiveDimensionTextBounds,
   getOffsetForDimKey,
   getOverlapsForDimKey,
-  isValidTextBounds,
+  isLinearExtensionLinePrimitive,
   nudgeDimensionOffset,
   removeDimensionOffset,
-  shiftTextBounds,
-  snapOffsetValue,
   svgDeltaToCadDelta,
   upsertDimensionOffset,
+  type DoglegLeaderPreview,
   type SvgDelta,
 } from "./dimensionEdit";
 import {
@@ -407,7 +411,8 @@ function Primitive({
   isDraggingThis = false,
   visualDelta = null,
   dimAxis = null,
-  hasRadialLeaderPreview = false,
+  isDimmedByDoglegPreview = false,
+  isStaleLinearExtension = false,
   canvasTheme = "dark",
   centerMaskId,
   onHoverStart,
@@ -424,7 +429,8 @@ function Primitive({
   isDraggingThis?: boolean;
   visualDelta?: SvgDelta | null;
   dimAxis?: DimensionAxis | null;
-  hasRadialLeaderPreview?: boolean;
+  isDimmedByDoglegPreview?: boolean;
+  isStaleLinearExtension?: boolean;
   canvasTheme?: CanvasTheme;
   centerMaskId?: string;
   onHoverStart?: (primitive: DrawingPrimitive) => void;
@@ -449,12 +455,10 @@ function Primitive({
   const weights = STROKE_WEIGHTS[primitive.group];
   const strokeWidth =
     selected || colliding || highlighted ? weights.active : weights.normal;
-  const isStaleRadialPolyline =
-    primitive.kind === "polyline" &&
-    Boolean(visualDelta) &&
-    dimAxis === "radial" &&
-    hasRadialLeaderPreview;
-  const opacity = isStaleRadialPolyline ? 0.28 : dimmed ? 0.32 : 1;
+  const suppressStaticTransform =
+    isDimmedByDoglegPreview ||
+    (primitive.kind === "polyline" && isStaleLinearExtension);
+  const opacity = suppressStaticTransform ? 0.14 : dimmed ? 0.32 : 1;
   const className = `cad-primitive${highlighted ? " is-highlighted" : ""}${selected ? " is-dim-selected" : ""}${colliding ? " is-dim-colliding" : ""}${dimmed ? " is-dimmed" : ""}`;
   const cursorStyle = isDraggingThis
     ? "grabbing"
@@ -496,7 +500,7 @@ function Primitive({
           ? "7 4"
           : undefined;
     let polyTransform: string | undefined;
-    if (visualDelta && !isStaleRadialPolyline) {
+    if (visualDelta && !suppressStaticTransform) {
       const tx = dimAxis === "y" ? 0 : visualDelta.svgDx;
       const ty = dimAxis === "x" ? 0 : visualDelta.svgDy;
       if (Math.abs(tx) > 1e-4 || Math.abs(ty) > 1e-4) {
@@ -575,6 +579,7 @@ function Primitive({
 
   if (
     visualDelta &&
+    !suppressStaticTransform &&
     (Math.abs(visualDelta.svgDx) > 1e-4 || Math.abs(visualDelta.svgDy) > 1e-4)
   ) {
     return (
@@ -661,6 +666,7 @@ export function DrawingCanvas({
     dx: number;
     dy: number;
     fine: boolean;
+    parallelUnlocked: boolean;
   } | null>(null);
 
   // Scheme A (GSAP Blueprint Pen Draft) overlay & session refs
@@ -707,6 +713,7 @@ export function DrawingCanvas({
         startY: number;
         moved: boolean;
         dimKey: string;
+        dimAxis: DimensionAxis | null;
         startSvgX: number;
         startSvgY: number;
         baseCadDx: number;
@@ -942,20 +949,48 @@ export function DrawingCanvas({
     ],
   );
 
+  const radialDoglegPreviewByKey = useMemo(() => {
+    const map = new Map<string, DoglegLeaderPreview>();
+    if (!canEditDimensions) return map;
+    for (const dim of viewDimensions) {
+      if (dim.dim_axis !== "radial") continue;
+      const delta = visualSvgDeltaByKey.get(dim.dim_key);
+      const preview = computeViewDimensionDoglegPreview(
+        dim,
+        delta,
+        draggingDimKey === dim.dim_key,
+      );
+      if (preview) {
+        map.set(dim.dim_key, preview);
+      }
+    }
+    return map;
+  }, [canEditDimensions, viewDimensions, visualSvgDeltaByKey, draggingDimKey]);
+
   const activeViewOverlaps = useMemo(
     () =>
       canEditDimensions
-        ? findViewDimensionOverlaps(viewDimensions, visualSvgDeltaByKey)
+        ? findViewDimensionOverlaps(
+            viewDimensions,
+            visualSvgDeltaByKey,
+            TEXT_OVERLAP_MARGIN_MM,
+            draggingDimKey,
+          )
         : [],
-    [canEditDimensions, viewDimensions, visualSvgDeltaByKey],
+    [canEditDimensions, viewDimensions, visualSvgDeltaByKey, draggingDimKey],
   );
 
   const sceneOverlaps = useMemo(
     () =>
       canEditDimensions
-        ? findSceneDimensionOverlaps(scene, visualSvgDeltaByKey)
+        ? findSceneDimensionOverlaps(
+            scene,
+            visualSvgDeltaByKey,
+            TEXT_OVERLAP_MARGIN_MM,
+            draggingDimKey,
+          )
         : [],
-    [canEditDimensions, scene, visualSvgDeltaByKey],
+    [canEditDimensions, scene, visualSvgDeltaByKey, draggingDimKey],
   );
 
   const collidingDimKeys = useMemo(() => {
@@ -1612,7 +1647,18 @@ export function DrawingCanvas({
         const overlaps = getOverlapsForDimKey(activeViewOverlaps, dim.dim_key);
         const warning =
           overlaps.length > 0 ? `与 ${overlaps[0].otherText} 重叠` : null;
-        const deltaText = `ΔX ${formatSignedDelta(dimDragPreview.dx)} · ΔY ${formatSignedDelta(dimDragPreview.dy)} mm${dimDragPreview.fine ? " (0.1mm)" : ""}`;
+        const modeTags: string[] = [];
+        if (
+          dimDragPreview.parallelUnlocked &&
+          (dim.dim_axis === "x" || dim.dim_axis === "y")
+        ) {
+          modeTags.push("Shift 滑文字");
+        }
+        if (dimDragPreview.fine) {
+          modeTags.push("0.1mm");
+        }
+        const modeSuffix = modeTags.length ? ` (${modeTags.join(" · ")})` : "";
+        const deltaText = `ΔX ${formatSignedDelta(dimDragPreview.dx)} · ΔY ${formatSignedDelta(dimDragPreview.dy)} mm${modeSuffix}`;
         return {
           title: roleLabel ?? dim.display_text,
           detail: roleLabel ? `${dim.display_text} · ${deltaText}` : deltaText,
@@ -1641,7 +1687,11 @@ export function DrawingCanvas({
         const warning =
           overlaps.length > 0 ? `与 ${overlaps[0].otherText} 重叠` : null;
         const hint =
-          dim.dim_key === selectedDimKey ? "拖动微调位置" : "点击选中微调";
+          dim.dim_key === selectedDimKey
+            ? dim.dim_axis === "radial"
+              ? "拖动折线引出位置"
+              : "拖动调远近 · Shift 滑文字"
+            : "点击选中微调";
         return {
           title: roleLabel ?? "尺寸",
           detail: [dim.display_text, warning ? null : hint]
@@ -2740,7 +2790,10 @@ export function DrawingCanvas({
             {editedCount === 0 && !hasUnsavedDimensionOffsets && !dimensionLayoutError && selectedDim ? (
               <>
                 <span className="cad-dim-edit-hint">
-                  已选 <strong>{selectedDim.display_text}</strong> · 拖动或方向键微调（Alt 精细 · Esc 取消）
+                  已选 <strong>{selectedDim.display_text}</strong> ·{" "}
+                  {selectedDim.dim_axis === "radial"
+                    ? "拖动折线引出位置（Alt 精细 · Esc 取消）"
+                    : "拖动调远近（Shift 滑文字 · Alt 精细 · Esc 取消）"}
                 </span>
                 {selectedDimOverlaps.length > 0 && (
                   <span className="cad-dim-overlap-badge">
@@ -2977,6 +3030,7 @@ export function DrawingCanvas({
                     dimensionOffsets,
                     pressedDimKey,
                   );
+                  const pressedDim = viewDimensionMap.get(pressedDimKey);
                   drag.current = {
                     mode: "dim-drag",
                     id: event.pointerId,
@@ -2985,6 +3039,7 @@ export function DrawingCanvas({
                     startY: event.clientY,
                     moved: false,
                     dimKey: pressedDimKey,
+                    dimAxis: pressedDim?.dim_axis ?? null,
                     startSvgX: point.x,
                     startSvgY: point.y,
                     baseCadDx: baseOffset.dx,
@@ -3047,25 +3102,32 @@ export function DrawingCanvas({
                   const step = event.altKey
                     ? DIM_OFFSET_SNAP_FINE_MM
                     : DIM_OFFSET_SNAP_NORMAL_MM;
-                  const nextCadDx = snapOffsetValue(
-                    d.baseCadDx + rawCad.dx,
-                    step,
-                  );
-                  const nextCadDy = snapOffsetValue(
-                    d.baseCadDy + rawCad.dy,
-                    step,
-                  );
-                  d.lastCadDx = nextCadDx;
-                  d.lastCadDy = nextCadDy;
+                  const parallelUnlocked = event.shiftKey;
+                  const constrained = computeConstrainedDragOffset({
+                    axis: d.dimAxis,
+                    base: { dx: d.baseCadDx, dy: d.baseCadDy },
+                    rawDelta: rawCad,
+                    stepMm: step,
+                    shiftKey: parallelUnlocked,
+                  });
+                  d.lastCadDx = constrained.dx;
+                  d.lastCadDy = constrained.dy;
                   const fine = event.altKey;
                   setDimDragPreview((prev) =>
                     prev &&
                     prev.dimKey === d.dimKey &&
-                    prev.dx === nextCadDx &&
-                    prev.dy === nextCadDy &&
-                    prev.fine === fine
+                    prev.dx === constrained.dx &&
+                    prev.dy === constrained.dy &&
+                    prev.fine === fine &&
+                    prev.parallelUnlocked === parallelUnlocked
                       ? prev
-                      : { dimKey: d.dimKey, dx: nextCadDx, dy: nextCadDy, fine },
+                      : {
+                          dimKey: d.dimKey,
+                          dx: constrained.dx,
+                          dy: constrained.dy,
+                          fine,
+                          parallelUnlocked,
+                        },
                   );
                   return;
                 }
@@ -3186,7 +3248,9 @@ export function DrawingCanvas({
                     onSelectRole(dim.role);
                   }
                   setAnnouncement(
-                    `已选中标注 ${dim?.display_text ?? ""}，可直接拖动或按方向键微调`,
+                    dim?.dim_axis === "radial"
+                      ? `已选中标注 ${dim.display_text}，可拖动折线引出位置`
+                      : `已选中标注 ${dim?.display_text ?? ""}，可拖动调远近，按住 Shift 可滑动文字`,
                   );
                 } else if (selectedDimKey !== null) {
                   setSelectedDimKey(null);
@@ -3293,14 +3357,32 @@ export function DrawingCanvas({
                     const dimItem = dimKey
                       ? viewDimensionMap.get(dimKey)
                       : undefined;
+                    const resolvedDimAxis =
+                      dimItem?.dim_axis ?? primitive.dim_axis ?? null;
                     const visualDelta = dimKey
                       ? (visualSvgDeltaByKey.get(dimKey) ?? null)
                       : null;
-                    const hasRadialLeaderPreview = Boolean(
+                    const isDraggingThis = Boolean(
+                      dimKey && draggingDimKey === dimKey,
+                    );
+                    const isDimmedByDoglegPreview = Boolean(
+                      dimKey && radialDoglegPreviewByKey.has(dimKey),
+                    );
+                    const hasPerpLinearShift = Boolean(
                       visualDelta &&
-                        dimItem?.dim_axis === "radial" &&
-                        dimItem.defpoints.length > 0 &&
-                        isValidTextBounds(dimItem.text_bounds),
+                        ((resolvedDimAxis === "x" &&
+                          Math.abs(visualDelta.svgDx) > 1e-4) ||
+                          (resolvedDimAxis === "y" &&
+                            Math.abs(visualDelta.svgDy) > 1e-4)),
+                    );
+                    const isStaleLinearExtension = Boolean(
+                      dimItem &&
+                        hasPerpLinearShift &&
+                        isLinearExtensionLinePrimitive(
+                          primitive,
+                          resolvedDimAxis,
+                          dimItem.defpoints,
+                        ),
                     );
                     // Keep neighboring dimensions crisp & legible while repositioning a selected dimension.
                     const dimmed =
@@ -3325,12 +3407,11 @@ export function DrawingCanvas({
                         dimmed={dimmed}
                         interactive={canInteract}
                         editableDim={isEditableDim}
-                        isDraggingThis={Boolean(
-                          dimKey && draggingDimKey === dimKey,
-                        )}
+                        isDraggingThis={isDraggingThis}
                         visualDelta={visualDelta}
-                        dimAxis={dimItem?.dim_axis ?? primitive.dim_axis ?? null}
-                        hasRadialLeaderPreview={hasRadialLeaderPreview}
+                        dimAxis={resolvedDimAxis}
+                        isDimmedByDoglegPreview={isDimmedByDoglegPreview}
+                        isStaleLinearExtension={isStaleLinearExtension}
                         canvasTheme={canvasTheme}
                         centerMaskId={
                           group === "center"
@@ -3363,11 +3444,13 @@ export function DrawingCanvas({
                         : 0,
                   )
                   .map((dim) => {
-                    if (!isValidTextBounds(dim.text_bounds)) return null;
                     const delta = visualSvgDeltaByKey.get(dim.dim_key);
-                    const bounds = delta
-                      ? shiftTextBounds(dim.text_bounds, delta.svgDx, delta.svgDy)
-                      : dim.text_bounds;
+                    const bounds = getEffectiveDimensionTextBounds(
+                      dim,
+                      delta,
+                      draggingDimKey === dim.dim_key,
+                    );
+                    if (!bounds) return null;
                     const pad = Math.max(markerUnit * 0.45, 0.35);
                     const isSelected = dim.dim_key === selectedDimKey;
                     const rep = representativePrimitiveByDimKey.get(dim.dim_key);
@@ -3417,59 +3500,151 @@ export function DrawingCanvas({
               >
                 {viewDimensions.map((dim) => {
                   if (
-                    dim.dim_axis !== "radial" ||
-                    !dim.defpoints.length ||
-                    !isValidTextBounds(dim.text_bounds)
+                    (dim.dim_axis !== "x" && dim.dim_axis !== "y") ||
+                    dim.defpoints.length < 2 ||
+                    dim.dim_line_coord === null
                   ) {
                     return null;
                   }
-                  const delta = visualSvgDeltaByKey.get(dim.dim_key);
-                  if (!delta) return null;
-                  const shifted = shiftTextBounds(
-                    dim.text_bounds,
-                    delta.svgDx,
-                    delta.svgDy,
+                  const delta = visualSvgDeltaByKey.get(dim.dim_key) ?? null;
+                  const isDraggingThis = draggingDimKey === dim.dim_key;
+                  const hasPerpShift = Boolean(
+                    delta &&
+                      (dim.dim_axis === "x"
+                        ? Math.abs(delta.svgDx) > 1e-4
+                        : Math.abs(delta.svgDy) > 1e-4),
                   );
-                  const anchor = dim.defpoints[1] ?? dim.defpoints[0];
-                  const targetX =
-                    anchor.x < shifted.min_x
-                      ? shifted.min_x
-                      : anchor.x > shifted.max_x
-                        ? shifted.max_x
-                        : (shifted.min_x + shifted.max_x) / 2;
-                  const targetY = (shifted.min_y + shifted.max_y) / 2;
+                  if (!isDraggingThis && !hasPerpShift) return null;
+                  const guides = computeLinearExtensionPreview({
+                    axis: dim.dim_axis,
+                    defpoints: dim.defpoints,
+                    dimLineCoord: dim.dim_line_coord,
+                    svgDelta: delta ?? { svgDx: 0, svgDy: 0 },
+                    overshoot: dim.extension_overshoot,
+                    gap: dim.extension_gap,
+                  });
+                  if (!guides.length) return null;
                   const stroke = collidingDimKeys.has(dim.dim_key)
                     ? warnStroke
                     : dim.dim_key === selectedDimKey
                       ? selectionStroke
                       : "var(--cad-dimensions)";
                   return (
-                    <line
-                      key={`radial-preview-${dim.dim_key}`}
-                      x1={anchor.x}
-                      y1={anchor.y}
-                      x2={targetX}
-                      y2={targetY}
-                      stroke={stroke}
-                      strokeWidth="1.2"
-                      strokeDasharray="4 3"
-                      vectorEffect="non-scaling-stroke"
-                    />
+                    <g
+                      key={`linear-ext-preview-${dim.dim_key}`}
+                      className="cad-dim-ext-preview"
+                      data-ui-overlay="true"
+                    >
+                      {guides.map((guide, idx) => (
+                        <line
+                          key={idx}
+                          x1={guide.x1}
+                          y1={guide.y1}
+                          x2={guide.x2}
+                          y2={guide.y2}
+                          stroke={stroke}
+                          strokeWidth="1.15"
+                          strokeOpacity={0.82}
+                          strokeDasharray="4 3"
+                          strokeLinecap="round"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      ))}
+                    </g>
                   );
                 })}
 
                 {viewDimensions.map((dim) => {
-                  if (
-                    !collidingDimKeys.has(dim.dim_key) ||
-                    !isValidTextBounds(dim.text_bounds)
-                  ) {
+                  if (dim.dim_axis !== "radial") return null;
+                  const preview = radialDoglegPreviewByKey.get(dim.dim_key);
+                  if (!preview) return null;
+                  const isSelected = dim.dim_key === selectedDimKey;
+                  const isColliding = collidingDimKeys.has(dim.dim_key);
+                  const stroke = isColliding
+                    ? warnStroke
+                    : isSelected
+                      ? selectionStroke
+                      : "var(--cad-dimensions)";
+                  return (
+                    <g
+                      key={`radial-dogleg-preview-${dim.dim_key}`}
+                      className="cad-dim-dogleg-preview"
+                      data-ui-overlay="true"
+                    >
+                      {preview.diameterBar && (
+                        <line
+                          x1={preview.diameterBar[0].x}
+                          y1={preview.diameterBar[0].y}
+                          x2={preview.diameterBar[1].x}
+                          y2={preview.diameterBar[1].y}
+                          stroke={stroke}
+                          strokeWidth="1.35"
+                          strokeLinecap="round"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      )}
+                      <line
+                        x1={preview.leaderSegment[0].x}
+                        y1={preview.leaderSegment[0].y}
+                        x2={preview.leaderSegment[1].x}
+                        y2={preview.leaderSegment[1].y}
+                        stroke={stroke}
+                        strokeWidth="1.35"
+                        strokeLinecap="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      <line
+                        x1={preview.shelfSegment[0].x}
+                        y1={preview.shelfSegment[0].y}
+                        x2={preview.shelfSegment[1].x}
+                        y2={preview.shelfSegment[1].y}
+                        stroke={stroke}
+                        strokeWidth="1.35"
+                        strokeLinecap="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      {preview.arrows.map((arrow, idx) => (
+                        <polygon
+                          key={idx}
+                          points={`${arrow.tip.x},${arrow.tip.y} ${arrow.base1.x},${arrow.base1.y} ${arrow.base2.x},${arrow.base2.y}`}
+                          fill={stroke}
+                          stroke={stroke}
+                          strokeWidth="0.45"
+                          strokeLinejoin="round"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                      ))}
+                      <text
+                        x={preview.textAnchor.x}
+                        y={preview.textAnchor.y}
+                        fill={stroke}
+                        stroke="var(--cad-bg)"
+                        strokeWidth={preview.textHeight * 0.16}
+                        strokeLinejoin="round"
+                        paintOrder="stroke"
+                        fontSize={preview.textHeight}
+                        fontWeight={isSelected || isColliding ? 600 : undefined}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                      >
+                        {dim.display_text}
+                      </text>
+                    </g>
+                  );
+                })}
+
+                {viewDimensions.map((dim) => {
+                  if (!collidingDimKeys.has(dim.dim_key)) {
                     return null;
                   }
                   if (dim.dim_key === selectedDimKey) return null;
                   const delta = visualSvgDeltaByKey.get(dim.dim_key);
-                  const bounds = delta
-                    ? shiftTextBounds(dim.text_bounds, delta.svgDx, delta.svgDy)
-                    : dim.text_bounds;
+                  const bounds = getEffectiveDimensionTextBounds(
+                    dim,
+                    delta,
+                    draggingDimKey === dim.dim_key,
+                  );
+                  if (!bounds) return null;
                   const pad = Math.max(markerUnit * 0.42, 0.32);
                   return (
                     <rect
@@ -3492,15 +3667,14 @@ export function DrawingCanvas({
 
                 {selectedDim && (
                   <>
-                    {isValidTextBounds(selectedDim.text_bounds) && (() => {
+                    {(() => {
                       const delta = visualSvgDeltaByKey.get(selectedDim.dim_key);
-                      const bounds = delta
-                        ? shiftTextBounds(
-                            selectedDim.text_bounds,
-                            delta.svgDx,
-                            delta.svgDy,
-                          )
-                        : selectedDim.text_bounds;
+                      const bounds = getEffectiveDimensionTextBounds(
+                        selectedDim,
+                        delta,
+                        draggingDimKey === selectedDim.dim_key,
+                      );
+                      if (!bounds) return null;
                       const pad = Math.max(markerUnit * 0.5, 0.4);
                       const isColliding = collidingDimKeys.has(
                         selectedDim.dim_key,

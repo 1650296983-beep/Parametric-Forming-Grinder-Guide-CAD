@@ -324,6 +324,11 @@ export interface DrawingPrimitiveMeta {
   center?: DrawingPoint2D | null;
   cx?: number | null;
   cy?: number | null;
+  is_diameter?: boolean;
+  radial_center?: DrawingPoint2D;
+  radial_target?: DrawingPoint2D;
+  radial_opposite?: DrawingPoint2D;
+  text_height?: number;
 }
 
 export interface DrawingScene {

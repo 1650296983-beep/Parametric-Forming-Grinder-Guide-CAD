@@ -10,13 +10,19 @@ import {
   cadDeltaToSvgDelta,
   clampOffsetValue,
   commitDimensionEdit,
+  computeConstrainedDragOffset,
+  computeDoglegLeaderPreview,
+  computeLinearExtensionPreview,
+  computeViewDimensionDoglegPreview,
   computeVisualSvgDeltaMap,
   createDimensionEditHistory,
   extractViewDimensions,
   findSceneDimensionOverlaps,
   findViewDimensionOverlaps,
+  getEffectiveDimensionTextBounds,
   getOffsetForDimKey,
   getOverlapsForDimKey,
+  isLinearExtensionLinePrimitive,
   normalizeDimensionOffsets,
   nudgeDimensionOffset,
   reconcileDimensionEditHistory,
@@ -400,4 +406,464 @@ test("api.updateTaskDimensionLayout posts to dimension-layout endpoint and surfa
     globalThis.fetch = originalFetch;
     resetApiBaseUrl();
   }
+});
+
+test("computeConstrainedDragOffset locks single axis by default for linear dims and unlocks parallel slide with Shift", () => {
+  // Vertical linear dim ("x", e.g. 27.00): default drag moves ONLY dx, locking dy = 0.
+  assert.deepEqual(
+    computeConstrainedDragOffset({
+      axis: "x",
+      base: { dx: 0, dy: 0 },
+      rawDelta: { dx: -4.2, dy: 6.8 },
+      stepMm: DIM_OFFSET_SNAP_NORMAL_MM,
+      shiftKey: false,
+    }),
+    { dx: -4, dy: 0 },
+  );
+
+  // Holding Shift on vertical linear dim unlocks parallel text sliding along dy.
+  assert.deepEqual(
+    computeConstrainedDragOffset({
+      axis: "x",
+      base: { dx: 0, dy: 0 },
+      rawDelta: { dx: -4.2, dy: 6.8 },
+      stepMm: DIM_OFFSET_SNAP_NORMAL_MM,
+      shiftKey: true,
+    }),
+    { dx: -4, dy: 7 },
+  );
+
+  // Subsequent non-Shift drag on a previously Shift-slid vertical dim preserves its dy cleanly.
+  assert.deepEqual(
+    computeConstrainedDragOffset({
+      axis: "x",
+      base: { dx: -4, dy: 7 },
+      rawDelta: { dx: -2.1, dy: -3.4 },
+      stepMm: DIM_OFFSET_SNAP_NORMAL_MM,
+      shiftKey: false,
+    }),
+    { dx: -6, dy: 7 },
+  );
+
+  // Horizontal linear dim ("y", e.g. 40.00 / 8.04±0.01): default drag moves ONLY dy, locking dx = 0.
+  assert.deepEqual(
+    computeConstrainedDragOffset({
+      axis: "y",
+      base: { dx: 0, dy: 0 },
+      rawDelta: { dx: 5.7, dy: 3.3 },
+      stepMm: DIM_OFFSET_SNAP_NORMAL_MM,
+      shiftKey: false,
+    }),
+    { dx: 0, dy: 3.5 },
+  );
+
+  // Holding Shift + Alt fine snap on horizontal linear dim unlocks parallel dx at 0.1mm resolution.
+  assert.deepEqual(
+    computeConstrainedDragOffset({
+      axis: "y",
+      base: { dx: 0, dy: 0 },
+      rawDelta: { dx: 5.74, dy: 3.36 },
+      stepMm: DIM_OFFSET_SNAP_FINE_MM,
+      shiftKey: true,
+    }),
+    { dx: 5.7, dy: 3.4 },
+  );
+
+  // Radial / diameter dims always allow free 2D positioning without Shift.
+  assert.deepEqual(
+    computeConstrainedDragOffset({
+      axis: "radial",
+      base: { dx: 0, dy: 0 },
+      rawDelta: { dx: -6.2, dy: 4.8 },
+      stepMm: DIM_OFFSET_SNAP_NORMAL_MM,
+      shiftKey: false,
+    }),
+    { dx: -6, dy: 5 },
+  );
+});
+
+test("linear extension-line detection and live dashed guide previews track locked defpoints accurately", () => {
+  const view: DrawingView = {
+    id: "section_1",
+    label: "导轨截面",
+    bounds: [0, -100, 100, 0],
+    primitives: [
+      {
+        id: "ext-1",
+        group: "dimensions",
+        color: "#62e0e8",
+        entity_type: "LINE",
+        kind: "polyline",
+        points: [
+          [40, -62.85],
+          [18, -62.85],
+        ],
+        dim_key: "dim:x:27.00",
+        dim_axis: "x",
+        display_text: "27.00",
+        defpoints: [
+          { x: 40, y: -62.85 },
+          { x: 40, y: -35.85 },
+        ],
+      },
+      {
+        id: "ext-2",
+        group: "dimensions",
+        color: "#62e0e8",
+        entity_type: "LINE",
+        kind: "polyline",
+        points: [
+          [40, -35.85],
+          [18, -35.85],
+        ],
+        dim_key: "dim:x:27.00",
+        dim_axis: "x",
+        defpoints: [
+          { x: 40, y: -62.85 },
+          { x: 40, y: -35.85 },
+        ],
+      },
+      {
+        id: "dim-line",
+        group: "dimensions",
+        color: "#62e0e8",
+        entity_type: "LINE",
+        kind: "polyline",
+        points: [
+          [20, -60.35],
+          [20, -38.35],
+        ],
+        dim_key: "dim:x:27.00",
+        dim_axis: "x",
+      },
+      {
+        id: "dim-text",
+        group: "dimensions",
+        color: "#62e0e8",
+        kind: "text",
+        position: [17, -49.35],
+        text: "27.00",
+        height: 3.5,
+        rotation: -90,
+        anchor: "middle",
+        baseline: "central",
+        dim_key: "dim:x:27.00",
+        dim_axis: "x",
+      },
+    ],
+  };
+
+  const [dim] = extractViewDimensions(view);
+  assert.equal(dim.dim_line_coord, 20);
+  assert.equal(dim.extension_overshoot, 2);
+  assert.equal(dim.extension_gap, 0);
+
+  assert.equal(
+    isLinearExtensionLinePrimitive(view.primitives[0], "x", dim.defpoints),
+    true,
+  );
+  assert.equal(
+    isLinearExtensionLinePrimitive(view.primitives[1], "x", dim.defpoints),
+    true,
+  );
+  assert.equal(
+    isLinearExtensionLinePrimitive(view.primitives[2], "x", dim.defpoints),
+    false,
+  );
+
+  // Dragging 27.00 left by -8mm shifts target dimension line from x=20 to x=12, overshoot to x=10.
+  const leftGuides = computeLinearExtensionPreview({
+    axis: "x",
+    defpoints: dim.defpoints,
+    dimLineCoord: dim.dim_line_coord!,
+    svgDelta: { svgDx: -8, svgDy: 0 },
+    overshoot: dim.extension_overshoot,
+    gap: dim.extension_gap,
+  });
+  assert.deepEqual(leftGuides, [
+    { x1: 40, y1: -62.85, x2: 10, y2: -62.85 },
+    { x1: 40, y1: -35.85, x2: 10, y2: -35.85 },
+  ]);
+
+  // Crossing to the right side of the part (svgDx = +30 -> targetX = 50) flips overshoot to +2 (x=52).
+  const rightGuides = computeLinearExtensionPreview({
+    axis: "x",
+    defpoints: dim.defpoints,
+    dimLineCoord: dim.dim_line_coord!,
+    svgDelta: { svgDx: 30, svgDy: 0 },
+    overshoot: dim.extension_overshoot,
+    gap: dim.extension_gap,
+  });
+  assert.deepEqual(rightGuides, [
+    { x1: 40, y1: -62.85, x2: 52, y2: -62.85 },
+    { x1: 40, y1: -35.85, x2: 52, y2: -35.85 },
+  ]);
+});
+
+test("computeDoglegLeaderPreview handles diameter (4-Ø1.00) with opposing arrows, radial ray, and left/right flip", () => {
+  // Real relief circle geometry (Ø1.00, SVG Y-down)
+  const opposite = { x: 3239.17, y: -51.4736 }; // defpoint (P1)
+  const target = { x: 3238.2137, y: -51.7658 }; // defpoint4 (P2)
+  const center = { x: 3238.6919, y: -51.6197 };
+
+  // Drag upper-left along the outward diameter ray from P2
+  const leftPreview = computeDoglegLeaderPreview({
+    isDiameter: true,
+    radialCenter: center,
+    radialTarget: target,
+    radialOpposite: opposite,
+    targetTextCenter: { x: 3205, y: -62 },
+    text: "4-Ø1.00",
+    textHeight: 3.5,
+  });
+
+  assert.equal(leftPreview.side, -1);
+  assert.equal(leftPreview.usedRadialRay, true);
+  assert.ok(leftPreview.diameterBar);
+  assert.equal(leftPreview.arrows.length, 2);
+  // Arrow tips stay locked on P1 and P2 (< 0.001 mm)
+  assert.ok(Math.hypot(leftPreview.arrows[0].tip.x - opposite.x, leftPreview.arrows[0].tip.y - opposite.y) < 1e-3);
+  assert.ok(Math.hypot(leftPreview.arrows[1].tip.x - target.x, leftPreview.arrows[1].tip.y - target.y) < 1e-3);
+  // Leader attaches exactly at P2 (radial_target)
+  assert.ok(Math.hypot(leftPreview.attachPoint.x - target.x, leftPreview.attachPoint.y - target.y) < 1e-3);
+  // Shelf is strictly horizontal and extends LEFT from elbow
+  assert.equal(leftPreview.shelfSegment[0].y, leftPreview.shelfSegment[1].y);
+  assert.ok(leftPreview.shelfEndPoint.x < leftPreview.elbowPoint.x);
+  // Horizontal text sits directly ABOVE the shelf in SVG Y-down (textAnchor.y < shelf.y)
+  assert.ok(leftPreview.textAnchor.y < leftPreview.elbowPoint.y);
+  assert.ok(leftPreview.textBounds.max_y < leftPreview.elbowPoint.y);
+  // Leader connects continuously from attachPoint -> elbowPoint -> shelfEndPoint
+  assert.deepEqual(leftPreview.leaderSegment[0], leftPreview.attachPoint);
+  assert.deepEqual(leftPreview.leaderSegment[1], leftPreview.elbowPoint);
+  assert.deepEqual(leftPreview.shelfSegment[0], leftPreview.elbowPoint);
+
+  // Drag lower-right across circle: attaches to opposite P1 and flips shelf RIGHT
+  const rightPreview = computeDoglegLeaderPreview({
+    isDiameter: true,
+    radialCenter: center,
+    radialTarget: target,
+    radialOpposite: opposite,
+    targetTextCenter: { x: 3285, y: -42 },
+    text: "4-Ø1.00",
+    textHeight: 3.5,
+  });
+
+  assert.equal(rightPreview.side, 1);
+  assert.equal(rightPreview.usedRadialRay, true);
+  assert.ok(Math.hypot(rightPreview.attachPoint.x - opposite.x, rightPreview.attachPoint.y - opposite.y) < 1e-3);
+  assert.ok(rightPreview.shelfEndPoint.x > rightPreview.elbowPoint.x);
+  assert.ok(rightPreview.textAnchor.y < rightPreview.elbowPoint.y);
+
+  // Drag bottom-left (off-ray quadrant): cleanly falls back to straight leader + horizontal shelf
+  const quadrantFallback = computeDoglegLeaderPreview({
+    isDiameter: true,
+    radialCenter: center,
+    radialTarget: target,
+    radialOpposite: opposite,
+    targetTextCenter: { x: 3212, y: -40 },
+    text: "4-Ø1.00",
+    textHeight: 3.5,
+  });
+
+  assert.equal(quadrantFallback.usedRadialRay, false);
+  assert.equal(quadrantFallback.side, -1);
+  assert.equal(quadrantFallback.shelfSegment[0].y, quadrantFallback.shelfSegment[1].y);
+  assert.ok(quadrantFallback.textAnchor.y < quadrantFallback.elbowPoint.y);
+});
+
+test("computeDoglegLeaderPreview handles small radius (2-R0.50) with locked target, colinear arrow, and left/right flip", () => {
+  const center = { x: 100, y: -50 };
+  const target = { x: 100.3536, y: -50.3536 }; // R = 0.5 mm <= 5 mm
+
+  const rightPreview = computeDoglegLeaderPreview({
+    isDiameter: false,
+    radialCenter: center,
+    radialTarget: target,
+    targetTextCenter: { x: 118, y: -62 },
+    text: "2-R0.50",
+    textHeight: 3.5,
+  });
+
+  assert.equal(rightPreview.usedRadialRay, false);
+  assert.equal(rightPreview.side, 1);
+  assert.equal(rightPreview.diameterBar, null);
+  assert.equal(rightPreview.arrows.length, 1);
+  // Arrowhead tip & attachPoint stay strictly locked on radial_target
+  assert.ok(Math.hypot(rightPreview.attachPoint.x - target.x, rightPreview.attachPoint.y - target.y) < 1e-3);
+  assert.ok(Math.hypot(rightPreview.arrows[0].tip.x - target.x, rightPreview.arrows[0].tip.y - target.y) < 1e-3);
+  // Arrow base midpoint is 100% colinear with attachPoint -> elbowPoint (zero kink!)
+  const baseMidX = (rightPreview.arrows[0].base1.x + rightPreview.arrows[0].base2.x) / 2;
+  const baseMidY = (rightPreview.arrows[0].base1.y + rightPreview.arrows[0].base2.y) / 2;
+  const aDx = baseMidX - target.x;
+  const aDy = baseMidY - target.y;
+  const lDx = rightPreview.elbowPoint.x - target.x;
+  const lDy = rightPreview.elbowPoint.y - target.y;
+  const cross = Math.abs(aDx * lDy - aDy * lDx) / (Math.hypot(aDx, aDy) * Math.hypot(lDx, lDy));
+  assert.ok(cross < 1e-3, `Expected colinear arrow and leader, got cross=${cross}`);
+  assert.ok(rightPreview.shelfEndPoint.x > rightPreview.elbowPoint.x);
+  assert.ok(rightPreview.textAnchor.y < rightPreview.elbowPoint.y);
+
+  // Drag across arc to the left side -> shelf flips left cleanly and stays >= minLead away
+  const leftPreview = computeDoglegLeaderPreview({
+    isDiameter: false,
+    radialCenter: center,
+    radialTarget: target,
+    targetTextCenter: { x: 82, y: -62 },
+    text: "2-R0.50",
+    textHeight: 3.5,
+  });
+
+  assert.equal(leftPreview.usedRadialRay, false);
+  assert.equal(leftPreview.side, -1);
+  assert.ok(Math.hypot(leftPreview.attachPoint.x - target.x, leftPreview.attachPoint.y - target.y) < 1e-3);
+  assert.ok(leftPreview.elbowPoint.x <= target.x - 1.5);
+  assert.ok(leftPreview.shelfEndPoint.x < leftPreview.elbowPoint.x);
+  assert.ok(leftPreview.textAnchor.y < leftPreview.elbowPoint.y);
+});
+
+test("computeDoglegLeaderPreview handles large radius (R80.00) along true radial ray both inward and outward", () => {
+  // Real R80.00 wheel arc geometry from side view (SVG Y-down)
+  const center = { x: 3467.2102, y: 31.2452 };
+  const target = { x: 3487.2667, y: -46.1999 }; // R = 80.00 mm
+
+  // Inward drag toward concave wheel center (left shelf)
+  const inwardLeft = computeDoglegLeaderPreview({
+    isDiameter: false,
+    radialCenter: center,
+    radialTarget: target,
+    targetTextCenter: { x: 3474, y: -25 },
+    text: "R80.00",
+    textHeight: 3.5,
+  });
+
+  assert.equal(inwardLeft.usedRadialRay, true);
+  assert.equal(inwardLeft.side, -1);
+  assert.ok(Math.hypot(inwardLeft.attachPoint.x - target.x, inwardLeft.attachPoint.y - target.y) < 1e-3);
+  // Verify elbow lies on the true radial line connecting center -> target
+  const rDx = target.x - center.x;
+  const rDy = target.y - center.y;
+  const eDx = inwardLeft.elbowPoint.x - target.x;
+  const eDy = inwardLeft.elbowPoint.y - target.y;
+  const radialError = Math.abs(rDx * eDy - rDy * eDx) / Math.hypot(rDx, rDy);
+  assert.ok(radialError < 1e-2, `Elbow deviated ${radialError}mm from true radial ray`);
+  assert.ok(inwardLeft.shelfEndPoint.x < inwardLeft.elbowPoint.x);
+  assert.ok(inwardLeft.textAnchor.y < inwardLeft.elbowPoint.y);
+
+  // Inward drag to the right of the radial elbow -> flips shelf right cleanly
+  const inwardRight = computeDoglegLeaderPreview({
+    isDiameter: false,
+    radialCenter: center,
+    radialTarget: target,
+    targetTextCenter: { x: 3496, y: -25 },
+    text: "R80.00",
+    textHeight: 3.5,
+  });
+
+  assert.equal(inwardRight.usedRadialRay, true);
+  assert.equal(inwardRight.side, 1);
+  assert.ok(inwardRight.shelfEndPoint.x > inwardRight.elbowPoint.x);
+  assert.ok(inwardRight.textAnchor.y < inwardRight.elbowPoint.y);
+
+  // Outward drag away from wheel center -> follows outward radial ray cleanly
+  const outward = computeDoglegLeaderPreview({
+    isDiameter: false,
+    radialCenter: center,
+    radialTarget: target,
+    targetTextCenter: { x: 3502, y: -66 },
+    text: "R80.00",
+    textHeight: 3.5,
+  });
+
+  assert.equal(outward.usedRadialRay, true);
+  assert.equal(outward.side, 1);
+  assert.ok(outward.elbowPoint.y < target.y); // Higher up (more negative SVG Y)
+  assert.ok(outward.textAnchor.y < outward.elbowPoint.y);
+});
+
+test("live 1.2mm overlap detection evaluates against horizontal dogleg textBounds during radial drag", () => {
+  // Rotated vertical R80.00 label originally has a narrow tall box, but dragging it
+  // creates a wider horizontal dogleg text box that overlaps a nearby horizontal label.
+  const view: DrawingView = {
+    id: "side_1",
+    label: "导轨侧视",
+    bounds: [0, -100, 120, 40],
+    primitives: [
+      {
+        id: "r80-text",
+        group: "dimensions",
+        color: "#62e0e8",
+        kind: "text",
+        position: [50, -30],
+        text: "R80.00",
+        height: 3.5,
+        rotation: -75,
+        anchor: "middle",
+        baseline: "central",
+        dim_key: "dim:radial:80.00",
+        dim_axis: "radial",
+        display_text: "R80.00",
+        is_diameter: false,
+        radial_center: { x: 30, y: 47.45 },
+        radial_target: { x: 50.06, y: -30 },
+        text_height: 3.5,
+        text_bounds: { min_x: 47.5, min_y: -38, max_x: 52.5, max_y: -22 },
+        defpoints: [
+          { x: 30, y: 47.45 },
+          { x: 50.06, y: -30 },
+        ],
+      },
+      {
+        id: "nearby-linear",
+        group: "dimensions",
+        color: "#62e0e8",
+        kind: "text",
+        position: [63, -20],
+        text: "24.00",
+        height: 3.5,
+        anchor: "middle",
+        baseline: "central",
+        dim_key: "dim:y:24.00",
+        dim_axis: "y",
+        display_text: "24.00",
+        text_bounds: { min_x: 57, min_y: -22, max_x: 69, max_y: -18 },
+      },
+    ],
+  };
+
+  const dims = extractViewDimensions(view);
+  const r80 = dims.find((d) => d.dim_key === "dim:radial:80.00")!;
+  assert.equal(r80.is_diameter, false);
+  assert.deepEqual(r80.radial_center, { x: 30, y: 47.45 });
+  assert.deepEqual(r80.radial_target, { x: 50.06, y: -30 });
+  assert.equal(r80.text_height, 3.5);
+
+  // Idle: narrow rotated box is far enough from [57, -22, 69, -18] -> 0 overlaps
+  assert.equal(findViewDimensionOverlaps(dims, new Map()).length, 0);
+
+  // Drag R80.00 down +10mm in SVG (CAD dy = -10) and right +2mm -> horizontal dogleg text
+  // expands horizontally into [57, 69] and triggers the 1.2mm overlap warning!
+  const dragDelta = new Map([["dim:radial:80.00", { svgDx: 2, svgDy: 10 }]]);
+  const dogleg = computeViewDimensionDoglegPreview(r80, dragDelta.get("dim:radial:80.00"));
+  assert.ok(dogleg);
+  const effectiveBounds = getEffectiveDimensionTextBounds(
+    r80,
+    dragDelta.get("dim:radial:80.00"),
+  );
+  assert.deepEqual(effectiveBounds, dogleg.textBounds);
+  // Horizontal box is wider than it is tall
+  assert.ok(
+    dogleg.textBounds.max_x - dogleg.textBounds.min_x >
+      dogleg.textBounds.max_y - dogleg.textBounds.min_y,
+  );
+
+  const overlaps = findViewDimensionOverlaps(
+    dims,
+    dragDelta,
+    TEXT_OVERLAP_MARGIN_MM,
+    "dim:radial:80.00",
+  );
+  assert.equal(overlaps.length, 1);
+  assert.deepEqual(getOverlapsForDimKey(overlaps, "dim:radial:80.00"), [
+    { otherDimKey: "dim:y:24.00", otherText: "24.00" },
+  ]);
 });
