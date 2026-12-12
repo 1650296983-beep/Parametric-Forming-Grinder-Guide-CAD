@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
+from math import hypot
 from pathlib import Path
 import subprocess
 import sys
@@ -270,6 +271,150 @@ def test_dim_keys_stable_across_step2_preview_and_step3_release(
         assert step2_dims[dim_key]["dim_axis"] == prim["dim_axis"]
 
 
+def _solid_arrow_tip_and_base(entity) -> tuple[tuple[float, float], tuple[float, float], float, float]:
+    pts = [
+        (float(entity.dxf.vtx0.x), float(entity.dxf.vtx0.y)),
+        (float(entity.dxf.vtx1.x), float(entity.dxf.vtx1.y)),
+        (float(entity.dxf.vtx2.x), float(entity.dxf.vtx2.y)),
+    ]
+    edges = [
+        (hypot(pts[1][0] - pts[2][0], pts[1][1] - pts[2][1]), 0, 1, 2),
+        (hypot(pts[0][0] - pts[2][0], pts[0][1] - pts[2][1]), 1, 0, 2),
+        (hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]), 2, 0, 1),
+    ]
+    base_w, tip_idx, b1_idx, b2_idx = min(edges, key=lambda item: item[0])
+    tip = pts[tip_idx]
+    b1, b2 = pts[b1_idx], pts[b2_idx]
+    base_mid = ((b1[0] + b2[0]) / 2.0, (b1[1] + b2[1]) / 2.0)
+    arrow_len = hypot(base_mid[0] - tip[0], base_mid[1] - tip[1])
+    return tip, base_mid, arrow_len, base_w / 2.0
+
+
+def _assert_valid_radial_dogleg_block(
+    doc,
+    dim,
+    *,
+    expect_radial_ray: bool | None = None,
+) -> dict[str, object]:
+    """Assert GB/T 4458.4 / QCAD dogleg integrity on a relocated radial/diameter block."""
+    dt = int(dim.dxf.dimtype) & 15
+    assert dt in {3, 4}
+    is_diameter = dt == 3
+    bname = dim.dxf.get("geometry")
+    assert bname and bname in doc.blocks
+    block = doc.blocks[bname]
+
+    lines = [e for e in block if e.dxftype() == "LINE"]
+    solids = [e for e in block if e.dxftype() == "SOLID"]
+    texts = [e for e in block if e.dxftype() in {"MTEXT", "TEXT"}]
+    points = [e for e in block if e.dxftype() == "POINT"]
+
+    assert len(texts) == 1
+    txt_ent = texts[0]
+    rot = txt_ent.get_rotation() if txt_ent.dxftype() == "MTEXT" else float(txt_ent.dxf.get("rotation", 0.0))
+    assert rot == pytest.approx(0.0, abs=1e-4)
+    bounds = dimension_text_bounds_cad(doc, dim)
+    assert bounds is not None
+    text_cx = (bounds[0] + bounds[2]) / 2.0
+    text_cy = (bounds[1] + bounds[3]) / 2.0
+    text_w = bounds[2] - bounds[0]
+
+    p_def = (float(dim.dxf.defpoint.x), float(dim.dxf.defpoint.y))
+    p_def4 = (float(dim.dxf.defpoint4.x), float(dim.dxf.defpoint4.y))
+
+    # Locked POINT markers must exist at both defpoint and defpoint4.
+    pt_coords = [(float(p.dxf.location.x), float(p.dxf.location.y)) for p in points]
+    assert any(hypot(px - p_def[0], py - p_def[1]) < 1e-3 for px, py in pt_coords)
+    assert any(hypot(px - p_def4[0], py - p_def4[1]) < 1e-3 for px, py in pt_coords)
+
+    # Identify the horizontal landing shelf directly under the horizontal text.
+    horiz_shelves = [
+        ln
+        for ln in lines
+        if abs(float(ln.dxf.start.y) - float(ln.dxf.end.y)) < 1e-4
+        and abs(float(ln.dxf.end.x) - float(ln.dxf.start.x)) > 1.0
+    ]
+    assert len(horiz_shelves) == 1, f"Expected 1 horizontal shelf, found {len(horiz_shelves)}"
+    shelf = horiz_shelves[0]
+    shelf_y = float(shelf.dxf.start.y)
+    s_p0 = (float(shelf.dxf.start.x), shelf_y)
+    s_p1 = (float(shelf.dxf.end.x), shelf_y)
+    shelf_min_x, shelf_max_x = sorted((s_p0[0], s_p1[0]))
+    assert shelf_max_x - shelf_min_x >= text_w - 0.1
+    assert shelf_min_x - 1e-3 <= text_cx <= shelf_max_x + 1e-3
+    assert text_cy > shelf_y + 0.3
+
+    # Locate the leader connecting the circle/arrow to one endpoint of the shelf (the elbow E).
+    non_shelf_lines = [ln for ln in lines if ln is not shelf]
+    elbow = None
+    leader = None
+    leader_attach = None
+    for ln in non_shelf_lines:
+        a = (float(ln.dxf.start.x), float(ln.dxf.start.y))
+        b = (float(ln.dxf.end.x), float(ln.dxf.end.y))
+        for cand_elbow in (s_p0, s_p1):
+            if hypot(a[0] - cand_elbow[0], a[1] - cand_elbow[1]) < 1e-3:
+                leader = ln
+                elbow = cand_elbow
+                leader_attach = b
+                break
+            if hypot(b[0] - cand_elbow[0], b[1] - cand_elbow[1]) < 1e-3:
+                leader = ln
+                elbow = cand_elbow
+                leader_attach = a
+                break
+        if leader is not None:
+            break
+    assert leader is not None and elbow is not None and leader_attach is not None
+
+    if is_diameter:
+        assert len(solids) == 2
+        arrow_geoms = [_solid_arrow_tip_and_base(s) for s in solids]
+        # Both P1 and P2 must have an arrowhead tip touching them (< 0.001 mm).
+        assert any(hypot(tip[0] - p_def[0], tip[1] - p_def[1]) < 1e-3 for tip, _, _, _ in arrow_geoms)
+        assert any(hypot(tip[0] - p_def4[0], tip[1] - p_def4[1]) < 1e-3 for tip, _, _, _ in arrow_geoms)
+        # Leader must connect continuously to either an arrow base or P1/P2.
+        anchors = [p_def, p_def4] + [base for _, base, _, _ in arrow_geoms]
+        assert any(hypot(leader_attach[0] - ax, leader_attach[1] - ay) < 1e-3 for ax, ay in anchors)
+        # Internal diameter bar must exist across P1-P2 (or between inward arrow bases).
+        diam = hypot(p_def4[0] - p_def[0], p_def4[1] - p_def[1])
+        if diam < 2.2 * arrow_geoms[0][2]:
+            assert any(
+                (
+                    hypot(float(ln.dxf.start.x) - p_def[0], float(ln.dxf.start.y) - p_def[1]) < 1e-3
+                    and hypot(float(ln.dxf.end.x) - p_def4[0], float(ln.dxf.end.y) - p_def4[1]) < 1e-3
+                )
+                or (
+                    hypot(float(ln.dxf.start.x) - p_def4[0], float(ln.dxf.start.y) - p_def4[1]) < 1e-3
+                    and hypot(float(ln.dxf.end.x) - p_def[0], float(ln.dxf.end.y) - p_def[1]) < 1e-3
+                )
+                for ln in non_shelf_lines
+            )
+    else:
+        assert len(solids) == 1
+        tip, base_mid, arrow_len, _ = _solid_arrow_tip_and_base(solids[0])
+        assert hypot(tip[0] - p_def4[0], tip[1] - p_def4[1]) < 1e-3
+        # Continuous connection: leader starts at arrow base (or tip if very short).
+        assert (
+            hypot(leader_attach[0] - base_mid[0], leader_attach[1] - base_mid[1]) < 1e-3
+            or hypot(leader_attach[0] - tip[0], leader_attach[1] - tip[1]) < 1e-3
+        )
+        # Arrow and leader must be collinear (zero kink!).
+        adx, ady = base_mid[0] - tip[0], base_mid[1] - tip[1]
+        ldx, ldy = elbow[0] - tip[0], elbow[1] - tip[1]
+        al, ll = hypot(adx, ady), hypot(ldx, ldy)
+        assert al > 1e-6 and ll > 1e-6
+        cross_err = abs((adx * ldy - ady * ldx) / (al * ll))
+        assert cross_err < 1e-3
+        if expect_radial_ray:
+            rdx, rdy = p_def4[0] - p_def[0], p_def4[1] - p_def[1]
+            rl = hypot(rdx, rdy)
+            radial_cross = abs((rdx * ldy - rdy * ldx) / (rl * ll))
+            assert radial_cross < 1e-3
+
+    return {"elbow": elbow, "shelf_y": shelf_y, "text_center": (text_cx, text_cy)}
+
+
 def test_single_guide_linear_radial_and_diameter_offsets_preserve_cad_compliance() -> None:
     machine = load_machine_config("triple_single_down_up")
     _, _, profile, _ = build_single_guide_profile_from_input(_single_tile_design(), machine)
@@ -312,8 +457,8 @@ def test_single_guide_linear_radial_and_diameter_offsets_preserve_cad_compliance
             expected_shifts[k] = (6.0, 4.0)
         elif txt == "R80.00" and not picked_r80:
             assert dimension_axis(dim) == "radial"
-            offsets.append({"dim_key": k, "handle": h, "role": None, "dx": -5.0, "dy": -3.0})
-            expected_shifts[k] = (-5.0, -3.0)
+            offsets.append({"dim_key": k, "handle": h, "role": None, "dx": -10.0, "dy": -3.0})
+            expected_shifts[k] = (-10.0, -3.0)
             picked_r80 = True
     assert len(offsets) == 5
 
@@ -338,6 +483,13 @@ def test_single_guide_linear_radial_and_diameter_offsets_preserve_cad_compliance
         actual_dy = (b1[1] + b1[3] - b0[1] - b0[3]) / 2.0
         assert actual_dx == pytest.approx(exp_dx, abs=0.01)
         assert actual_dy == pytest.approx(exp_dy, abs=0.01)
+        if dimension_axis(by_key[k]) == "radial":
+            txt = str(by_key[k].dxf.get("text", ""))
+            _assert_valid_radial_dogleg_block(
+                shifted_doc,
+                by_key[k],
+                expect_radial_ray=(txt in {"R27.03", "R80.00"}),
+            )
 
     audit = build_dimension_definition_point_audit_from_doc(shifted_doc, profile, machine)
     assert audit["release_allowed"] is True
@@ -347,6 +499,237 @@ def test_single_guide_linear_radial_and_diameter_offsets_preserve_cad_compliance
 
     inspection = inspect_release_doc(profile, machine, shifted_doc)
     assert inspection["release_allowed"] is True
+
+
+def test_linear_27_perpendicular_and_shift_parallel_drag_preserve_qcad_geometry() -> None:
+    machine = load_machine_config("triple_single_down_up")
+    _, _, profile, _ = build_single_guide_profile_from_input(_single_tile_design(), machine)
+    base_doc = build_dxf_document(
+        profile,
+        output_mode="release",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+    )
+    keys = compute_dimension_keys(base_doc)
+    base_27 = next(d for d in base_doc.modelspace().query("DIMENSION") if str(d.dxf.get("text", "")) == "27.00")
+    key_27 = keys[str(base_27.dxf.handle)]
+    orig_defpoint_x = float(base_27.dxf.defpoint.x)
+    orig_p2 = (float(base_27.dxf.defpoint2.x), float(base_27.dxf.defpoint2.y))
+    orig_p3 = (float(base_27.dxf.defpoint3.x), float(base_27.dxf.defpoint3.y))
+    ext_min_y, ext_max_y = sorted((orig_p2[1], orig_p3[1]))
+    base_block = base_doc.blocks[base_27.dxf.geometry]
+    base_solids = [_solid_arrow_tip_and_base(e) for e in base_block if e.dxftype() == "SOLID"]
+    assert len(base_solids) == 2
+    base_bounds = dimension_text_bounds_cad(base_doc, base_27)
+    assert base_bounds is not None
+
+    # 1. Pure perpendicular drag (dx = -6.0, dy = 0.0): zero style change, zero spurious tail, 0.0000 mm error.
+    perp_doc = build_dxf_document(
+        profile,
+        output_mode="release",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+        dimension_offsets=[{"dim_key": key_27, "dx": -6.0, "dy": 0.0}],
+    )
+    perp_27 = next(d for d in perp_doc.modelspace().query("DIMENSION") if str(d.dxf.get("text", "")) == "27.00")
+    assert (int(perp_27.dxf.dimtype) & 128) == 0
+    assert float(perp_27.dxf.defpoint.x) == pytest.approx(orig_defpoint_x - 6.0, abs=1e-6)
+    assert (float(perp_27.dxf.defpoint2.x), float(perp_27.dxf.defpoint2.y)) == pytest.approx(orig_p2, abs=1e-6)
+    assert (float(perp_27.dxf.defpoint3.x), float(perp_27.dxf.defpoint3.y)) == pytest.approx(orig_p3, abs=1e-6)
+
+    perp_block = perp_doc.blocks[perp_27.dxf.geometry]
+    perp_solids = [_solid_arrow_tip_and_base(e) for e in perp_block if e.dxftype() == "SOLID"]
+    assert len(perp_solids) == len(base_solids) == 2
+    for (_, _, b_len, b_hw), (_, _, p_len, p_hw) in zip(base_solids, perp_solids):
+        assert p_len == pytest.approx(b_len, abs=1e-6)
+        assert p_hw == pytest.approx(b_hw, abs=1e-6)
+
+    new_dim_x = orig_defpoint_x - 6.0
+    ext_lines = []
+    dim_lines = []
+    for e in perp_block:
+        if e.dxftype() != "LINE":
+            continue
+        sy, ey = float(e.dxf.start.y), float(e.dxf.end.y)
+        sx, ex = float(e.dxf.start.x), float(e.dxf.end.x)
+        if abs(sy - ey) < 1e-3:
+            ext_lines.append((sx, ex, sy))
+        elif abs(sx - new_dim_x) < 1e-3 and abs(ex - new_dim_x) < 1e-3:
+            dim_lines.append(sorted((sy, ey)))
+    assert len(ext_lines) == 2
+    for sx, ex, _ in ext_lines:
+        assert max(sx, ex) == pytest.approx(orig_p2[0], abs=1e-6)
+        assert min(sx, ex) == pytest.approx(new_dim_x - 2.0, abs=1e-6)
+    # Exactly one inner dimension line, ZERO top/bottom tails added!
+    assert len(dim_lines) == 1
+    assert dim_lines[0][0] >= ext_min_y - 1e-3 and dim_lines[0][1] <= ext_max_y + 1e-3
+
+    perp_bounds = dimension_text_bounds_cad(perp_doc, perp_27)
+    assert perp_bounds is not None
+    assert (perp_bounds[0] + perp_bounds[2] - base_bounds[0] - base_bounds[2]) / 2.0 == pytest.approx(-6.0, abs=0.01)
+    assert (perp_bounds[1] + perp_bounds[3] - base_bounds[1] - base_bounds[3]) / 2.0 == pytest.approx(0.0, abs=0.01)
+
+    perp_audit = build_dimension_definition_point_audit_from_doc(perp_doc, profile, machine)
+    assert perp_audit["release_allowed"] is True
+    entry_27 = next(e for e in perp_audit["dimensions"] if e["dimension_handle"] == str(perp_27.dxf.handle))
+    assert entry_27["point_error"] == 0.0
+
+    # 2. Shift-style parallel dy staying INSIDE [ext_min, ext_max]: text moves smoothly, STILL zero tail!
+    inside_doc = build_dxf_document(
+        profile,
+        output_mode="release",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+        dimension_offsets=[{"dim_key": key_27, "dx": -6.0, "dy": -4.0}],
+    )
+    inside_27 = next(d for d in inside_doc.modelspace().query("DIMENSION") if str(d.dxf.get("text", "")) == "27.00")
+    inside_bounds = dimension_text_bounds_cad(inside_doc, inside_27)
+    assert inside_bounds is not None
+    assert (inside_bounds[0] + inside_bounds[2] - base_bounds[0] - base_bounds[2]) / 2.0 == pytest.approx(-6.0, abs=0.01)
+    assert (inside_bounds[1] + inside_bounds[3] - base_bounds[1] - base_bounds[3]) / 2.0 == pytest.approx(-4.0, abs=0.01)
+    inside_dim_lines = [
+        sorted((float(e.dxf.start.y), float(e.dxf.end.y)))
+        for e in inside_doc.blocks[inside_27.dxf.geometry]
+        if e.dxftype() == "LINE"
+        and abs(float(e.dxf.start.x) - new_dim_x) < 1e-3
+        and abs(float(e.dxf.end.x) - new_dim_x) < 1e-3
+    ]
+    assert len(inside_dim_lines) == 1
+    assert inside_dim_lines[0][0] >= ext_min_y - 1e-3 and inside_dim_lines[0][1] <= ext_max_y + 1e-3
+
+    # 3. Shift-style parallel dy leaving [ext_min, ext_max] downward: tail appears ONLY on the bottom!
+    outside_doc = build_dxf_document(
+        profile,
+        output_mode="release",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+        dimension_offsets=[{"dim_key": key_27, "dx": -6.0, "dy": -20.0}],
+    )
+    outside_27 = next(d for d in outside_doc.modelspace().query("DIMENSION") if str(d.dxf.get("text", "")) == "27.00")
+    outside_bounds = dimension_text_bounds_cad(outside_doc, outside_27)
+    assert outside_bounds is not None
+    assert (outside_bounds[1] + outside_bounds[3] - base_bounds[1] - base_bounds[3]) / 2.0 == pytest.approx(-20.0, abs=0.01)
+    outside_dim_lines = [
+        sorted((float(e.dxf.start.y), float(e.dxf.end.y)))
+        for e in outside_doc.blocks[outside_27.dxf.geometry]
+        if e.dxftype() == "LINE"
+        and abs(float(e.dxf.start.x) - new_dim_x) < 1e-3
+        and abs(float(e.dxf.end.x) - new_dim_x) < 1e-3
+    ]
+    assert any(seg[0] < outside_bounds[1] and seg[1] == pytest.approx(ext_min_y, abs=1e-3) for seg in outside_dim_lines)
+    assert not any(seg[1] > ext_max_y + 1e-3 for seg in outside_dim_lines)
+    assert build_dimension_definition_point_audit_from_doc(outside_doc, profile, machine)["release_allowed"] is True
+
+    # 4. Crossing opposite side of defpoints flips extension gap & overshoot cleanly.
+    synth = ezdxf.new("R2010")
+    msp = synth.modelspace()
+    dim_ov = msp.add_linear_dim(
+        base=(20.0, -6.0),
+        p1=(0.0, 0.0),
+        p2=(40.0, 0.0),
+        angle=0.0,
+        override={"dimexo": 0.3, "dimexe": 0.8},
+    )
+    dim_ov.render()
+    sdim = dim_ov.dimension
+    skeys = compute_dimension_keys(synth)
+    apply_custom_dimension_offsets(synth, [{"dim_key": skeys[str(sdim.dxf.handle)], "dx": 0.0, "dy": 16.0}])
+    assert float(sdim.dxf.defpoint.y) == pytest.approx(10.0, abs=1e-6)
+    assert (float(sdim.dxf.defpoint2.x), float(sdim.dxf.defpoint2.y)) == pytest.approx((0.0, 0.0), abs=1e-6)
+    assert (float(sdim.dxf.defpoint3.x), float(sdim.dxf.defpoint3.y)) == pytest.approx((40.0, 0.0), abs=1e-6)
+    flipped_exts = [
+        sorted((float(e.dxf.start.y), float(e.dxf.end.y)))
+        for e in synth.blocks[sdim.dxf.geometry]
+        if e.dxftype() == "LINE" and abs(float(e.dxf.start.x) - float(e.dxf.end.x)) < 1e-3
+    ]
+    assert len(flipped_exts) == 2
+    for low_y, high_y in flipped_exts:
+        assert low_y == pytest.approx(0.3, abs=1e-3)
+        assert high_y == pytest.approx(10.8, abs=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("label", "dx", "dy"),
+    [
+        ("bottom_left", -5.0, -24.0),
+        ("top_right", 58.0, 14.0),
+    ],
+)
+def test_diameter_4_phi_1_dogleg_rebuild_both_quadrants(label: str, dx: float, dy: float) -> None:
+    machine = load_machine_config("triple_single_down_up")
+    _, _, profile, _ = build_single_guide_profile_from_input(_single_tile_design(), machine)
+    base_doc = build_dxf_document(
+        profile,
+        output_mode="release",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+    )
+    keys = compute_dimension_keys(base_doc)
+    before = _snapshot_locked_defpoints(base_doc)
+    diam_base = next(d for d in base_doc.modelspace().query("DIMENSION") if str(d.dxf.get("text", "")) == "4-<>")
+    diam_key = keys[str(diam_base.dxf.handle)]
+
+    moved_doc = build_dxf_document(
+        profile,
+        output_mode="release",
+        machine_id=machine.machine_id,
+        machine_config_override=machine,
+        dimension_offsets=[{"dim_key": diam_key, "dx": dx, "dy": dy}],
+    )
+    _assert_locked_defpoints_unchanged(before, moved_doc)
+    diam_moved = next(d for d in moved_doc.modelspace().query("DIMENSION") if str(d.dxf.get("text", "")) == "4-<>")
+    _assert_valid_radial_dogleg_block(moved_doc, diam_moved)
+
+    audit = build_dimension_definition_point_audit_from_doc(moved_doc, profile, machine)
+    assert audit["release_allowed"] is True, f"{label}: {audit}"
+    entry = next(e for e in audit["dimensions"] if e["dimension_handle"] == str(diam_moved.dxf.handle))
+    assert entry["point_error"] <= 0.01
+
+
+def test_drawing_scene_exposes_radial_and_diameter_metadata_in_svg_coords() -> None:
+    single = load_machine_config("triple_single_down_up")
+    _, _, s_profile, _ = build_single_guide_profile_from_input(_single_tile_design(), single)
+    s_doc = build_dxf_document(
+        s_profile, output_mode="release", machine_id=single.machine_id, machine_config_override=single
+    )
+    s_scene = scene_from_document(s_doc, single, source="release_dxf")
+    _assert_no_none_values(s_scene)
+    s_dims = _scene_dim_index(s_scene)
+
+    diam_prim = next(p for p in s_dims.values() if p.get("display_text") == "4-∅1.00")
+    assert diam_prim["dim_axis"] == "radial"
+    assert diam_prim["is_diameter"] is True
+    assert set(diam_prim["radial_center"]) == {"x", "y"}
+    assert set(diam_prim["radial_target"]) == {"x", "y"}
+    assert set(diam_prim["radial_opposite"]) == {"x", "y"}
+    assert diam_prim["text_height"] == pytest.approx(3.5, abs=1e-4)
+    assert diam_prim["radial_center"]["x"] == pytest.approx(
+        (diam_prim["radial_target"]["x"] + diam_prim["radial_opposite"]["x"]) / 2.0, abs=1e-3
+    )
+    assert diam_prim["radial_center"]["y"] == pytest.approx(
+        (diam_prim["radial_target"]["y"] + diam_prim["radial_opposite"]["y"]) / 2.0, abs=1e-3
+    )
+    assert hypot(
+        diam_prim["radial_target"]["x"] - diam_prim["radial_opposite"]["x"],
+        diam_prim["radial_target"]["y"] - diam_prim["radial_opposite"]["y"],
+    ) == pytest.approx(1.0, abs=1e-3)
+
+    r80_prim = next(p for p in s_dims.values() if p.get("display_text") == "R80.00")
+    assert r80_prim["dim_axis"] == "radial"
+    assert r80_prim["is_diameter"] is False
+    assert "radial_opposite" not in r80_prim
+    assert r80_prim["text_height"] > 0.0
+    assert hypot(
+        r80_prim["radial_target"]["x"] - r80_prim["radial_center"]["x"],
+        r80_prim["radial_target"]["y"] - r80_prim["radial_center"]["y"],
+    ) == pytest.approx(80.0, abs=1e-2)
+
+    linear_prim = next(p for p in s_dims.values() if p.get("display_text") == "27.00")
+    assert linear_prim["dim_axis"] == "x"
+    assert "is_diameter" not in linear_prim
+    assert "radial_center" not in linear_prim
+    assert "radial_target" not in linear_prim
+    assert "radial_opposite" not in linear_prim
 
 
 def test_bed_618_2_r050_and_dual_guide_r30_r80_offsets_pass_full_audit() -> None:
@@ -394,6 +777,10 @@ def test_bed_618_2_r050_and_dual_guide_r30_r80_offsets_pass_full_audit() -> None
         dimension_offsets=bed_offsets,
     )
     _assert_locked_defpoints_unchanged(bed_before, bed_shifted)
+    bed_shifted_keys = compute_dimension_keys(bed_shifted)
+    bed_by_key = {bed_shifted_keys[str(d.dxf.handle)]: d for d in bed_shifted.modelspace().query("DIMENSION") if str(d.dxf.handle) in bed_shifted_keys}
+    for off in bed_offsets:
+        _assert_valid_radial_dogleg_block(bed_shifted, bed_by_key[off["dim_key"]])
     bed_audit = build_dimension_definition_point_audit_from_doc(bed_shifted, bed_profile, bed)
     assert bed_audit["release_allowed"] is True
     assert all(e["point_error"] <= 0.01 for e in bed_audit["dimensions"])
@@ -447,10 +834,26 @@ def test_bed_618_2_r050_and_dual_guide_r30_r80_offsets_pass_full_audit() -> None
         dimension_offsets=dual_offsets,
     )
     _assert_locked_defpoints_unchanged(dual_before, dual_shifted)
+    dual_shifted_keys = compute_dimension_keys(dual_shifted)
+    dual_by_key = {dual_shifted_keys[str(d.dxf.handle)]: d for d in dual_shifted.modelspace().query("DIMENSION") if str(d.dxf.handle) in dual_shifted_keys}
+    moved_dual_radial_handles = set()
+    for off in dual_offsets:
+        dim_obj = dual_by_key[off["dim_key"]]
+        if dimension_axis(dim_obj) == "radial":
+            moved_dual_radial_handles.add(str(dim_obj.dxf.handle))
+            txt_obj = str(dim_obj.dxf.get("text", ""))
+            _assert_valid_radial_dogleg_block(
+                dual_shifted,
+                dim_obj,
+                expect_radial_ray=(txt_obj in {"R30.00", "R80.00"}),
+            )
     dual_audit = build_dimension_definition_point_audit_from_doc(dual_shifted, dual_profile, dual)
     assert dual_audit["release_allowed"] is True
     assert dual_audit["dimension_text_overlaps"] == []
     assert all(e["point_error"] <= 0.01 for e in dual_audit["dimensions"])
+    for entry in dual_audit["dimensions"]:
+        if entry["dimension_handle"] in moved_dual_radial_handles and entry["dimension_role"] in {"R_form", "relief"}:
+            assert entry["annotation_block_bound"] is True
 
 
 def test_step2_validate_and_cli_dimension_offsets_json(tmp_path: Path) -> None:
@@ -919,7 +1322,9 @@ def test_real_autocad_2024_dwg_conversion_and_reopen_audit_on_offset_dxf(
         h = str(dim.dxf.handle)
         k = keys[h]
         txt = str(dim.dxf.get("text", ""))
-        if txt == "5.32±0.01":
+        if txt == "27.00":
+            offsets.append({"dim_key": k, "handle": h, "role": "fixed_section_height", "dx": -6.0, "dy": 0.0})
+        elif txt == "5.32±0.01":
             offsets.append({"dim_key": k, "handle": h, "role": "slot_width", "dx": 4.0, "dy": -3.0})
         elif txt == "3.77":
             offsets.append({"dim_key": k, "handle": h, "role": "guide_thickness", "dx": 5.0, "dy": -4.0})
@@ -928,7 +1333,7 @@ def test_real_autocad_2024_dwg_conversion_and_reopen_audit_on_offset_dxf(
         elif txt == "R27.03":
             offsets.append({"dim_key": k, "handle": h, "role": "R_form", "dx": 6.0, "dy": 4.0})
         elif txt == "R80.00" and not picked_r80:
-            offsets.append({"dim_key": k, "handle": h, "role": None, "dx": -5.0, "dy": -3.0})
+            offsets.append({"dim_key": k, "handle": h, "role": None, "dx": -10.0, "dy": -3.0})
             picked_r80 = True
 
     offset_doc = build_dxf_document(
@@ -980,6 +1385,12 @@ def test_real_autocad_2024_dwg_conversion_and_reopen_audit_on_offset_dxf(
             continue
         if txt == "R30.00":
             dual_offsets.append({"dim_key": k, "handle": h, "role": "R_form", "dx": -4.0, "dy": -5.0})
+            seen.add(txt)
+        elif txt == "4-R0.50":
+            dual_offsets.append({"dim_key": k, "handle": h, "role": None, "dx": 5.0, "dy": 4.0})
+            seen.add(txt)
+        elif txt == "R80.00":
+            dual_offsets.append({"dim_key": k, "handle": h, "role": None, "dx": -4.0, "dy": 3.0})
             seen.add(txt)
         elif txt == "2.00":
             dual_offsets.append({"dim_key": k, "handle": h, "role": "section_center_opening", "dx": -14.0, "dy": 4.0})
