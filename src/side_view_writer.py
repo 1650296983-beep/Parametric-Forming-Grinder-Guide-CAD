@@ -16,6 +16,7 @@ from .dimension_writer import (
     add_linear_dimension_with_text,
     apply_linear_outside_extension,
     copy_template_dimension_without_associations,
+    render_linear_dimension,
     sync_aligned_radius_block,
 )
 from .dimension_roles import (
@@ -307,7 +308,10 @@ def _copy_side_template_entities(
             continue
         if derived_dimension_updated:
             try:
-                copied.render()
+                if (int(copied.dxf.get("dimtype", 0)) & 15) in {0, 1}:
+                    render_linear_dimension(copied)
+                else:
+                    copied.render()
             except Exception:
                 pass
             custom_layout = getattr(copied, "_cad_custom_dimension_layout", None)
@@ -401,7 +405,6 @@ def _bind_r80_dimensions_to_formal_arcs(
             leader_end,
             text_midpoint,
             text_rotation,
-            arrow_len=2.2,
         )
         _sync_dimension_block_text(dimension)
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .block_geometry import BlockGuideSection
+from .dimension_arrow_audit import build_dimension_arrow_audit
 from .dimension_layout import find_dimension_text_overlaps
 from .cavity_projection import derive_cavity_projection_profile
 from .dimension_roles import (
@@ -269,6 +270,7 @@ def build_dimension_definition_point_audit_from_doc(
     text_mismatches = _dimension_text_measurement_mismatches(entries)
     orphan_dimensions = _orphan_parametric_dimensions(entries, profile)
     text_overlaps = find_dimension_text_overlaps(doc)
+    dimension_arrow_audit = build_dimension_arrow_audit(doc)
     return {
         "dxf_path": str(dxf_path),
         "point_tolerance": POINT_TOLERANCE,
@@ -282,11 +284,13 @@ def build_dimension_definition_point_audit_from_doc(
         "text_measurement_mismatches": text_mismatches,
         "orphan_parametric_dimensions": orphan_dimensions,
         "dimension_text_overlaps": text_overlaps,
+        "dimension_arrow_audit": dimension_arrow_audit,
         "release_allowed": all_bound
         and all(item["status"] == "PASS" for item in role_audit.values())
         and not text_mismatches
         and not orphan_dimensions
-        and not text_overlaps,
+        and not text_overlaps
+        and bool(dimension_arrow_audit["release_allowed"]),
     }
 
 

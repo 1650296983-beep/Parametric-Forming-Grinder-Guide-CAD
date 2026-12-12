@@ -7,6 +7,7 @@ from typing import Any
 
 from .block_geometry import BlockGuideSection
 from .cavity_projection import derive_cavity_projection_profile, audit_wheel_projection_openings
+from .dimension_arrow_audit import build_dimension_arrow_audit
 from .dimension_writer import DIMENSION_LAYER, TEXT_NOTE_LAYER
 from .dimension_roles import (
     LOWER_WHEEL_KEY_PROCESS_HEIGHT,
@@ -104,6 +105,7 @@ def inspect_release_doc(
         _check_four_relief_arcs_are_outer(doc, profile),
         _check_section_contour_closure(doc, machine),
         _check_side_wheel_arc_outer_connectivity(doc, machine),
+        _check_dimension_arrow_integrity(doc),
         *_dimension_consistency_checks(doc, profile, machine),
     ]
     lower_notch_check = _check_lower_wheel_notch_safety(doc, profile, machine)
@@ -151,6 +153,15 @@ def inspect_release_doc(
 
 def _check(name: str, ok: bool, details: dict[str, Any]) -> InspectionCheck:
     return InspectionCheck(name=name, ok=bool(ok), details=details)
+
+
+def _check_dimension_arrow_integrity(doc: Any) -> InspectionCheck:
+    audit = build_dimension_arrow_audit(doc)
+    return _check(
+        "dimension_arrow_integrity",
+        audit["release_allowed"],
+        audit,
+    )
 
 
 def _check_section_contour_closure(

@@ -19,6 +19,7 @@ from .dimension_writer import (
     TEMPLATE_DIMENSION_TEXT_HEIGHT,
     add_linear_dimension_with_text,
     apply_linear_outside_extension,
+    render_linear_dimension,
     sync_aligned_radius_block,
 )
 from .dimension_roles import SECTION_CENTER_OPENING, SECTION_R_FORM, set_dimension_role
@@ -31,6 +32,7 @@ from .dimension_precision import (
     build_dimension_precision_audit,
     normalize_dimension_display_precision,
 )
+from .dimension_arrow_audit import build_dimension_arrow_audit
 from .dxf_writer import (
     DEBUG_CONTROL_LAYER,
     DEBUG_POINTS_LAYER,
@@ -451,6 +453,7 @@ class DualGuideTemplateEngine:
             profile,
             expected_sections=self.machine.guide_sections,
         )
+        dimension_arrow_audit = build_dimension_arrow_audit(doc)
         if output_mode == "release" and not (
             all(item["is_bound_to_wheel_crown"] for item in side_view_dimension_audit)
             and bool(r80_radius_dimension_audit)
@@ -467,6 +470,7 @@ class DualGuideTemplateEngine:
             and wheel_notch_geometry_audit["release_allowed"]
             and duplicate_entity_audit["release_allowed"]
             and dimension_precision_audit["release_allowed"]
+            and dimension_arrow_audit["release_allowed"]
             and all(item["release_allowed"] for item in outer_relief_arc_audit)
             and main_arc_sweeps_audit["release_allowed"]
         ):
@@ -481,6 +485,7 @@ class DualGuideTemplateEngine:
             "removed_side_cavity_duplicates": removed_side_cavity_duplicates,
             "parametric_duplicate_audit": duplicate_entity_audit,
             "dimension_precision_audit": dimension_precision_audit,
+            "dimension_arrow_audit": dimension_arrow_audit,
             "outer_relief_arc_audit": outer_relief_arc_audit,
             "main_arc_sweeps_audit": main_arc_sweeps_audit,
             "release_cleanup": cleanup_summary,
@@ -668,22 +673,20 @@ class DualGuideTemplateEngine:
             )
         ]
         if slot_width_dim is not None:
-            _update_block_slot_width_dimension(doc, slot_width_dim, profile.guide_spec.slot_width_dimension_text, geometry)
-            _bind_slot_width_dimension_to_geometry(
-                slot_width_dim,
-                geometry,
+            slot_mid_y = (geometry.base_y + geometry.top_y) / 2.0
+            defpoint_y_override = (
+                geometry.outer_bottom - 4.5
+                if float(slot_width_dim.dxf.defpoint.y) > geometry.outer_bottom - 1.0
+                else None
             )
-            if float(slot_width_dim.dxf.defpoint.y) > geometry.outer_bottom - 1.0:
-                slot_width_dim.dxf.defpoint = (
-                    geometry.left_x,
-                    geometry.outer_bottom - 4.5,
-                    0.0,
-                )
-                apply_linear_outside_extension(slot_width_dim, "right")
-                stacked_text = profile.guide_spec.slot_width_dimension_text.replace(
-                    "\u00b10.01", r"{\H0.7x;\S+0.01^ -0.01;} "
-                )
-                _set_dimension_block_text(doc, slot_width_dim, stacked_text)
+            _update_block_slot_width_dimension(
+                doc,
+                slot_width_dim,
+                profile.guide_spec.slot_width_dimension_text,
+                geometry,
+                y_override=slot_mid_y,
+                defpoint_y_override=defpoint_y_override,
+            )
         else:
             slot_width_dim = _add_slot_width_dimension(
                 modelspace,
@@ -691,11 +694,14 @@ class DualGuideTemplateEngine:
                 geometry,
             )
         if thickness_dim is not None:
-            _update_block_thickness_dimension(doc, thickness_dim, f"{profile.guide_spec.guide_thickness:.2f}", geometry)
-            _bind_guide_thickness_dimension_to_geometry(
+            point_1, point_2 = _guide_thickness_geometry_points(profile, geometry)
+            _update_block_thickness_dimension(
+                doc,
                 thickness_dim,
-                profile,
+                f"{profile.guide_spec.guide_thickness:.2f}",
                 geometry,
+                point_1=point_1,
+                point_2=point_2,
             )
         else:
             thickness_dim = _add_guide_thickness_dimension(
@@ -1423,7 +1429,7 @@ class DualGuideTemplateEngine:
                     _set_dimension_actual_measurement(dimension, measured)
                     dimension.dxf.text = f"{measured:.2f}"
                     try:
-                        dimension.render()
+                        render_linear_dimension(dimension)
                     except Exception:
                         # Some historical template dimensions have incomplete
                         # association data; their definition points and block
@@ -1653,7 +1659,6 @@ class DualGuideTemplateEngine:
                 leader_end,
                 text_midpoint,
                 text_rotation,
-                arrow_len=2.2,
             )
             _set_dimension_block_text(modelspace.doc, dimension, dimension.dxf.text)
 
@@ -1949,6 +1954,10 @@ class DualGuideTemplateEngine:
             ),
             "release_cleanup": release_cleanup,
             "dimension_definition_point_audit": dimension_audit,
+            "dimension_arrow_audit": release_result.get(
+                "dimension_arrow_audit",
+                dimension_audit.get("dimension_arrow_audit"),
+            ),
             "release_line_type_audit": line_type_audit,
             "section_contour_closure_audit": section_contour_audit,
             "guide_section_spacing": {
@@ -2034,6 +2043,10 @@ class DualGuideTemplateEngine:
                 "main_arc_sweeps_valid": release_result.get(
                     "main_arc_sweeps_audit",
                     {"release_allowed": True},
+                )["release_allowed"],
+                "dimension_arrow_integrity": release_result.get(
+                    "dimension_arrow_audit",
+                    dimension_audit.get("dimension_arrow_audit", {"release_allowed": True}),
                 )["release_allowed"],
             },
             "release_allowed": release_gate,
@@ -2608,7 +2621,6 @@ def _apply_dual_r_form_geometry(
         leader_end,
         text_midpoint,
         text_rotation,
-        arrow_len=1.5,
     )
     _set_dimension_block_text(doc, dimension, label)
 
@@ -2983,8 +2995,11 @@ def _side_view_dimension_audit(
         if dimension is not None:
             p2 = dimension.dxf.defpoint2
             p3 = dimension.dxf.defpoint3
-            dimension_defpoint = (round(float(p2.x), 3), round(float(p2.y), 3))
-            datum_defpoint = (round(float(p3.x), 3), round(float(p3.y), 3))
+            d2 = abs(float(p2.x) - crown[0]) + abs(float(p2.y) - crown[1])
+            d3 = abs(float(p3.x) - crown[0]) + abs(float(p3.y) - crown[1])
+            crown_pt, datum_pt = (p2, p3) if d2 <= d3 else (p3, p2)
+            dimension_defpoint = (round(float(crown_pt.x), 3), round(float(crown_pt.y), 3))
+            datum_defpoint = (round(float(datum_pt.x), 3), round(float(datum_pt.y), 3))
             measured_value = round(float(dimension.get_measurement()), 3)
             is_bound = (
                 abs(dimension_defpoint[0] - crown[0]) <= 0.001
@@ -3187,7 +3202,12 @@ def _dimension_bound_to_crown(modelspace: Any, crown: tuple[float, float]):
         if not (0.1 <= measurement <= 20.0):
             continue
         p2 = dimension.dxf.defpoint2
-        candidates.append((abs(float(p2.x) - crown[0]) + abs(float(p2.y) - crown[1]), dimension))
+        p3 = dimension.dxf.defpoint3
+        dist = min(
+            abs(float(p2.x) - crown[0]) + abs(float(p2.y) - crown[1]),
+            abs(float(p3.x) - crown[0]) + abs(float(p3.y) - crown[1]),
+        )
+        candidates.append((dist, dimension))
     if not candidates:
         return None
     distance, dimension = min(candidates, key=lambda item: item[0])

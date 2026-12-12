@@ -70,3 +70,13 @@ leaves change across the two dual-guide fixtures and both output modes.
 The shared layout places both section labels above and to the right of their
 openings. Measured endpoints, values, real cavity geometry and every original
 fixture hash are unchanged. Single-guide layouts remain unchanged.
+
+The 2026-12-12 dimension arrow integrity repair enforces canonical linear
+definition-point ordering (`(defpoint3 - defpoint2) · (cos(angle), sin(angle)) >= 0`)
+before rendering, replaces piecewise `*D` vertex warping with full canonical `*D`
+rebuilding (including near-side `top_gap` binding and GB/T 4458.4 radial/diameter
+rebuilds), and enables the `*D` arrow & extension-line release gate across all 7
+machines. The overlay updates only annotation `definition_points` (canonical
+`defpoint2`/`defpoint3` order, `defpoint` sync, `text_midpoint`, and near-side
+`top_gap` X anchor) and corresponding DXF `extents` leaves. All measured values,
+product/machine geometry, and frozen source SHA-256 hashes remain unchanged.

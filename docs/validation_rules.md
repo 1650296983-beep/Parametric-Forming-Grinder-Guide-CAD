@@ -156,7 +156,16 @@ R0.50 决定，不得随槽宽外移；主 R 的实际圆心必须位于 `arc_si
 中点 X 必须在左槽边外、右侧弧的中点 X 必须在右槽边外。任一短内弧、扫角
 反向或只有部分避空被修正时，禁止 release。双导轨的两节必须分别通过。
 
-所有机台 release 均必须执行：参数图元重复审计、完整 DIMENSION 定义点审计、关键尺寸角色审计、侧视砂轮圆弧与外轮廓端点连通性审计（误差 `<= 0.001 mm`，按任务输入砂轮半径而非硬编码 `R80`）、上下砂轮缺口安全审计（含 `BlockGuideSection` 与 `TileSection`）和两位小数显示审计。单导轨与双导轨的失败原因均通过 `src/validation_report.py::build_audit_summary` 与 `validation_failure_message` 输出统一中文诊断。任一失败不得晋级正式 `release.dxf`。砂轮半径审计使用任务输入值，默认 `R80`。
+所有机台 release 均必须执行：参数图元重复审计、完整 DIMENSION 定义点审计、`*D` 标注块箭头与尺寸界线几何完整性审计（`src/dimension_arrow_audit.py::build_dimension_arrow_audit`）、关键尺寸角色审计、侧视砂轮圆弧与外轮廓端点连通性审计（误差 `<= 0.001 mm`，按任务输入砂轮半径而非硬编码 `R80`）、上下砂轮缺口安全审计（含 `BlockGuideSection` 与 `TileSection`）和两位小数显示审计。单导轨与双导轨的失败原因均通过 `src/validation_report.py::build_audit_summary` 与 `validation_failure_message` 输出统一中文诊断。任一失败不得晋级正式 `release.dxf`。砂轮半径审计使用任务输入值，默认 `R80`。
+
+## `*D` 标注块箭头与尺寸界线完整性门禁
+
+所有机台在单导轨（`src/inspection.py`、`src/validator.py`）、双导轨（`src/dual_guide_engine.py`）与统一定义点审计（`src/dual_guide_release_audit.py`）中均须执行 `dimension_arrow_audit`，并将结果写入 `report.json` 与 `dimension_definition_point_audit.json`：
+
+1. **禁止 `*D` 顶点扭曲与非规范线性渲染**：线性标注更新参数后必须先按 `(defpoint3 - defpoint2) · (cos(angle), sin(angle)) >= 0` 规范化定义点顺序，再经 `render_linear_dimension` / `rebuild_linear_dimension_block` 完整重建 `*D` 块（保留模板文字样式、公差堆叠与外侧引出尾线；`top_gap` 按标注线所在侧绑定近侧槽顶/外框顶）；半径/直径标注必须按有效 `dimasz` 完整重建箭头与引线，严禁残留旧模板浮空箭头。
+2. **线性 `DIMENSION` 检查**：`*D` 块非空且无零长度线段（`<= 1e-6 mm`）；恰有 `2` 个箭头（`SOLID` 或 `INSERT`），尖端与 `defpoint2`/`defpoint3` 在尺寸线上的投影重合（误差 `<= 0.02 mm`）；两箭头长度差 `<= 0.05 mm` 且均在 `[0.65, 1.35] * dimasz` 内，长宽比在 `[1.8, 4.8]` 内；两箭头严格共轴反向（点积 `< -0.95`）；窄跨度不得出现向内挤压碰撞，宽跨度不得出现反向外置箭头；当定义点偏离尺寸线超过 `0.5 mm` 且未抑制尺寸界线时，必须存在对应尺寸界线。
+3. **半径 / 直径 `DIMENSION` 检查**：至少存在 `1` 个有效箭头，长度在 `[0.65, 1.35] * dimasz`、长宽比在 `[1.8, 4.8]`；半径标注所有箭头尖端均须落在 `defpoint4` `0.05 mm` 内；双箭头直径标注须同时锚定 `defpoint` 与 `defpoint4` 且不得存在脱离圆周的浮空箭头。
+4. 交互式拖动偏移（`apply_custom_dimension_offsets`）之后的正式候选 DXF 同样受本门禁约束，任一异常即禁止晋级 `release.dxf`。
 
 ## report.json
 

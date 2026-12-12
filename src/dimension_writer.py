@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import acos, asin, atan2, cos, radians, sin
+from math import acos, asin, atan2, cos, degrees, hypot, radians, sin
 from pathlib import Path
 
 from .annotation_metrics import annotation_text_extents
@@ -445,7 +445,10 @@ def add_section_template_dimensions(
         if role is not None:
             set_dimension_role(copied, role)
         try:
-            copied.render()
+            if (int(copied.dxf.get("dimtype", 0)) & 15) in {0, 1}:
+                render_linear_dimension(copied)
+            else:
+                copied.render()
         except Exception:
             pass
         _sync_custom_dimension_block_layout(copied)
@@ -1024,17 +1027,177 @@ def _set_dimension_text(entity, text: str) -> None:
     entity.dxf.text = text
 
 
-def _sync_dimension_block_text(entity) -> None:
-    if not entity.dxf.text or not entity.dxf.hasattr("geometry"):
+def canonicalize_linear_defpoints(target) -> bool:
+    """Ensure ``(defpoint3 - defpoint2) · (cos(angle), sin(angle)) >= 0``.
+
+    Upstream ``ezdxf`` 1.4.4 ``LinearDimension.add_arrows()`` computes arrow
+    angles from ``dimension.dxf.angle`` while ``add_arrow_extension_lines()``
+    uses the normalized vector ``dim_line_end - dim_line_start``.  Whenever
+    those two vectors are antiparallel, ``ezdxf`` flips both arrowheads
+    (crushing them inside on small spans or pointing them outside on large
+    spans).  Swapping ``defpoint2`` and ``defpoint3`` is 100% AutoCAD/DXF
+    equivalent and guarantees aligned arrow and extension-line geometry.
+    """
+    dimension = getattr(target, "dimension", target)
+    if dimension is None or not hasattr(dimension, "dxf"):
+        return False
+    dimtype = int(dimension.dxf.get("dimtype", 0)) & 15
+    if dimtype != 0:
+        return False
+    if not (dimension.dxf.hasattr("defpoint2") and dimension.dxf.hasattr("defpoint3")):
+        return False
+    angle_deg = float(dimension.dxf.get("angle", 0.0) or 0.0)
+    theta = radians(angle_deg)
+    p2 = dimension.dxf.defpoint2
+    p3 = dimension.dxf.defpoint3
+    proj = (float(p3.x) - float(p2.x)) * cos(theta) + (float(p3.y) - float(p2.y)) * sin(theta)
+    if proj < -1e-9:
+        dimension.dxf.defpoint2 = (float(p3.x), float(p3.y), float(p3.z))
+        dimension.dxf.defpoint3 = (float(p2.x), float(p2.y), float(p2.z))
+        return True
+    return False
+
+
+def _cleanup_orphaned_dimension_block(doc, old_block_name: str, new_block_name: str) -> None:
+    """Remove an orphaned `*D` block after re-rendering so stale template text never lingers."""
+    if not doc or not old_block_name or old_block_name == new_block_name:
+        return
+    if old_block_name not in doc.blocks:
+        return
+    try:
+        still_referenced = any(
+            entity.dxf.hasattr("geometry") and entity.dxf.geometry == old_block_name
+            for entity in doc.modelspace().query("DIMENSION")
+        )
+    except Exception:
+        still_referenced = True
+    if still_referenced:
+        return
+    try:
+        doc.blocks.delete_block(old_block_name, safe=False)
+    except Exception:
+        # Fallback: clear text entities so stale template strings cannot leak.
+        for block_entity in doc.blocks[old_block_name]:
+            if block_entity.dxftype() == "TEXT":
+                block_entity.dxf.text = ""
+            elif block_entity.dxftype() == "MTEXT":
+                block_entity.text = ""
+
+
+def render_linear_dimension(target, *, clear_user_location: bool = False):
+    """Canonically order linear definition points and render the ``*D`` block."""
+    dimension = getattr(target, "dimension", target)
+    canonicalize_linear_defpoints(dimension)
+    old_block_name = ""
+    doc = None
+    if dimension is not None and hasattr(dimension, "dxf"):
+        doc = getattr(dimension, "doc", None)
+        if dimension.dxf.hasattr("geometry"):
+            old_block_name = str(dimension.dxf.geometry or "")
+        if clear_user_location and dimension.dxf.hasattr("dimtype"):
+            dimension.dxf.dimtype = int(dimension.dxf.dimtype) & ~128
+    result = target.render()
+    if dimension is not None and hasattr(dimension, "dxf"):
+        new_block_name = (
+            str(dimension.dxf.geometry or "") if dimension.dxf.hasattr("geometry") else ""
+        )
+        _cleanup_orphaned_dimension_block(doc, old_block_name, new_block_name)
+    return result
+
+
+def detect_linear_outside_direction(doc, dimension) -> str | None:
+    """Detect whether an existing linear dimension places its text outside its span."""
+    if dimension is None or not (
+        dimension.dxf.hasattr("defpoint2") and dimension.dxf.hasattr("defpoint3")
+    ):
+        return None
+    angle = float(dimension.dxf.get("angle", 0.0) or 0.0) % 180.0
+    is_vertical = 45.0 < angle < 135.0
+    p2 = dimension.dxf.defpoint2
+    p3 = dimension.dxf.defpoint3
+    low, high = (
+        sorted((float(p2.y), float(p3.y)))
+        if is_vertical
+        else sorted((float(p2.x), float(p3.x)))
+    )
+
+    text_xy: tuple[float, float] | None = None
+    if doc is not None and dimension.dxf.hasattr("geometry"):
+        block = doc.blocks.get(dimension.dxf.geometry)
+        if block is not None:
+            for entity in block:
+                if entity.dxftype() in {"MTEXT", "TEXT"} and entity.dxf.hasattr("insert"):
+                    ins = entity.dxf.insert
+                    text_xy = (float(ins.x), float(ins.y))
+                    break
+    if text_xy is None and dimension.dxf.hasattr("text_midpoint"):
+        tm = dimension.dxf.text_midpoint
+        text_xy = (float(tm.x), float(tm.y))
+    if text_xy is None:
+        return None
+
+    coord = text_xy[1] if is_vertical else text_xy[0]
+    if coord > high + 0.1:
+        return "up" if is_vertical else "right"
+    if coord < low - 0.1:
+        return "down" if is_vertical else "left"
+    return None
+
+
+def _dimension_arrow_size(dimension, default: float = 1.5) -> float:
+    """Read effective ``dimasz * dimscale`` from a DIMENSION's style/overrides."""
+    try:
+        ov = dimension.override()
+        dimscale = float(ov.get("dimscale", 1.0) or 1.0)
+        if dimscale <= 0.0:
+            dimscale = 1.0
+        dimasz = float(ov.get("dimasz", default) or default) * dimscale
+        if dimasz > 1e-6:
+            return dimasz
+    except Exception:
+        pass
+    return default
+
+
+def rebuild_linear_dimension_block(
+    doc,
+    dimension,
+    *,
+    label: str,
+    block_text: str | None = None,
+    outside_direction: str | None = None,
+    gap_from_boundary: float = 2.0,
+    tail_padding: float = 1.5,
+) -> None:
+    """Rebuild a linear DIMENSION's ``*D`` block cleanly without vertex warping."""
+    dimension.dxf.text = label
+    canonicalize_linear_defpoints(dimension)
+    effective_block_text = block_text if block_text is not None else label
+    if outside_direction is not None:
+        apply_linear_outside_extension(
+            dimension,
+            outside_direction,
+            gap_from_boundary=gap_from_boundary,
+            tail_padding=tail_padding,
+            block_text=effective_block_text,
+        )
+        return
+    render_linear_dimension(dimension, clear_user_location=True)
+    _sync_dimension_block_text(dimension, block_text=effective_block_text)
+
+
+def _sync_dimension_block_text(entity, *, block_text: str | None = None) -> None:
+    text = block_text if block_text is not None else (entity.dxf.text if entity.dxf.hasattr("text") else "")
+    if not text or not entity.dxf.hasattr("geometry"):
         return
     doc = getattr(entity, "doc", None)
     if doc is None or entity.dxf.geometry not in doc.blocks:
         return
     for block_entity in doc.blocks[entity.dxf.geometry]:
         if block_entity.dxftype() == "TEXT":
-            block_entity.dxf.text = entity.dxf.text
+            block_entity.dxf.text = text
         elif block_entity.dxftype() == "MTEXT":
-            block_entity.text = entity.dxf.text
+            block_entity.text = text
 
 
 def _sync_custom_dimension_block_layout(entity) -> None:
@@ -1047,6 +1210,7 @@ def _sync_custom_dimension_block_layout(entity) -> None:
             str(layout["direction"]),
             gap_from_boundary=float(layout.get("gap_from_boundary", 2.0)),
             tail_padding=float(layout.get("tail_padding", 1.5)),
+            block_text=layout.get("block_text"),
         )
         return
     doc = getattr(entity, "doc", None)
@@ -1078,6 +1242,7 @@ def apply_linear_outside_extension(
     *,
     gap_from_boundary: float = 2.0,
     tail_padding: float = 1.5,
+    block_text: str | None = None,
 ) -> None:
     """Place linear dimension text outside the extension lines on an extended dim line."""
     if direction not in {"right", "left", "up", "down"}:
@@ -1092,15 +1257,9 @@ def apply_linear_outside_extension(
     if doc is None:
         return
 
+    canonicalize_linear_defpoints(dimension)
     saved_text = dimension.dxf.text if dimension.dxf.hasattr("text") else ""
-    if not dimension.dxf.hasattr("geometry") or dimension.dxf.geometry not in doc.blocks:
-        try:
-            dimension.render()
-        except Exception:
-            return
-    block = doc.blocks.get(dimension.dxf.geometry)
-    if block is None:
-        return
+    effective_block_text = block_text if block_text is not None else saved_text
 
     ov = dimension.override()
     dimscale = float(ov.get("dimscale", 1.0) or 1.0)
@@ -1108,21 +1267,7 @@ def apply_linear_outside_extension(
         dimscale = 1.0
     dimtxt = float(ov.get("dimtxt", 2.5) or 2.5) * dimscale
     dimasz = float(ov.get("dimasz", 2.5) or 2.5) * dimscale
-    dimgap = float(ov.get("dimgap", 1.5) or 1.5) * dimscale
-
-    text_entities = [e for e in block if e.dxftype() in {"MTEXT", "TEXT"}]
-    text_span = None
-    if text_entities:
-        extent = annotation_text_extents(text_entities[0])
-        if extent.has_data:
-            text_span = (
-                float(extent.size.x)
-                if direction in {"right", "left"}
-                else float(extent.size.y)
-            )
-    if text_span is None or text_span <= 0.0:
-        plain = saved_text or _format_compact_decimal(float(dimension.get_measurement()))
-        text_span = max(len(plain) * dimtxt * 0.72, dimtxt * 2.5)
+    dimgap = abs(float(ov.get("dimgap", 0.625) or 0.625)) * dimscale
 
     p2 = dimension.dxf.defpoint2
     p3 = dimension.dxf.defpoint3
@@ -1137,16 +1282,6 @@ def apply_linear_outside_extension(
             else min(float(p2.x), float(p3.x))
         )
         sign = 1.0 if direction == "right" else -1.0
-        arrows_outside = span < (2.0 * dimasz + dimgap)
-        arrow_clearance = dimasz if arrows_outside else 0.0
-        text_start = boundary + sign * (arrow_clearance + gap_from_boundary)
-        tail_end = boundary + sign * (
-            arrow_clearance + gap_from_boundary + text_span + tail_padding
-        )
-        text_pos = (
-            text_start + sign * (text_span / 2.0),
-            dim_coord + dimgap + dimtxt / 2.0,
-        )
         text_rotation = 0.0
     else:
         span = abs(float(p3.y) - float(p2.y))
@@ -1157,37 +1292,81 @@ def apply_linear_outside_extension(
             else min(float(p2.y), float(p3.y))
         )
         sign = 1.0 if direction == "up" else -1.0
-        arrows_outside = span < (2.0 * dimasz + dimgap)
-        arrow_clearance = dimasz if arrows_outside else 0.0
-        text_start = boundary + sign * (arrow_clearance + gap_from_boundary)
-        tail_end = boundary + sign * (
-            arrow_clearance + gap_from_boundary + text_span + tail_padding
-        )
-        text_pos = (
-            dim_coord - (dimgap + dimtxt / 2.0),
-            text_start + sign * (text_span / 2.0),
-        )
         text_rotation = 90.0
+
+    arrows_outside = span < (2.0 * dimasz + dimgap)
+    arrow_clearance = dimasz if arrows_outside else 0.0
+
+    plain_fallback = saved_text or _format_compact_decimal(float(dimension.get_measurement()))
+    approx_text_span = max(len(plain_fallback) * dimtxt * 0.72, dimtxt * 2.5)
+    approx_start = boundary + sign * (arrow_clearance + gap_from_boundary)
+    if is_horizontal:
+        approx_pos = (
+            approx_start + sign * (approx_text_span / 2.0),
+            dim_coord + dimgap + dimtxt / 2.0,
+        )
+    else:
+        approx_pos = (
+            dim_coord - (dimgap + dimtxt / 2.0),
+            approx_start + sign * (approx_text_span / 2.0),
+        )
 
     ov["dimtih"] = 0
     ov["dimtoh"] = 0
-    ov.set_location(text_pos, leader=False)
+    ov.set_location(approx_pos, leader=False)
     try:
-        ov.render()
+        render_linear_dimension(ov)
     except Exception:
         return
 
     if saved_text:
         dimension.dxf.text = saved_text
-    _sync_dimension_block_text(dimension)
-    dimension.dxf.text_midpoint = (text_pos[0], text_pos[1], float(defpt.z))
+    if effective_block_text:
+        _sync_dimension_block_text(dimension, block_text=effective_block_text)
 
     block = doc.blocks.get(dimension.dxf.geometry)
     if block is None:
         return
+
+    text_entities = [e for e in block if e.dxftype() in {"MTEXT", "TEXT"}]
+    text_span = None
+    if text_entities:
+        primary = text_entities[0]
+        if primary.dxftype() == "MTEXT" and primary.dxf.hasattr("text_direction"):
+            primary.dxf.discard("text_direction")
+        primary.dxf.rotation = text_rotation
+        extent = annotation_text_extents(primary)
+        if extent.has_data:
+            text_span = (
+                float(extent.size.x)
+                if is_horizontal
+                else float(extent.size.y)
+            )
+    if text_span is None or text_span <= 0.0:
+        text_span = approx_text_span
+
+    text_start = boundary + sign * (arrow_clearance + gap_from_boundary)
+    tail_end = boundary + sign * (
+        arrow_clearance + gap_from_boundary + text_span + tail_padding
+    )
+    if is_horizontal:
+        text_pos = (
+            text_start + sign * (text_span / 2.0),
+            dim_coord + dimgap + dimtxt / 2.0,
+        )
+    else:
+        text_pos = (
+            dim_coord - (dimgap + dimtxt / 2.0),
+            text_start + sign * (text_span / 2.0),
+        )
+
+    dimension.dxf.text_midpoint = (text_pos[0], text_pos[1], float(defpt.z))
+
     line_attribs: dict[str, object] = {}
     for entity in list(block):
         if entity.dxftype() in {"MTEXT", "TEXT"}:
+            if entity.dxftype() == "MTEXT" and entity.dxf.hasattr("text_direction"):
+                entity.dxf.discard("text_direction")
             entity.dxf.insert = (text_pos[0], text_pos[1], float(defpt.z))
             entity.dxf.rotation = text_rotation
         elif entity.dxftype() == "LINE":
@@ -1214,7 +1393,7 @@ def apply_linear_outside_extension(
             if on_dim_line and not line_attribs:
                 line_attribs = {
                     key: entity.dxf.get(key)
-                    for key in ("color", "linetype", "lineweight")
+                    for key in ("layer", "color", "linetype", "lineweight")
                     if entity.dxf.hasattr(key)
                 }
             if on_dim_line and on_tail_side:
@@ -1233,6 +1412,7 @@ def apply_linear_outside_extension(
         "direction": direction,
         "gap_from_boundary": gap_from_boundary,
         "tail_padding": tail_padding,
+        "block_text": effective_block_text if effective_block_text else None,
     }
 
 
@@ -1242,49 +1422,114 @@ def sync_aligned_radius_block(
     leader_end: tuple[float, float],
     text_midpoint: tuple[float, float],
     text_rotation: float = 0.0,
-    arrow_len: float = 1.0,
+    arrow_len: float | None = None,
 ) -> None:
     doc = getattr(entity, "doc", None)
     if doc is None or not entity.dxf.hasattr("geometry") or entity.dxf.geometry not in doc.blocks:
         return
+    resolved_arrow_len = (
+        float(arrow_len)
+        if arrow_len is not None and float(arrow_len) > 1e-6
+        else _dimension_arrow_size(entity, default=1.0)
+    )
     entity.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], 0.0)
     block = doc.blocks[entity.dxf.geometry]
     lines = []
     solids = []
+    inserts = []
+    points = []
+    arrow_attribs: dict[str, object] = {}
     for block_entity in list(block):
-        if block_entity.dxftype() == "MTEXT":
+        kind = block_entity.dxftype()
+        if kind == "MTEXT":
+            if block_entity.dxf.hasattr("text_direction"):
+                block_entity.dxf.discard("text_direction")
             block_entity.dxf.insert = (text_midpoint[0], text_midpoint[1], 0.0)
             block_entity.dxf.rotation = text_rotation
-        elif block_entity.dxftype() == "TEXT":
+        elif kind == "TEXT":
             block_entity.dxf.insert = (text_midpoint[0], text_midpoint[1], 0.0)
             block_entity.dxf.rotation = text_rotation
-        elif block_entity.dxftype() == "LINE":
+        elif kind == "LINE":
             lines.append(block_entity)
-        elif block_entity.dxftype() == "SOLID":
+        elif kind == "SOLID":
             solids.append(block_entity)
+            if not arrow_attribs:
+                arrow_attribs = {
+                    key: block_entity.dxf.get(key)
+                    for key in ("layer", "color", "linetype", "lineweight")
+                    if block_entity.dxf.hasattr(key)
+                }
+        elif kind == "INSERT":
+            inserts.append(block_entity)
+            if not arrow_attribs:
+                arrow_attribs = {
+                    key: block_entity.dxf.get(key)
+                    for key in ("layer", "color", "linetype", "lineweight")
+                    if block_entity.dxf.hasattr(key)
+                }
+        elif kind == "POINT":
+            points.append(block_entity)
 
     if lines:
+        if not arrow_attribs:
+            arrow_attribs = {
+                key: lines[0].dxf.get(key)
+                for key in ("layer", "color", "linetype", "lineweight")
+                if lines[0].dxf.hasattr(key)
+            }
         lines[0].dxf.start = (target[0], target[1], 0.0)
         lines[0].dxf.end = (leader_end[0], leader_end[1], 0.0)
         for extra_line in lines[1:]:
             block.delete_entity(extra_line)
+    else:
+        block.add_line(
+            (target[0], target[1], 0.0),
+            (leader_end[0], leader_end[1], 0.0),
+            dxfattribs=arrow_attribs,
+        )
 
     dx = float(leader_end[0]) - float(target[0])
     dy = float(leader_end[1]) - float(target[1])
-    length = (dx * dx + dy * dy) ** 0.5
-    if solids and length > 1e-9:
+    length = hypot(dx, dy)
+    # Remove any misaligned INSERT arrows (from ezdxf render) and extra SOLIDs,
+    # then pin one exact triangular SOLID arrowhead to ``target`` aligned with
+    # the leader ray.
+    for ins in inserts:
+        block.delete_entity(ins)
+    for extra_solid in solids[1:]:
+        block.delete_entity(extra_solid)
+
+    if length > 1e-9:
         ux = dx / length
         uy = dy / length
-        arrow_half_w = arrow_len / 6.0
-        base_x = float(target[0]) + ux * arrow_len
-        base_y = float(target[1]) + uy * arrow_len
+        arrow_half_w = resolved_arrow_len / 6.0
+        base_x = float(target[0]) + ux * resolved_arrow_len
+        base_y = float(target[1]) + uy * resolved_arrow_len
         px = -uy * arrow_half_w
         py = ux * arrow_half_w
-        solid = solids[0]
-        solid.dxf.vtx0 = (target[0], target[1], 0.0)
-        solid.dxf.vtx1 = (base_x + px, base_y + py, 0.0)
-        solid.dxf.vtx2 = (base_x - px, base_y - py, 0.0)
-        solid.dxf.vtx3 = (base_x - px, base_y - py, 0.0)
+        if solids:
+            solid = solids[0]
+            solid.dxf.vtx0 = (target[0], target[1], 0.0)
+            solid.dxf.vtx1 = (base_x + px, base_y + py, 0.0)
+            solid.dxf.vtx2 = (base_x - px, base_y - py, 0.0)
+            solid.dxf.vtx3 = (base_x - px, base_y - py, 0.0)
+        else:
+            block.add_solid(
+                [
+                    (target[0], target[1], 0.0),
+                    (base_x + px, base_y + py, 0.0),
+                    (base_x - px, base_y - py, 0.0),
+                    (base_x - px, base_y - py, 0.0),
+                ],
+                dxfattribs=arrow_attribs,
+            )
+
+    if entity.dxf.hasattr("defpoint") and entity.dxf.hasattr("defpoint4"):
+        p_def = entity.dxf.defpoint
+        p_def4 = entity.dxf.defpoint4
+        if len(points) >= 2:
+            points[0].dxf.location = (float(p_def.x), float(p_def.y), float(p_def.z))
+            points[1].dxf.location = (float(p_def4.x), float(p_def4.y), float(p_def4.z))
 
 
 def _add_native_linear_dimension(
@@ -1317,7 +1562,7 @@ def _add_native_linear_dimension(
         override=override,
         dxfattribs={"layer": layer},
     )
-    dimension.render()
+    render_linear_dimension(dimension)
     dimension.dimension.dxf.actual_measurement = _projected_distance(start, end, angle)
     return dimension.dimension
 

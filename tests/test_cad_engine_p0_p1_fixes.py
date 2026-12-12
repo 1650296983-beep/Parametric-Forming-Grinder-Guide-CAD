@@ -750,14 +750,18 @@ def test_radial_dimension_layout_moves_leader_with_text():
         # defpoint & defpoint4 stay pinned to the arc
         assert tuple(dim.dxf.defpoint) == orig_defpoints[dim.dxf.handle][0]
         assert tuple(dim.dxf.defpoint4) == orig_defpoints[dim.dxf.handle][1]
-        # Leader line keeps one end pinned at defpoint4 and moves free end with text_midpoint
+        # GB/T 4458.4 dogleg: 1 SOLID arrow pinned at defpoint4 + slanted leader + horizontal shelf under text
         text_y = float(dim.dxf.text_midpoint.y)
         target_x, target_y = float(dim.dxf.defpoint4.x), float(dim.dxf.defpoint4.y)
         block_lines = list(doc.blocks[dim.dxf.geometry].query("LINE"))
-        assert len(block_lines) == 1
-        line = block_lines[0]
-        assert math.hypot(float(line.dxf.start.x) - target_x, float(line.dxf.start.y) - target_y) <= 0.01
-        assert abs(float(line.dxf.end.y) - text_y) <= 1.0
+        assert len(block_lines) == 2
         solids = list(doc.blocks[dim.dxf.geometry].query("SOLID"))
         assert len(solids) == 1
         assert math.hypot(float(solids[0].dxf.vtx0.x) - target_x, float(solids[0].dxf.vtx0.y) - target_y) <= 0.01
+        horiz_shelves = [
+            ln for ln in block_lines
+            if abs(float(ln.dxf.start.y) - float(ln.dxf.end.y)) <= 1e-4
+        ]
+        assert len(horiz_shelves) == 1
+        assert float(horiz_shelves[0].dxf.start.y) < text_y
+        assert abs(text_y - float(horiz_shelves[0].dxf.start.y)) <= 3.5

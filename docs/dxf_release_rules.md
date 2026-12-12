@@ -119,6 +119,8 @@ release 模式禁止：
 - 几何实测值正确。
 - DIMENSION 定义点到对应真实几何的误差不大于 `0.01 mm`。
 - 尺寸文字之间保留至少 `1.2 mm` 净间隙；线性尺寸只能沿法向平移尺寸线，不得移动定义点。
+- 所有线性 `DIMENSION` 在调用 `.render()` 前必须经过统一规范化入口（`src/dimension_writer.py::canonicalize_linear_defpoints` / `render_linear_dimension`），保证 `(defpoint3 - defpoint2) · (cos(angle), sin(angle)) >= 0`，防止上游 `ezdxf` 渲染反向/挤压箭头；严禁对历史 `*D` 标注块顶点做分段坐标扭曲或只改文字/引线而不重建箭头。
+- 半径与直径标注（`R_form`、`4-∅`、`2-R0.50`、`R80`）在参数更新后必须完整重建 `*D` 标注块（GB/T 4458.4 折线引出或对齐引线），保证所有实心三角形箭头严格锚定在 `defpoint4`（及双箭头直径的 `defpoint`）上且尺寸符合样式 `dimasz`。
 
 不得只改文字。
 

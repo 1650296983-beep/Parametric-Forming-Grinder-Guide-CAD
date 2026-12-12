@@ -939,7 +939,9 @@ def _apply_linear_custom_offset(
                 float(orig_defpoint.z),
             )
         try:
-            dimension.render()
+            from .dimension_writer import render_linear_dimension
+
+            render_linear_dimension(dimension)
         except Exception:
             dimension.dxf.defpoint = orig_defpoint
             return False
@@ -952,6 +954,7 @@ def _apply_linear_custom_offset(
                 str(custom_layout["direction"]),
                 gap_from_boundary=float(custom_layout.get("gap_from_boundary", 2.0)),
                 tail_padding=float(custom_layout.get("tail_padding", 1.5)),
+                block_text=custom_layout.get("block_text"),
             )
             _restore_texts(doc, dimension, text_payload)
 
@@ -1009,7 +1012,9 @@ def _translate_dimension(
     else:
         dimension.dxf.defpoint = Vec3(point.x, point.y + delta, point.z)
     try:
-        dimension.render()
+        from .dimension_writer import render_linear_dimension
+
+        render_linear_dimension(dimension)
     except Exception:
         # Leave the drawing unchanged when a template dimension cannot be
         # re-rendered; the overlap audit will keep release blocked.
@@ -1025,6 +1030,7 @@ def _translate_dimension(
             str(custom_layout["direction"]),
             gap_from_boundary=float(custom_layout.get("gap_from_boundary", 2.0)),
             tail_padding=float(custom_layout.get("tail_padding", 1.5)),
+            block_text=custom_layout.get("block_text"),
         )
         _restore_texts(doc, dimension, text_payload)
     return True
@@ -1225,17 +1231,20 @@ def _compute_radial_dogleg_geometry(
     }
 
 
-def _translate_radial_dimension_text(
+def rebuild_radial_dogleg_block(
     doc: Any,
     dimension: Any,
-    delta_y: float,
     *,
-    delta_x: float = 0.0,
+    target_text_xy: tuple[float, float],
+    text_override: str | None = None,
+    arrow_len: float | None = None,
+    set_user_location: bool = True,
 ) -> bool:
-    """Rebuild radial/diameter *D block with standard GB/T 4458.4 dogleg geometry.
+    """Rebuild a radial/diameter ``*D`` block with GB/T 4458.4 dogleg geometry.
 
-    Keeps defpoint and defpoint4 100% locked while reconstructing arrowheads,
-    leader, elbow, horizontal landing shelf, and horizontal text cleanly.
+    Keeps ``defpoint`` and ``defpoint4`` 100% locked while reconstructing exact
+    ``SOLID`` arrowheads pinned to the arc/circle points, leader, elbow,
+    horizontal landing shelf, and horizontal text cleanly.
     """
     if not (dimension.dxf.hasattr("defpoint") and dimension.dxf.hasattr("defpoint4")):
         return False
@@ -1254,20 +1263,9 @@ def _translate_radial_dimension_text(
     is_diameter = dimtype == 3
     block = doc.blocks[name]
 
-    # Locate original text center before rebuilding.
-    orig_bounds = _text_bounds(doc, dimension)
-    if orig_bounds is not None:
-        orig_tx = (orig_bounds[0] + orig_bounds[2]) / 2.0
-        orig_ty = (orig_bounds[1] + orig_bounds[3]) / 2.0
-    else:
-        primary_pos = _primary_text_position(doc, dimension)
-        if primary_pos is None:
-            return False
-        orig_tx, orig_ty = primary_pos[0], primary_pos[1]
-
     # Capture original text string, font style, height, colors, layers, and arrow size.
     primary_text_entity: Any | None = None
-    text_str = ""
+    text_str = str(text_override) if text_override is not None else ""
     text_height = 0.0
     text_style = ""
     text_color: Any = 256
@@ -1282,11 +1280,12 @@ def _translate_radial_dimension_text(
         kind = entity.dxftype()
         if primary_text_entity is None and kind in {"MTEXT", "TEXT"}:
             primary_text_entity = entity
-            text_str = (
-                str(entity.text or "")
-                if kind == "MTEXT"
-                else str(entity.dxf.text or "")
-            )
+            if text_override is None:
+                text_str = (
+                    str(entity.text or "")
+                    if kind == "MTEXT"
+                    else str(entity.dxf.text or "")
+                )
             raw_h = (
                 entity.dxf.get("char_height", 0.0)
                 if kind == "MTEXT"
@@ -1348,23 +1347,40 @@ def _translate_radial_dimension_text(
         else:
             text_str = formatted
 
-    if text_height <= 1e-6:
-        try:
-            ov = dimension.override()
-            dimscale = float(ov.get("dimscale", 1.0) or 1.0)
-            if dimscale <= 0.0:
-                dimscale = 1.0
+    style_dimasz: float | None = None
+    try:
+        ov = dimension.override()
+        dimscale = float(ov.get("dimscale", 1.0) or 1.0)
+        if dimscale <= 0.0:
+            dimscale = 1.0
+        raw_asz = float(ov.get("dimasz", 0.0) or 0.0) * dimscale
+        if raw_asz > 1e-6:
+            style_dimasz = raw_asz
+        if text_height <= 1e-6:
             text_height = float(ov.get("dimtxt", 2.5) or 2.5) * dimscale
-        except Exception:
+    except Exception:
+        if text_height <= 1e-6:
             text_height = 2.5
     if text_height <= 1e-6:
         text_height = 2.5
 
-    if measured_arrow is not None:
-        arrow_len, arrow_half_w = measured_arrow
+    if arrow_len is not None and float(arrow_len) > 1e-6:
+        resolved_arrow_len = float(arrow_len)
+        arrow_half_w = resolved_arrow_len / 6.0
+    elif text_override is not None and style_dimasz is not None:
+        resolved_arrow_len = style_dimasz
+        arrow_half_w = resolved_arrow_len / 6.0
+    elif measured_arrow is not None and (
+        style_dimasz is None
+        or (0.65 * style_dimasz <= measured_arrow[0] <= 1.35 * style_dimasz)
+    ):
+        resolved_arrow_len, arrow_half_w = measured_arrow
+    elif style_dimasz is not None:
+        resolved_arrow_len = style_dimasz
+        arrow_half_w = resolved_arrow_len / 6.0
     else:
-        arrow_len = min(2.5, max(1.0, text_height * (2.5 / 3.5)))
-        arrow_half_w = arrow_len / 6.0
+        resolved_arrow_len = min(2.5, max(1.0, text_height * (2.5 / 3.5)))
+        arrow_half_w = resolved_arrow_len / 6.0
 
     if not line_attribs:
         line_attribs = dict(arrow_attribs) if arrow_attribs else {
@@ -1376,7 +1392,11 @@ def _translate_radial_dimension_text(
     if not point_layer:
         point_layer = str(line_attribs.get("layer") or dimension.dxf.get("layer", "0") or "0")
 
-    text_width = _measure_horizontal_text_width(primary_text_entity, text_str, text_height)
+    text_width = _measure_horizontal_text_width(
+        primary_text_entity if text_override is None else None,
+        text_str,
+        text_height,
+    )
 
     p_def = dimension.dxf.defpoint
     p_def4 = dimension.dxf.defpoint4
@@ -1385,10 +1405,10 @@ def _translate_radial_dimension_text(
         is_diameter=is_diameter,
         defpoint_xy=(float(p_def.x), float(p_def.y)),
         defpoint4_xy=(float(p_def4.x), float(p_def4.y)),
-        target_text_xy=(orig_tx + delta_x, orig_ty + delta_y),
+        target_text_xy=target_text_xy,
         text_width=text_width,
         text_height=text_height,
-        arrow_len=arrow_len,
+        arrow_len=resolved_arrow_len,
     )
     if dogleg is None:
         return False
@@ -1410,7 +1430,7 @@ def _translate_radial_dimension_text(
         p_other = dogleg["p_other"]
         diam = dogleg["diameter"]
 
-        if diam < 2.2 * arrow_len:
+        if diam < 2.2 * resolved_arrow_len:
             # Small hole (e.g. 4-Ø1.00): internal diameter bar + opposing external arrows.
             block.add_line(
                 (p1[0], p1[1], z),
@@ -1421,7 +1441,7 @@ def _translate_radial_dimension_text(
                 block,
                 p_other,
                 (-u_out[0], -u_out[1]),
-                arrow_len,
+                resolved_arrow_len,
                 arrow_half_w,
                 z,
                 arrow_attribs,
@@ -1430,14 +1450,14 @@ def _translate_radial_dimension_text(
                 block,
                 p_outer,
                 u_out,
-                arrow_len,
+                resolved_arrow_len,
                 arrow_half_w,
                 z,
                 arrow_attribs,
             )
             leader_start = (
                 outer_base
-                if hypot(elbow_x - p_outer[0], ey - p_outer[1]) > arrow_len
+                if hypot(elbow_x - p_outer[0], ey - p_outer[1]) > resolved_arrow_len
                 else p_outer
             )
             block.add_line(
@@ -1451,7 +1471,7 @@ def _translate_radial_dimension_text(
                 block,
                 p1,
                 u,
-                arrow_len,
+                resolved_arrow_len,
                 arrow_half_w,
                 z,
                 arrow_attribs,
@@ -1460,7 +1480,7 @@ def _translate_radial_dimension_text(
                 block,
                 p2,
                 (-u[0], -u[1]),
-                arrow_len,
+                resolved_arrow_len,
                 arrow_half_w,
                 z,
                 arrow_attribs,
@@ -1485,12 +1505,12 @@ def _translate_radial_dimension_text(
             block,
             p_arc,
             arrow_dir,
-            arrow_len,
+            resolved_arrow_len,
             arrow_half_w,
             z,
             arrow_attribs,
         )
-        leader_start = arrow_base if dist_e > arrow_len else p_arc
+        leader_start = arrow_base if dist_e > resolved_arrow_len else p_arc
         block.add_line(
             (leader_start[0], leader_start[1], z),
             (elbow_x, ey, z),
@@ -1528,8 +1548,51 @@ def _translate_radial_dimension_text(
     )
 
     dimension.dxf.text_midpoint = Vec3(text_cx, text_cy, z)
-    dimension.dxf.dimtype = int(dimension.dxf.dimtype) | 128
+    if set_user_location:
+        dimension.dxf.dimtype = int(dimension.dxf.dimtype) | 128
     return True
+
+
+def _translate_radial_dimension_text(
+    doc: Any,
+    dimension: Any,
+    delta_y: float,
+    *,
+    delta_x: float = 0.0,
+) -> bool:
+    """Rebuild radial/diameter *D block with standard GB/T 4458.4 dogleg geometry.
+
+    Keeps defpoint and defpoint4 100% locked while reconstructing arrowheads,
+    leader, elbow, horizontal landing shelf, and horizontal text cleanly.
+    """
+    if not (dimension.dxf.hasattr("defpoint") and dimension.dxf.hasattr("defpoint4")):
+        return False
+
+    name = dimension.dxf.get("geometry")
+    if not name or name not in doc.blocks:
+        try:
+            dimension.render()
+        except Exception:
+            return False
+        name = dimension.dxf.get("geometry")
+        if not name or name not in doc.blocks:
+            return False
+
+    orig_bounds = _text_bounds(doc, dimension)
+    if orig_bounds is not None:
+        orig_tx = (orig_bounds[0] + orig_bounds[2]) / 2.0
+        orig_ty = (orig_bounds[1] + orig_bounds[3]) / 2.0
+    else:
+        primary_pos = _primary_text_position(doc, dimension)
+        if primary_pos is None:
+            return False
+        orig_tx, orig_ty = primary_pos[0], primary_pos[1]
+
+    return rebuild_radial_dogleg_block(
+        doc,
+        dimension,
+        target_text_xy=(orig_tx + delta_x, orig_ty + delta_y),
+    )
 
 
 def apply_custom_dimension_offsets(

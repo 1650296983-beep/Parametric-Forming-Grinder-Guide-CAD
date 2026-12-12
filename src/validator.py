@@ -4,6 +4,11 @@ from dataclasses import dataclass
 from math import isclose
 from pathlib import Path
 
+from .dimension_arrow_audit import (
+    audit_dimension_block_arrows,
+    build_dimension_arrow_audit,
+    build_dimension_arrow_file_audit,
+)
 from .dimension_writer import DIMENSION_LAYER, DIMENSION_TEXT_FALLBACK_LAYER, TEXT_NOTE_LAYER
 from .geometry import ArcSegment, LineSegment, SectionProfile, TileSection
 from .spec_parser import FinishedSpec
@@ -154,6 +159,17 @@ def validate_profile(profile: SectionProfile, tolerance: float = DEFAULT_TOLERAN
             )
 
     return ValidationResult(ok=not errors, errors=tuple(errors))
+
+
+def validate_dimension_arrows(doc) -> ValidationResult:
+    """Validate ``*D`` block arrowhead and extension-line integrity across a DXF doc."""
+    audit = build_dimension_arrow_audit(doc)
+    errors = tuple(
+        f"DIMENSION {entry['dimension_handle']} ({entry['display_text'] or entry['dimension_role']}): "
+        + ", ".join(entry["issues"])
+        for entry in audit["invalid_dimensions"]
+    )
+    return ValidationResult(ok=audit["release_allowed"], errors=errors)
 
 
 def validate_tile_section(

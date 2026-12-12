@@ -6,6 +6,7 @@ from typing import Any
 
 from .block_geometry import BlockGuideSection
 from .geometry import TileSection
+from .dimension_arrow_audit import build_dimension_arrow_audit
 from .dimension_precision import build_dimension_precision_audit
 from .inspection import inspect_release_doc
 from .machine_config import MachineConfig
@@ -63,6 +64,7 @@ _SINGLE_CHECK_LABELS_ZH = {
     "four_relief_arcs_are_outer": "四处侧部避空圆弧未全部保持外补弧（扫角须 > 180°）",
     "section_contour_closure": "截面型腔轮廓未严格闭合或存在断口",
     "side_wheel_arc_outer_connectivity": "侧视砂轮圆弧与外轮廓连接线存在断口",
+    "dimension_arrow_integrity": "尺寸标注块（*D）箭头或尺寸界线几何完整性校验未通过",
     "slot_width_dimension": "槽宽尺寸文字、定义点与实测几何不一致",
     "guide_thickness_dimension": "导轨厚度尺寸文字、定义点与实测几何不一致",
     "R_form_dimension": "主弧 R_form 尺寸数量、文字或实测半径不一致",
@@ -106,6 +108,7 @@ _DUAL_CHECK_LABELS_ZH = {
     "all_release_dimensions_bound_to_geometry": "存在未绑定几何的正式尺寸定义点",
     "all_required_dimension_roles_pass": "必备尺寸角色审计未通过",
     "main_arc_sweeps_valid": "双导轨主圆弧扫角异常（须为 0°~180° 短弧）",
+    "dimension_arrow_integrity": "尺寸标注块（*D）箭头或尺寸界线几何完整性校验未通过",
 }
 
 
@@ -200,6 +203,18 @@ def _collect_failure_reasons(report: dict[str, Any]) -> list[str]:
             f"尺寸文字重叠：{overlap.get('first_text')}（{overlap.get('first_handle')}）"
             f"与 {overlap.get('second_text')}（{overlap.get('second_handle')}）"
         )
+    arrow_audit = report.get("dimension_arrow_audit") or audit.get("dimension_arrow_audit")
+    if isinstance(arrow_audit, dict) and arrow_audit.get("release_allowed") is False:
+        invalid_arrows = arrow_audit.get("invalid_dimensions") or []
+        for entry in invalid_arrows[:5]:
+            label = entry.get("display_text") or _ROLE_LABELS_ZH.get(
+                str(entry.get("dimension_role", "")),
+                entry.get("dimension_role") or entry.get("dimension_handle"),
+            )
+            issues = "、".join(str(item) for item in (entry.get("issues") or []))
+            add_reason(
+                f"尺寸 {label} 箭头/标注块异常（句柄 {entry.get('dimension_handle')}：{issues}）"
+            )
 
     # Single-guide inspection and dual_spec_validation gates
     inspection = report.get("inspection")
@@ -412,6 +427,7 @@ def build_validation_report_payload(
         dimension_precision_audit = build_dimension_precision_audit(
             doc_for_audit.modelspace()
         )
+        dimension_arrow_audit = build_dimension_arrow_audit(doc_for_audit)
     else:
         release_inspection = {
             "dxf_path": str(inspection_path),
@@ -434,6 +450,12 @@ def build_validation_report_payload(
             "invalid_dimensions": [],
             "release_allowed": False,
         }
+        dimension_arrow_audit = {
+            "checked_dimension_count": 0,
+            "invalid_dimension_count": 0,
+            "invalid_dimensions": [],
+            "release_allowed": False,
+        }
     required_dimensions = _required_dimension_roles_payload(release_inspection)
     dual_spec_validation = _dual_spec_validation_payload(profile, input_rule)
 
@@ -443,6 +465,9 @@ def build_validation_report_payload(
     )
     release_allowed = release_allowed and bool(
         dimension_precision_audit["release_allowed"]
+    )
+    release_allowed = release_allowed and bool(
+        dimension_arrow_audit["release_allowed"]
     )
     if dimension_definition_point_audit is not None:
         release_allowed = release_allowed and bool(
@@ -529,6 +554,7 @@ def build_validation_report_payload(
         "dimension_definition_point_audit": dimension_definition_point_audit,
         "parametric_duplicate_audit": duplicate_entity_audit,
         "dimension_precision_audit": dimension_precision_audit,
+        "dimension_arrow_audit": dimension_arrow_audit,
         "release_allowed": release_allowed,
     }
 

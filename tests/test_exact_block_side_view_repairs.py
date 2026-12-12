@@ -165,13 +165,18 @@ def test_exact_block_spec_uses_ratio_cut_in_and_expected_side_styles(
         assert float(lower_dimension.dxf.defpoint2.x) == pytest.approx(
             float(lower_dimension.dxf.defpoint3.x)
         )
-        assert float(lower_dimension.dxf.defpoint2.y) == pytest.approx(
-            machine.side_layout.lower_y
-            + machine.section_slot_base_height
-            + EXPECTED_EFFECTIVE_CUT_IN
-        )
-        assert float(lower_dimension.dxf.defpoint3.y) == pytest.approx(
-            machine.side_layout.lower_y
+        assert sorted(
+            (
+                float(lower_dimension.dxf.defpoint2.y),
+                float(lower_dimension.dxf.defpoint3.y),
+            )
+        ) == pytest.approx(
+            [
+                machine.side_layout.lower_y,
+                machine.side_layout.lower_y
+                + machine.section_slot_base_height
+                + EXPECTED_EFFECTIVE_CUT_IN,
+            ]
         )
 
     if machine.guide_sections == 2:
@@ -335,17 +340,16 @@ def _assert_r80_dimensions_and_process_dimensions_hit_crowns(doc) -> None:
             for x, y in crowns
         ) <= 0.001
     for dimension in process_dimensions:
-        crown_point = dimension.dxf.defpoint2
-        datum_point = dimension.dxf.defpoint3
-        assert min(
-            sqrt(
-                (float(crown_point.x) - x) ** 2
-                + (float(crown_point.y) - y) ** 2
-            )
+        p2 = dimension.dxf.defpoint2
+        p3 = dimension.dxf.defpoint3
+        min_crown_err = min(
+            sqrt((float(pt.x) - x) ** 2 + (float(pt.y) - y) ** 2)
+            for pt in (p2, p3)
             for x, y in crowns
-        ) <= 0.001
-        assert float(datum_point.x) == pytest.approx(
-            float(crown_point.x),
+        )
+        assert min_crown_err <= 0.001
+        assert float(p2.x) == pytest.approx(
+            float(p3.x),
             abs=0.001,
         )
 

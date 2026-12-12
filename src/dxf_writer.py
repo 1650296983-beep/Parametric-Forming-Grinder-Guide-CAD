@@ -22,9 +22,13 @@ from .dimension_writer import (
     add_relief_dimension,
     add_section_template_dimensions,
     add_slot_width_dimension,
+    detect_linear_outside_direction,
+    rebuild_linear_dimension_block,
+    render_linear_dimension,
 )
 from .dimension_layout import (
     apply_custom_dimension_offsets,
+    rebuild_radial_dogleg_block,
     resolve_dimension_text_overlaps,
 )
 from .dimension_precision import normalize_dimension_display_precision
@@ -1000,30 +1004,20 @@ def _update_down_up_flat_arc_opening_dimension(
     dimension,
     geometry: SlotDimensionGeometry,
 ) -> None:
-    old_left = min(float(dimension.dxf.defpoint2.x), float(dimension.dxf.defpoint3.x))
-    old_right = max(float(dimension.dxf.defpoint2.x), float(dimension.dxf.defpoint3.x))
+    outside_dir = detect_linear_outside_direction(doc, dimension) or "right"
     new_left = geometry.opening_left_x
     new_right = geometry.opening_right_x
     dimension.dxf.defpoint2 = (new_left, geometry.outer_top, dimension.dxf.defpoint2.z)
     dimension.dxf.defpoint3 = (new_right, geometry.outer_top, dimension.dxf.defpoint3.z)
+    dimension.dxf.angle = 0.0
     label = _format_compact_decimal(geometry.center_opening)
-    dimension.dxf.text = label
     _set_dimension_actual_measurement(dimension, geometry.center_opening)
-    _transform_dimension_block(
+    rebuild_linear_dimension_block(
         doc,
         dimension,
-        lambda point: (
-            (
-                new_left
-                + (point.x - old_left) / max(old_right - old_left, 1e-9) * (new_right - new_left)
-                if old_left - 0.001 <= point.x <= old_right + 0.001
-                else point.x
-            ),
-            point.y,
-            point.z,
-        ),
+        label=label,
+        outside_direction=outside_dir,
     )
-    _set_dimension_block_text(doc, dimension, label)
     set_dimension_role(dimension, SECTION_CENTER_OPENING)
 
 
@@ -1155,7 +1149,6 @@ def _update_down_up_flat_arc_r_dimension(
         0.0,
     )
     leader_y = geometry.top_y + 6.5 if upper_arc else geometry.outer_top - 4.0
-    leader_end = (geometry.outer_right + 2.5, leader_y, 0.0)
     text_insert = (geometry.outer_right + 8.5, leader_y, 0.0)
     dimension.dxf.defpoint = (new_center[0], new_center[1], old_center.z)
     dimension.dxf.defpoint4 = target
@@ -1163,41 +1156,12 @@ def _update_down_up_flat_arc_r_dimension(
     label = f"R{radius:.2f}"
     dimension.dxf.text = label
     _set_dimension_actual_measurement(dimension, radius)
-    _set_radius_dimension_block_layout(doc, dimension, label, new_center, radius, target, leader_end, text_insert)
-
-
-def _set_radius_dimension_block_layout(
-    doc,
-    dimension,
-    label: str,
-    center: tuple[float, float],
-    radius: float,
-    target: tuple[float, float, float],
-    leader_end: tuple[float, float, float],
-    text_insert: tuple[float, float, float],
-) -> None:
-    if not dimension.dxf.hasattr("geometry") or dimension.dxf.geometry not in doc.blocks:
-        return
-    line_updated = False
-    for entity in doc.blocks[dimension.dxf.geometry]:
-        if entity.dxftype() == "TEXT":
-            entity.dxf.text = label
-            entity.dxf.insert = text_insert
-            entity.dxf.rotation = 0.0
-        elif entity.dxftype() == "MTEXT":
-            entity.text = label
-            entity.dxf.insert = text_insert
-            entity.dxf.rotation = 0.0
-            if entity.dxf.hasattr("text_direction"):
-                entity.dxf.text_direction = (1.0, 0.0, 0.0)
-            entity.dxf.attachment_point = 5
-        elif entity.dxftype() == "LINE" and not line_updated:
-            entity.dxf.start = target
-            entity.dxf.end = leader_end
-            line_updated = True
-        elif entity.dxftype() == "ARC":
-            entity.dxf.center = (center[0], center[1], 0.0)
-            entity.dxf.radius = radius
+    rebuild_radial_dogleg_block(
+        doc,
+        dimension,
+        target_text_xy=(text_insert[0], text_insert[1]),
+        text_override=label,
+    )
 
 
 def _build_block_template_based_dxf_doc(
@@ -1619,12 +1583,11 @@ def _update_section_slot_base_dimension(dimensions, geometry: SlotDimensionGeome
                 floor_x = outer_x
         floor_point = (floor_x, geometry.base_y, upper.z)
         bottom_point = (geometry.outer_right, geometry.outer_bottom, lower.z)
-        dimension.dxf.defpoint2, dimension.dxf.defpoint3 = (
-            (bottom_point, floor_point) if p2.y < p3.y else (floor_point, bottom_point)
-        )
+        dimension.dxf.defpoint2 = bottom_point
+        dimension.dxf.defpoint3 = floor_point
         _set_dimension_actual_measurement(dimension, geometry.slot_base_height)
         dimension.dxf.text = _format_compact_decimal(geometry.slot_base_height)
-        dimension.render()
+        render_linear_dimension(dimension)
 
 
 def _dimension_near_geometry(
@@ -1791,97 +1754,112 @@ def _find_dimension_by_text(dimensions, text: str):
     return None
 
 
-def _update_block_slot_width_dimension(doc, dimension, label: str, geometry: SlotDimensionGeometry) -> None:
-    old_left = dimension.dxf.defpoint2.x
-    old_right = dimension.dxf.defpoint3.x
-    old_base = dimension.dxf.defpoint2.y
-    dimension.dxf.defpoint2 = (geometry.left_x, geometry.base_y, dimension.dxf.defpoint2.z)
-    dimension.dxf.defpoint3 = (geometry.right_x, geometry.base_y, dimension.dxf.defpoint3.z)
-    for attr in ("defpoint", "text_midpoint"):
-        if dimension.dxf.hasattr(attr):
-            dimension.dxf.set(
-                attr,
-                _map_slot_dimension_point(
-                    dimension.dxf.get(attr),
-                    old_left,
-                    old_right,
-                    geometry.left_x,
-                    geometry.right_x,
-                    old_base,
-                    geometry.base_y,
-                ),
-            )
-    dimension.dxf.text = label
+def _update_block_slot_width_dimension(
+    doc,
+    dimension,
+    label: str,
+    geometry: SlotDimensionGeometry,
+    *,
+    y_override: float | None = None,
+    defpoint_y_override: float | None = None,
+) -> None:
+    outside_dir = detect_linear_outside_direction(doc, dimension) or "right"
+    old_base = float(dimension.dxf.defpoint2.y)
+    target_y = geometry.base_y if y_override is None else float(y_override)
+    old_dp = dimension.dxf.defpoint
+    if defpoint_y_override is not None:
+        new_dp_y = float(defpoint_y_override)
+    elif abs(float(old_dp.y) - old_base) <= 20.0:
+        new_dp_y = target_y + (float(old_dp.y) - old_base)
+    else:
+        new_dp_y = float(old_dp.y)
+    dimension.dxf.defpoint2 = (geometry.left_x, target_y, dimension.dxf.defpoint2.z)
+    dimension.dxf.defpoint3 = (geometry.right_x, target_y, dimension.dxf.defpoint3.z)
+    dimension.dxf.defpoint = (geometry.left_x, new_dp_y, old_dp.z)
+    dimension.dxf.angle = 0.0
     _set_dimension_actual_measurement(dimension, geometry.slot_width)
-    _transform_dimension_block(
-        doc,
-        dimension,
-        lambda point: _map_slot_dimension_point(
-            point,
-            old_left,
-            old_right,
-            geometry.left_x,
-            geometry.right_x,
-            old_base,
-            geometry.base_y,
-        ),
-    )
     slot_text = label.replace("\u00b10.01", r"{\H0.7x;\S+0.01^ -0.01;} ")
-    _set_dimension_block_text(doc, dimension, slot_text)
-
-
-def _update_block_thickness_dimension(doc, dimension, label: str, geometry: SlotDimensionGeometry) -> None:
-    old_x = dimension.dxf.defpoint2.x
-    old_y1 = dimension.dxf.defpoint2.y
-    old_y2 = dimension.dxf.defpoint3.y
-    old_bottom = min(old_y1, old_y2)
-    old_top = max(old_y1, old_y2)
-    thickness_base_y = geometry.guide_thickness_base_y
-    thickness_reference_x = geometry.guide_thickness_reference_x
-    dimension.dxf.defpoint2 = (thickness_reference_x, geometry.top_y, dimension.dxf.defpoint2.z)
-    dimension.dxf.defpoint3 = (thickness_reference_x, thickness_base_y, dimension.dxf.defpoint3.z)
-    dimension.dxf.text = label
-    _set_dimension_actual_measurement(dimension, geometry.guide_thickness)
-    _transform_dimension_block(
+    rebuild_linear_dimension_block(
         doc,
         dimension,
-        lambda point: _map_thickness_dimension_point(
-            point,
-            old_x,
-            thickness_reference_x,
-            old_bottom,
-            old_top,
-            thickness_base_y,
-            geometry.top_y,
-        ),
+        label=label,
+        block_text=slot_text,
+        outside_direction=outside_dir,
     )
-    _set_dimension_block_text(doc, dimension, label)
+
+
+def _update_block_thickness_dimension(
+    doc,
+    dimension,
+    label: str,
+    geometry: SlotDimensionGeometry,
+    *,
+    point_1: tuple[float, float] | None = None,
+    point_2: tuple[float, float] | None = None,
+) -> None:
+    outside_dir = detect_linear_outside_direction(doc, dimension)
+    if point_1 is not None and point_2 is not None:
+        p_low, p_high = sorted((point_1, point_2), key=lambda pt: pt[1])
+    else:
+        thickness_base_y = geometry.guide_thickness_base_y
+        thickness_reference_x = geometry.guide_thickness_reference_x
+        p_low = (thickness_reference_x, thickness_base_y)
+        p_high = (thickness_reference_x, geometry.top_y)
+    dimension.dxf.defpoint2 = (p_low[0], p_low[1], dimension.dxf.defpoint2.z)
+    dimension.dxf.defpoint3 = (p_high[0], p_high[1], dimension.dxf.defpoint3.z)
+    dimension.dxf.angle = 90.0
+    _set_dimension_actual_measurement(dimension, geometry.guide_thickness)
+    rebuild_linear_dimension_block(
+        doc,
+        dimension,
+        label=label,
+        outside_direction=outside_dir,
+    )
+
+
+def _block_text_anchor(doc, dimension) -> tuple[float, float] | None:
+    if doc is not None and dimension.dxf.hasattr("geometry"):
+        block = doc.blocks.get(dimension.dxf.geometry)
+        if block is not None:
+            for entity in block:
+                if entity.dxftype() in {"MTEXT", "TEXT"} and entity.dxf.hasattr("insert"):
+                    ins = entity.dxf.insert
+                    return (float(ins.x), float(ins.y))
+    if dimension.dxf.hasattr("text_midpoint"):
+        tm = dimension.dxf.text_midpoint
+        return (float(tm.x), float(tm.y))
+    return None
 
 
 def _update_block_relief_radius_dimension(doc, dimension, geometry: SlotDimensionGeometry) -> None:
     old_center = dimension.dxf.defpoint
     old_target = dimension.dxf.defpoint4
+    old_text_xy = _block_text_anchor(doc, dimension)
     new_center = geometry.center_transition_right_center or (
         geometry.opening_right_x + geometry.center_transition_radius,
         geometry.top_y + geometry.center_transition_radius,
     )
+    radius = geometry.center_transition_radius
     dimension.dxf.defpoint = (new_center[0], new_center[1], old_center.z)
     dimension.dxf.defpoint4 = (
         new_center[0],
-        new_center[1] - geometry.center_transition_radius,
+        new_center[1] - radius,
         old_target.z,
     )
     dimension.dxf.text = "2-<>"
-    _set_dimension_actual_measurement(dimension, geometry.center_transition_radius)
-    _transform_dimension_block(
+    _set_dimension_actual_measurement(dimension, radius)
+    if old_text_xy is not None:
+        target_text_xy = (
+            new_center[0] + (old_text_xy[0] - float(old_center.x)),
+            new_center[1] + (old_text_xy[1] - float(old_center.y)),
+        )
+    else:
+        target_text_xy = (geometry.outer_right - 4.0, geometry.outer_top + 4.0)
+    rebuild_radial_dogleg_block(
         doc,
         dimension,
-        lambda point: (point.x + new_center[0] - old_center.x, point.y + new_center[1] - old_center.y, point.z),
-    )
-    _set_dimension_block_text(
-        doc,
-        dimension,
-        f"2-R{geometry.center_transition_radius:.2f}",
+        target_text_xy=target_text_xy,
+        text_override=f"2-R{radius:.2f}",
     )
 
 
@@ -1896,6 +1874,7 @@ def _update_block_relief_size_dimension(
         return
     old_point = dimension.dxf.defpoint
     old_target = dimension.dxf.defpoint4
+    old_text_xy = _block_text_anchor(doc, dimension)
     new_point = (geometry.left_x, geometry.top_y - geometry.relief_radius)
     dx = old_target.x - old_point.x
     dy = old_target.y - old_point.y
@@ -1903,12 +1882,19 @@ def _update_block_relief_size_dimension(
     dimension.dxf.defpoint4 = (new_point[0] + dx, new_point[1] + dy, old_target.z)
     dimension.dxf.text = "4-<>"
     _set_dimension_actual_measurement(dimension, geometry.relief_radius * 2.0)
-    _transform_dimension_block(
+    if old_text_xy is not None:
+        target_text_xy = (
+            new_point[0] + (old_text_xy[0] - float(old_point.x)),
+            new_point[1] + (old_text_xy[1] - float(old_point.y)),
+        )
+    else:
+        target_text_xy = (geometry.outer_left - 11.5, geometry.top_y + 4.5)
+    rebuild_radial_dogleg_block(
         doc,
         dimension,
-        lambda point: (point.x + new_point[0] - old_point.x, point.y + new_point[1] - old_point.y, point.z),
+        target_text_xy=target_text_xy,
+        text_override=f"4-\u2205{geometry.relief_radius * 2.0:.2f}",
     )
-    _set_dimension_block_text(doc, dimension, f"4-\u2205{geometry.relief_radius * 2.0:.2f}")
 
 
 def _update_flat_arc_relief_diameter_dimension(
@@ -1918,10 +1904,6 @@ def _update_flat_arc_relief_diameter_dimension(
 ) -> None:
     old_point = dimension.dxf.defpoint
     old_target = dimension.dxf.defpoint4
-    old_center = (
-        (float(old_point.x) + float(old_target.x)) / 2.0,
-        (float(old_point.y) + float(old_target.y)) / 2.0,
-    )
     new_center = (geometry.left_x, geometry.top_y)
     dx = float(old_target.x) - float(old_point.x)
     dy = float(old_target.y) - float(old_point.y)
@@ -1943,96 +1925,36 @@ def _update_flat_arc_relief_diameter_dimension(
     )
     dimension.dxf.text = "4-<>"
     _set_dimension_actual_measurement(dimension, radius * 2.0)
-    _transform_dimension_block(
+    text_insert = (geometry.outer_left - 11.5, geometry.top_y + 4.5)
+    rebuild_radial_dogleg_block(
         doc,
         dimension,
-        lambda point: (
-            point.x + new_center[0] - old_center[0],
-            point.y + new_center[1] - old_center[1],
-            point.z,
-        ),
+        target_text_xy=text_insert,
+        text_override=f"4-\u2205{radius * 2.0:.2f}",
     )
-    _set_dimension_block_text(doc, dimension, f"4-\u2205{radius * 2.0:.2f}")
-    block = doc.blocks.get(dimension.dxf.geometry) if dimension.dxf.hasattr("geometry") else None
-    if block is not None:
-        leader_end = (geometry.outer_left - 2.0, geometry.top_y + 4.5, 0.0)
-        text_insert = (geometry.outer_left - 11.5, geometry.top_y + 4.5, 0.0)
-        dimension.dxf.text_midpoint = text_insert
-        line_updated = False
-        for entity in list(block):
-            if entity.dxftype() in {"TEXT", "MTEXT"}:
-                entity.dxf.insert = text_insert
-                entity.dxf.rotation = 0.0
-            elif entity.dxftype() == "LINE":
-                if not line_updated:
-                    entity.dxf.start = (new_center[0] - ux * radius, new_center[1] - uy * radius, 0.0)
-                    entity.dxf.end = leader_end
-                    line_updated = True
-                else:
-                    block.delete_entity(entity)
 
 
 def _update_block_top_gap_dimension(doc, dimension, geometry: SlotDimensionGeometry) -> None:
-    old_x = dimension.dxf.defpoint2.x
-    old_y = dimension.dxf.defpoint2.y
+    outside_dir = detect_linear_outside_direction(doc, dimension) or "up"
     top_gap = geometry.outer_top - geometry.top_y
-    dimension.dxf.defpoint2 = (geometry.right_x, geometry.top_y, dimension.dxf.defpoint2.z)
-    dimension.dxf.defpoint3 = (geometry.outer_right, geometry.outer_top, dimension.dxf.defpoint3.z)
+    dp_x = float(dimension.dxf.defpoint.x)
+    if dp_x < geometry.center_x:
+        slot_x = geometry.left_x
+        outer_top_x = geometry.outer_left if dp_x <= geometry.outer_left else geometry.left_x
+    else:
+        slot_x = geometry.right_x
+        outer_top_x = geometry.outer_right if dp_x >= geometry.outer_right else geometry.right_x
+    dimension.dxf.defpoint2 = (slot_x, geometry.top_y, dimension.dxf.defpoint2.z)
+    dimension.dxf.defpoint3 = (outer_top_x, geometry.outer_top, dimension.dxf.defpoint3.z)
+    dimension.dxf.angle = 90.0
     label = _format_compact_decimal(top_gap)
-    dimension.dxf.text = label
     _set_dimension_actual_measurement(dimension, top_gap)
-    _transform_dimension_block(
+    rebuild_linear_dimension_block(
         doc,
         dimension,
-        lambda point: _map_top_gap_dimension_point(point, old_x, geometry.right_x, old_y, geometry.top_y),
+        label=label,
+        outside_direction=outside_dir,
     )
-    _set_dimension_block_text(doc, dimension, label)
-
-
-def _map_slot_dimension_point(point, old_left, old_right, new_left, new_right, old_base, new_base):
-    if old_left - 0.001 <= point.x <= old_right + 0.001:
-        ratio = (point.x - old_left) / (old_right - old_left)
-        x = new_left + ratio * (new_right - new_left)
-    elif point.x > old_right + 0.001:
-        x = point.x + (new_right - old_right)
-    elif point.x < old_left - 0.001:
-        x = point.x + (new_left - old_left)
-    else:
-        x = point.x
-    y = new_base + (point.y - old_base) if abs(point.y - old_base) <= 20.0 else point.y
-    return (x, y, point.z)
-
-
-def _map_thickness_dimension_point(point, old_x, new_x, old_bottom, old_top, new_bottom, new_top):
-    x = new_x if abs(point.x - old_x) <= 0.001 else point.x
-    y = point.y
-    if abs(point.y - old_bottom) <= 0.001:
-        y = new_bottom
-    elif abs(point.y - old_top) <= 0.001:
-        y = new_top
-    elif old_bottom <= point.y <= old_top:
-        ratio = (point.y - old_bottom) / (old_top - old_bottom)
-        y = new_bottom + ratio * (new_top - new_bottom)
-    return (x, y, point.z)
-
-
-def _map_top_gap_dimension_point(point, old_x, new_x, old_y, new_y):
-    x = new_x if abs(point.x - old_x) <= 0.001 else point.x
-    y = new_y if abs(point.y - old_y) <= 0.001 else point.y
-    return (x, y, point.z)
-
-
-def _transform_dimension_block(doc, dimension, transform) -> None:
-    if not dimension.dxf.hasattr("geometry") or dimension.dxf.geometry not in doc.blocks:
-        return
-    for entity in doc.blocks[dimension.dxf.geometry]:
-        for name in ("start", "end", "center", "insert", "location"):
-            if entity.dxf.hasattr(name):
-                entity.dxf.set(name, transform(entity.dxf.get(name)))
-        if entity.dxftype() == "SOLID":
-            for name in ("vtx0", "vtx1", "vtx2", "vtx3"):
-                if entity.dxf.hasattr(name):
-                    entity.dxf.set(name, transform(entity.dxf.get(name)))
 
 
 def _set_dimension_block_text(doc, dimension, text: str) -> None:
