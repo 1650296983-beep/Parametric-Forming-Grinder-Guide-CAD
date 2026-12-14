@@ -320,3 +320,85 @@ def test_local_publisher_prefers_environment_credentials(
     )
 
     assert credentials == ("secret-id", "secret-key")
+
+
+def test_github_command_env_inherits_system_proxy_only_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        local_publisher,
+        "getproxies",
+        lambda: {"http": "http://127.0.0.1:1082", "https": "http://127.0.0.1:1082"},
+    )
+
+    inherited = local_publisher._github_command_env({"PATH": "/usr/bin"})
+    assert inherited["HTTP_PROXY"] == "http://127.0.0.1:1082"
+    assert inherited["HTTPS_PROXY"] == "http://127.0.0.1:1082"
+
+    preserved = local_publisher._github_command_env(
+        {"PATH": "/usr/bin", "HTTPS_PROXY": "http://127.0.0.1:9999"}
+    )
+    assert preserved["HTTPS_PROXY"] == "http://127.0.0.1:9999"
+    assert "HTTP_PROXY" not in preserved
+
+
+def test_local_publisher_defaults_to_long_timeout_and_reuses_verified_assets_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert local_publisher.DEFAULT_DOWNLOAD_TIMEOUT_SECONDS >= 600
+    published_at = "2026-07-17T12:47:48Z"
+    assets_dir = tmp_path / "cached"
+    assets_dir.mkdir()
+    installer = assets_dir / "Forming-Grinder-CAD_1.0.3_x64-setup.exe"
+    installer.write_bytes(b"signed-installer")
+    signature = Path(f"{installer}.sig")
+    signature.write_text("trusted-signature", encoding="utf-8")
+    github_manifest = assets_dir / "latest.json"
+    github_manifest.write_text(
+        json.dumps(
+            {
+                "version": "1.0.3",
+                "platforms": {
+                    "windows-x86_64": {
+                        "signature": "trusted-signature",
+                        "url": f"https://github.com/example/releases/download/{TAG}/{installer.name}",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    checksum_lines = [
+        f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
+        for path in (installer, signature, github_manifest)
+    ]
+    (assets_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        local_publisher,
+        "_release_metadata",
+        lambda repository, requested_tag: {
+            "tagName": TAG,
+            "publishedAt": published_at,
+            "url": "https://github.com/example/release",
+        },
+    )
+    monkeypatch.setattr(
+        local_publisher,
+        "_download_release_assets",
+        lambda **kwargs: pytest.fail("should not re-download when assets_dir is provided"),
+    )
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    assets = local_publisher.prepare_release_assets(
+        repository=local_publisher.DEFAULT_REPOSITORY,
+        bucket=BUCKET,
+        region=REGION,
+        requested_tag=TAG,
+        work_dir=work_dir,
+        assets_dir=assets_dir,
+    )
+    assert assets.installer == installer.resolve()
+    assert assets.manifest.is_file()

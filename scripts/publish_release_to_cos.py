@@ -14,10 +14,12 @@ import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener
 
 
 COS_SIMPLE_UPLOAD_MAX_BYTES = 5 * 1024**3
+COS_UPLOAD_TIMEOUT_SECONDS = 300
+COS_VERIFY_TIMEOUT_SECONDS = 180
 MAX_MANIFEST_BYTES = 1024 * 1024
 READ_CHUNK_BYTES = 1024 * 1024
 STABLE_MANIFEST_KEY = "updates/stable/latest.json"
@@ -181,7 +183,7 @@ def inspect_public_object(
     url: str,
     *,
     capture_content: bool = False,
-    timeout_seconds: int = 60,
+    timeout_seconds: int = COS_VERIFY_TIMEOUT_SECONDS,
 ) -> RemoteObject | None:
     request = Request(
         url,
@@ -191,8 +193,11 @@ def inspect_public_object(
             "User-Agent": "forming-grinder-cos-release-audit/1",
         },
     )
+    # Connect directly to Tencent COS without routing mainland traffic through
+    # any local system proxy configured for overseas GitHub downloads.
+    opener = build_opener(ProxyHandler({}))
     try:
-        response = urlopen(request, timeout=timeout_seconds)
+        response = opener.open(request, timeout=timeout_seconds)
     except HTTPError as error:
         if error.code == 404:
             return None
@@ -342,8 +347,16 @@ def create_cos_client(region: str, secret_id: str, secret_key: str) -> Any:
         SecretId=secret_id,
         SecretKey=secret_key,
         Scheme="https",
+        Timeout=COS_UPLOAD_TIMEOUT_SECONDS,
     )
-    return CosS3Client(config)
+    client = CosS3Client(config)
+    # Bypass system/environment HTTP proxies so mainland COS uploads go direct.
+    session = client.generate_built_in_connection_pool(
+        config._pool_connections,
+        config._pool_maxsize,
+    )
+    session.trust_env = False
+    return CosS3Client(config, session=session)
 
 
 def main() -> int:

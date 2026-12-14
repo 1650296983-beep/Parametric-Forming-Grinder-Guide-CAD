@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Mapping
+from urllib.request import getproxies
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +40,8 @@ INSTALLER_PATTERN = re.compile(
     r"^Forming-Grinder-CAD_(\d+\.\d+\.\d+)_x64-setup\.exe$"
 )
 CHECKSUM_PATTERN = re.compile(r"^([0-9a-fA-F]{64})  ([^/\\]+)$")
+CHECK_TIMEOUT_ENV = "COS_GITHUB_DOWNLOAD_TIMEOUT"
+DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 600
 READ_CHUNK_BYTES = 1024 * 1024
 
 
@@ -52,12 +55,45 @@ class ReleaseAssets:
     manifest: Path
 
 
+def _github_command_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    use_system_proxy: bool = True,
+) -> dict[str, str]:
+    """Return subprocess env for GitHub CLI, inheriting macOS system proxy if unset."""
+    env = dict(os.environ if base_env is None else base_env)
+    if not use_system_proxy:
+        return env
+    has_explicit_proxy = any(
+        env.get(name, "").strip()
+        for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    )
+    if has_explicit_proxy:
+        return env
+    system_proxies = getproxies()
+    http_proxy = (system_proxies.get("http") or "").strip()
+    https_proxy = (system_proxies.get("https") or http_proxy).strip()
+    if http_proxy:
+        env["HTTP_PROXY"] = http_proxy
+        env["http_proxy"] = http_proxy
+    if https_proxy:
+        env["HTTPS_PROXY"] = https_proxy
+        env["https_proxy"] = https_proxy
+    return env
+
+
 def _run(
     command: list[str],
     *,
     capture_output: bool = False,
     timeout_seconds: int | None = None,
+    use_system_proxy: bool = True,
 ) -> subprocess.CompletedProcess[str]:
+    env = (
+        _github_command_env(use_system_proxy=use_system_proxy)
+        if command and command[0] == "gh"
+        else None
+    )
     try:
         return subprocess.run(
             command,
@@ -65,6 +101,7 @@ def _run(
             capture_output=capture_output,
             text=True,
             timeout=timeout_seconds,
+            env=env,
         )
     except FileNotFoundError as error:
         raise RuntimeError(f"Required command is unavailable: {command[0]}") from error
@@ -193,7 +230,7 @@ def _download_release_assets(
     tag: str,
     work_dir: Path,
     attempts: int = 3,
-    timeout_seconds: int = 120,
+    timeout_seconds: int = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
 ) -> Path:
     errors: list[str] = []
     for attempt in range(1, attempts + 1):
@@ -236,15 +273,23 @@ def prepare_release_assets(
     region: str,
     requested_tag: str | None,
     work_dir: Path,
+    assets_dir: Path | None = None,
+    download_timeout_seconds: int = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
 ) -> ReleaseAssets:
     metadata = _release_metadata(repository, requested_tag)
     tag = str(metadata["tagName"])
     version = tag.removeprefix("v")
-    download_dir = _download_release_assets(
-        repository=repository,
-        tag=tag,
-        work_dir=work_dir,
-    )
+    if assets_dir is not None:
+        download_dir = assets_dir.expanduser().resolve()
+        if not download_dir.is_dir():
+            raise RuntimeError(f"Assets directory does not exist: {download_dir}")
+    else:
+        download_dir = _download_release_assets(
+            repository=repository,
+            tag=tag,
+            work_dir=work_dir,
+            timeout_seconds=download_timeout_seconds,
+        )
     _verify_downloaded_assets(download_dir)
     installers = [
         path
@@ -382,6 +427,20 @@ def _parser() -> argparse.ArgumentParser:
         type=Path,
         help="Keep release preparation files in this empty directory.",
     )
+    parser.add_argument(
+        "--assets-dir",
+        type=Path,
+        help="Reuse already-downloaded GitHub Release assets in this directory after verifying checksums.",
+    )
+    default_timeout = int(
+        os.environ.get(CHECK_TIMEOUT_ENV, str(DEFAULT_DOWNLOAD_TIMEOUT_SECONDS))
+    )
+    parser.add_argument(
+        "--download-timeout",
+        type=int,
+        default=default_timeout,
+        help=f"Per-attempt GitHub download timeout in seconds (default: {DEFAULT_DOWNLOAD_TIMEOUT_SECONDS}).",
+    )
     return parser
 
 
@@ -392,6 +451,11 @@ def _execute(args: argparse.Namespace, work_dir: Path) -> dict[str, Any]:
         region=args.region,
         requested_tag=args.tag,
         work_dir=work_dir,
+        assets_dir=getattr(args, "assets_dir", None),
+        download_timeout_seconds=max(
+            30,
+            int(getattr(args, "download_timeout", DEFAULT_DOWNLOAD_TIMEOUT_SECONDS)),
+        ),
     )
     if args.dry_run:
         return _summary(

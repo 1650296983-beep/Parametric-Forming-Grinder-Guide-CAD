@@ -368,7 +368,11 @@ existing `.venv` when needed. The Python publisher obtains credentials from
 the macOS Keychain. It never prints either value.
 
 The command downloads the installer, updater signature, GitHub `latest.json`,
-and `SHA256SUMS.txt`; validates all checksums and signature metadata; creates a
+and `SHA256SUMS.txt` (default 600s timeout per attempt, automatically inheriting
+the macOS system HTTP/HTTPS proxy for `gh` while bypassing proxies for direct
+mainland Tencent COS uploads and verification; `--assets-dir <dir>` can also
+reuse an already-downloaded local directory without skipping checksum or
+signature validation); validates all checksums and signature metadata; creates a
 COS manifest whose publication timestamp comes from the GitHub Release; uploads
 immutable versioned objects; downloads them anonymously for SHA-256 and length
 comparison; and promotes `updates/stable/latest.json` last. Existing identical
