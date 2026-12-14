@@ -71,7 +71,7 @@ declare const __APP_VERSION__: string | undefined;
 const FALLBACK_APP_VERSION =
   typeof __APP_VERSION__ === "string" && __APP_VERSION__
     ? __APP_VERSION__
-    : "1.3.3";
+    : "1.3.4";
 
 type Page = "workspace" | "history" | "templates" | "rules" | "settings";
 type ThemeMode = "system" | "light" | "dark";
@@ -2418,7 +2418,10 @@ function DesktopSettingsPage({
         <dl className="settings-list">
           <dt>应用数据目录</dt>
           <dd className="setting-value">
-            <span>{settings?.app_data_root ?? "读取中…"}</span>
+            <span>
+              {settings?.app_data_root ??
+                (settingsError ? "引擎未连接" : "读取中…")}
+            </span>
             {settings?.app_data_root && (
               <CopyIconButton
                 value={settings.app_data_root}
@@ -2431,13 +2434,23 @@ function DesktopSettingsPage({
           </dd>
           <dt>AutoCAD 状态</dt>
           <dd>
-            {settings?.autocad.available
-              ? `已检测到 AutoCAD ${settings.autocad.version ?? "未知版本"}`
-              : "未检测到"}
+            {settings
+              ? settings.autocad.available
+                ? `已检测到 AutoCAD ${settings.autocad.version ?? "未知版本"}`
+                : "未检测到"
+              : settingsError
+                ? "引擎未连接（暂无法检测）"
+                : "读取中…"}
           </dd>
           <dt>AcCoreConsole</dt>
           <dd className="setting-value">
-            <span>{settings?.autocad.path ?? "未配置"}</span>
+            <span>
+              {settings
+                ? (settings.autocad.path ?? "未配置")
+                : settingsError
+                  ? "引擎未连接"
+                  : "读取中…"}
+            </span>
             {settings?.autocad.path && (
               <CopyIconButton
                 value={settings.autocad.path}
@@ -2487,7 +2500,9 @@ function DesktopSettingsPage({
         <p className="storage-summary">
           {settings?.storage_stats
             ? `当前占用 ${formatMegabytes(settings.storage_stats.total_bytes)} · ${settings.storage_stats.task_count} 条任务 · 可释放 ${formatMegabytes(settings.storage_stats.reclaimable_bytes)}`
-            : "正在统计本地存储…"}
+            : settingsError
+              ? "本地 CAD 引擎未连接，暂无法读取存储统计。"
+              : "正在统计本地存储…"}
         </p>
         <div
           className="storage-mode-options"

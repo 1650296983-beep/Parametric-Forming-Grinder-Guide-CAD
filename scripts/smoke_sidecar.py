@@ -23,9 +23,21 @@ def main() -> int:
     data_root = args.data_root or Path(tempfile.mkdtemp(prefix="成型磨CAD-"))
     data_root.mkdir(parents=True, exist_ok=True)
     status_file = data_root / "temp" / "sidecar-status.json"
+    executable_path = args.executable.resolve()
+    internal_dir = executable_path.parent / "_internal"
+    if internal_dir.is_dir():
+        stale_packages = [
+            name
+            for name in ("websockets", "httptools", "watchfiles", "uvloop", "wsproto")
+            if (internal_dir / name).exists()
+        ]
+        if stale_packages:
+            raise AssertionError(
+                f"Packaged sidecar _internal unexpectedly contains excluded packages: {stale_packages}"
+            )
     environment = {**os.environ, "CAD_DESKTOP_MODE": "1", "CAD_APP_DATA_ROOT": str(data_root)}
     process = subprocess.Popen(
-        [str(args.executable.resolve()), "--port", "0", "--status-file", str(status_file)],
+        [str(executable_path), "--port", "0", "--status-file", str(status_file)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

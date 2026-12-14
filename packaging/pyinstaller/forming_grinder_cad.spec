@@ -20,9 +20,10 @@ _EXCLUDED_UVICORN_TOKENS = (
     "uvloop",
     "httptools",
     "watchfiles",
-    "websockets_impl",
-    "websockets_sansio_impl",
+    "websockets",
     "wsproto",
+    "loops.auto",
+    "protocols.http.auto",
 )
 
 
@@ -110,11 +111,8 @@ hiddenimports = sorted(set([
     "ezdxf.layouts",
     *uvicorn_submodules,
     "uvicorn.logging",
-    "uvicorn.loops.auto",
     "uvicorn.loops.asyncio",
-    "uvicorn.protocols.http.auto",
     "uvicorn.protocols.http.h11_impl",
-    "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan.on",
     "pydantic.deprecated.decorator",
 ]))
@@ -133,6 +131,17 @@ excludes = [
     "watchfiles",
     "websockets",
     "httptools",
+    "wsproto",
+    "uvicorn.loops.auto",
+    "uvicorn.loops.uvloop",
+    "uvicorn.protocols.http.auto",
+    "uvicorn.protocols.http.httptools_impl",
+    "uvicorn.protocols.websockets",
+    "uvicorn.protocols.websockets.auto",
+    "uvicorn.protocols.websockets.websockets_impl",
+    "uvicorn.protocols.websockets.websockets_sansio_impl",
+    "uvicorn.protocols.websockets.wsproto_impl",
+    "uvicorn.supervisors.watchfilesreload",
 ]
 
 icon_path = os.getenv("CAD_APP_ICON")

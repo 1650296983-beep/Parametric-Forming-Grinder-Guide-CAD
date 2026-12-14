@@ -133,6 +133,48 @@ def test_sidecar_serve_cleans_up_socket_status_file_and_temp_on_failure(
     assert sockets and sockets[0].fileno() == -1
 
 
+def test_sidecar_uvicorn_config_ignores_stale_namespace_packages(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import sys
+    from desktop import sidecar_entry
+    import uvicorn
+
+    stale_internal = tmp_path / "stale_internal"
+    for package_name in ("websockets", "httptools", "watchfiles", "uvloop", "wsproto"):
+        (stale_internal / package_name).mkdir(parents=True)
+        for loaded_name in list(sys.modules):
+            if loaded_name == package_name or loaded_name.startswith(f"{package_name}."):
+                monkeypatch.delitem(sys.modules, loaded_name, raising=False)
+
+    monkeypatch.syspath_prepend(str(stale_internal))
+    monkeypatch.setenv("CAD_DESKTOP_MODE", "1")
+    monkeypatch.setenv("CAD_APP_DATA_ROOT", str(tmp_path / "data"))
+    status_file = tmp_path / "status.json"
+    observed: dict[str, object] = {}
+
+    class InspectingServer:
+        def __init__(self, config):
+            config.load()
+            observed["config"] = config
+            self.should_exit = False
+
+        def run(self, sockets=None):
+            observed["sockets"] = sockets
+
+    monkeypatch.setattr(uvicorn, "Server", InspectingServer)
+    assert sidecar_entry._serve(0, status_file) == 0
+
+    config = observed["config"]
+    assert config.loop == "asyncio"
+    assert config.http == "h11"
+    assert config.ws == "none"
+    assert config.lifespan == "on"
+    assert config.http_protocol_class.__name__ == "H11Protocol"
+    assert config.ws_protocol_class is None
+
+
 def test_frozen_generator_captures_chinese_paths_on_english_windows(monkeypatch):
     import io
     import sys

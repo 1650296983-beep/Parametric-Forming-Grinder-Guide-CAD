@@ -348,3 +348,45 @@ def test_pyinstaller_spec_preserves_matplotlib_last_resort_fallback_font() -> No
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/STIXGeneral.ttf") is True
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_DEJAVU") is True
     assert keep_mpl("matplotlib/mpl-data/fonts/ttf/LICENSE_STIX") is True
+
+
+def test_windows_upgrade_cleans_stale_sidecar_and_pins_uvicorn_protocols() -> None:
+    hooks_text = (ROOT / "packaging" / "windows" / "updater_hooks.nsh").read_text(encoding="utf-8")
+    kill_index = hooks_text.index("forming_grinder_cad_sidecar.exe")
+    clean_index = hooks_text.index('RMDir /r "$INSTDIR\\sidecar"')
+    assert kill_index < clean_index
+    assert 'StrCmp $INSTDIR ""' in hooks_text
+
+    sidecar_text = (ROOT / "desktop" / "sidecar_entry.py").read_text(encoding="utf-8")
+    for setting in ('loop="asyncio"', 'http="h11"', 'ws="none"', 'lifespan="on"'):
+        assert setting in sidecar_text
+
+    spec_text = (
+        ROOT / "packaging" / "pyinstaller" / "forming_grinder_cad.spec"
+    ).read_text(encoding="utf-8")
+    hidden_block = spec_text.split("hiddenimports = ", 1)[1].split("excludes = ", 1)[0]
+    excludes_block = spec_text.split("excludes = ", 1)[1].split("icon_path = ", 1)[0]
+    for banned_hidden in (
+        "uvicorn.loops.auto",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.websockets.auto",
+    ):
+        assert f'"{banned_hidden}"' not in hidden_block
+    for required_exclude in (
+        "websockets",
+        "httptools",
+        "wsproto",
+        "uvicorn.loops.auto",
+        "uvicorn.loops.uvloop",
+        "uvicorn.protocols.http.auto",
+        "uvicorn.protocols.http.httptools_impl",
+        "uvicorn.protocols.websockets",
+        "uvicorn.protocols.websockets.auto",
+        "uvicorn.protocols.websockets.websockets_impl",
+        "uvicorn.protocols.websockets.websockets_sansio_impl",
+        "uvicorn.protocols.websockets.wsproto_impl",
+    ):
+        assert f'"{required_exclude}"' in excludes_block
+
+    app_text = (ROOT / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+    assert "引擎未连接（暂无法检测）" in app_text
