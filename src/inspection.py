@@ -36,7 +36,7 @@ from .side_view_validator import (
 from .side_view_writer import SIDE_DEBUG_LAYER, SIDE_DIMENSION_LAYER
 
 
-from .global_rules import ENDPOINT_TOLERANCE
+from .global_rules import ENDPOINT_TOLERANCE, format_dimension
 
 
 TOLERANCE = ENDPOINT_TOLERANCE
@@ -520,7 +520,7 @@ def _dimension_consistency_checks(doc, profile: TileSection | BlockGuideSection,
             doc,
             "guide_thickness",
             DIMENSION_LAYER,
-            f"{guide.guide_thickness:.2f}",
+            format_dimension(guide.guide_thickness),
             guide.guide_thickness,
             _measure_guide_thickness_from_param_geometry(doc, profile),
         ),
@@ -536,7 +536,7 @@ def _dimension_consistency_checks(doc, profile: TileSection | BlockGuideSection,
                 doc,
                 "R_form",
                 DIMENSION_LAYER,
-                f"R{profile.forming_spec.R_form:.2f}",
+                f"R{format_dimension(profile.forming_spec.R_form)}",
                 profile.forming_spec.R_form,
                 _measure_r_form_from_param_geometry(doc, profile.forming_spec.R_form),
                 expected_count=r_expected_count,
@@ -1536,7 +1536,7 @@ def _point_matches(actual, expected: tuple[float, float]) -> bool:
 
 def _format_dimension_text(value: float, digits: int) -> str:
     del digits
-    return f"{value:.2f}"
+    return format_dimension(value)
 
 
 def _check_stale_section_opening_dimension_absent(doc) -> InspectionCheck:

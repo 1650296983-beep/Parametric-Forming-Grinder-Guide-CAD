@@ -2,13 +2,21 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal
 from math import isclose
 
-from .global_rules import format_dimension, section_center_opening
+from .global_rules import format_dimension, round_dimension, section_center_opening
 
 
 THICKNESS_TOLERANCE = 0.001
+
+
+def _tolerance_midpoint(nominal: float, upper: float, lower: float) -> float:
+    return float(Decimal(str(nominal)) + (Decimal(str(upper)) + Decimal(str(lower))) / 2)
+
+
+def calculate_raw_guide_thickness(thickness_mid: float, clearance: float) -> float:
+    return float(Decimal(str(thickness_mid)) + Decimal(str(clearance)))
 
 
 @dataclass(frozen=True)
@@ -63,9 +71,9 @@ class FinishedSpec:
     def preform_thickness_mid(self) -> float:
         if not self.has_thickness_tolerance:
             return self.finished_thickness
-        return self.finished_thickness + (
-            self.thickness_tolerance_upper + self.thickness_tolerance_lower
-        ) / 2.0
+        return _tolerance_midpoint(
+            self.finished_thickness, self.thickness_tolerance_upper, self.thickness_tolerance_lower
+        )
 
 
 @dataclass(frozen=True)
@@ -97,9 +105,9 @@ class BlockSpec:
     def thickness_mid(self) -> float:
         if not self.has_thickness_tolerance:
             return self.thickness
-        return self.thickness + (
-            self.thickness_tolerance_upper + self.thickness_tolerance_lower
-        ) / 2.0
+        return _tolerance_midpoint(
+            self.thickness, self.thickness_tolerance_upper, self.thickness_tolerance_lower
+        )
 
 
 @dataclass(frozen=True)
@@ -150,8 +158,12 @@ class GuideSpec:
             )
 
     @property
+    def guide_thickness_raw(self) -> float:
+        return calculate_raw_guide_thickness(self.finished_thickness, self.thickness_clearance_mid_value)
+
+    @property
     def guide_thickness(self) -> float:
-        return self.finished_thickness + self.thickness_clearance_mid_value
+        return round_dimension(self.guide_thickness_raw)
 
     @property
     def thickness_clearance_mid_value(self) -> float:
@@ -162,17 +174,18 @@ class GuideSpec:
     @property
     def guide_slot_width(self) -> float:
         if self.use_tolerance_based_slot_width:
-            return _round_half_up(self.guide_slot_width_raw, digits=2)
+            return round_dimension(self.guide_slot_width_raw)
         return self.chord_width
 
     @property
     def guide_slot_width_raw(self) -> float:
-        tolerance_average = (self.preform_tolerance.upper + self.preform_tolerance.lower) / 2.0
-        return self.chord_width + tolerance_average + self.tolerance_slot_clearance
+        return float(
+            Decimal(str(self.product_preform_width_average)) + Decimal(str(self.tolerance_slot_clearance))
+        )
 
     @property
     def slot_width_dimension_text(self) -> str:
-        return f"{_format_dimension_value(self.guide_slot_width)}±{self.slot_width_tolerance:.2f}"
+        return f"{format_dimension(self.guide_slot_width)}±{format_dimension(self.slot_width_tolerance)}"
 
     @property
     def slot_width_nominal(self) -> float:
@@ -196,7 +209,9 @@ class GuideSpec:
 
     @property
     def product_preform_width_average(self) -> float:
-        return (self.product_preform_width_max + self.product_preform_width_min) / 2.0
+        return _tolerance_midpoint(
+            self.chord_width, self.preform_tolerance.upper, self.preform_tolerance.lower
+        )
 
     @property
     def total_clearance_min(self) -> float:
@@ -453,15 +468,6 @@ def validate_company_tile_spec(
     tolerance: float = THICKNESS_TOLERANCE,
 ) -> tuple[str, ...]:
     return ()
-
-
-def _format_dimension_value(value: float) -> str:
-    return format_dimension(value)
-
-
-def _round_half_up(value: float, digits: int = 2) -> float:
-    quantum = Decimal("1").scaleb(-digits)
-    return float(Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP))
 
 
 def _standard_width_clearance(chord_width: float, preform_tolerance: ProductPreFormTolerance) -> float:

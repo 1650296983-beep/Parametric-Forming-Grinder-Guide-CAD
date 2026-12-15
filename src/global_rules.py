@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 
 
 WHEEL_CUT_IN_RATIO = 0.6
@@ -11,6 +11,9 @@ CENTER_TRANSITION_RADIUS = 0.5
 SECTION_OPENING_RATIO = 0.30
 SECTION_OPENING_MAX = 2.0
 DIMENSION_DECIMAL_PLACES = 2
+MACHINE_PRECISION = 0.01
+# Subtracting DXF coordinates around 3500 mm can lose a few 1e-13 mm.
+_MIDPOINT_NOISE_MM = Decimal("1e-12")
 
 ENDPOINT_TOLERANCE = 0.001
 GEOMETRY_MEASUREMENT_TOLERANCE = 0.001
@@ -81,8 +84,27 @@ def default_thickness_clearance(pre_grinding_shape: str, width: float) -> float:
     return SMALL_TILE_THICKNESS_CLEARANCE
 
 
-def format_dimension(value: float) -> str:
-    return f"{value:.{DIMENSION_DECIMAL_PLACES}f}"
+def _quantized_dimension(value: float, digits: int) -> Decimal:
+    """Snap only arithmetic noise at a half-step, then round the original value once."""
+    quantum = Decimal("1").scaleb(-digits)
+    number = Decimal(str(value))
+    midpoint = number.quantize(quantum, rounding=ROUND_DOWN) + (quantum / 2).copy_sign(number)
+    if abs(number - midpoint) <= _MIDPOINT_NOISE_MM:
+        number = midpoint
+    rounded = number.quantize(quantum, rounding=ROUND_HALF_UP)
+    return rounded if rounded else rounded.copy_abs()
+
+
+def round_dimension(value: float, digits: int = DIMENSION_DECIMAL_PLACES) -> float:
+    return float(_quantized_dimension(value, digits))
+
+
+def format_dimension(
+    value: float,
+    digits: int = DIMENSION_DECIMAL_PLACES,
+) -> str:
+    """Format a formal CAD dimension label deterministically with decimal ROUND_HALF_UP."""
+    return format(_quantized_dimension(value, digits), "f")
 
 
 def section_center_opening(slot_width: float, maximum: float = SECTION_OPENING_MAX) -> float:

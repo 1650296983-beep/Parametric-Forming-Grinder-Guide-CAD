@@ -491,6 +491,7 @@ def test_startup_lifespan_auto_compacts_legacy_and_modern_tasks_idempotently(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setenv("CAD_RESOURCE_ROOT", str(tmp_path / "resources"))
     monkeypatch.setenv("CAD_DESKTOP_MODE", "1")
     monkeypatch.setenv("CAD_APP_DATA_ROOT", str(tmp_path))
     monkeypatch.delenv("CAD_STORAGE_MODE", raising=False)
@@ -623,6 +624,7 @@ def test_settings_storage_stats_put_and_manual_cleanup_endpoints(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setenv("CAD_RESOURCE_ROOT", str(tmp_path / "resources"))
     monkeypatch.setenv("CAD_DESKTOP_MODE", "1")
     monkeypatch.setenv("CAD_APP_DATA_ROOT", str(tmp_path))
     monkeypatch.delenv("CAD_STORAGE_MODE", raising=False)

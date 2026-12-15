@@ -45,7 +45,7 @@ def test_default_relief_is_rejected_before_subprocess_or_output(tmp_path, monkey
 
 def test_block_relief_thickness_limit_is_checked_during_input():
     with pytest.raises(BlockReliefGeometryError, match="导轨厚度 0.62 mm"):
-        build_block_guide_section(parse_block_spec("8*6(-0.01/-0.02)*0.5"))
+        build_block_guide_section(parse_block_spec("8(+0.01/-0.01)*6(-0.01/-0.02)*0.5"))
 
 
 @pytest.mark.parametrize("relief", ("4-0.5", "4-0.25"))

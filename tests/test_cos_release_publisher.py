@@ -291,16 +291,21 @@ def test_release_asset_download_retries_in_fresh_directories(
     ]
 
 
-def test_local_publisher_rejects_a_checksum_mismatch(tmp_path: Path) -> None:
-    asset = tmp_path / "asset.bin"
-    asset.write_bytes(b"actual")
+@pytest.mark.parametrize("missing_index", [0, 1, 2])
+def test_local_publisher_requires_all_three_release_checksums(
+    tmp_path: Path, missing_index: int,
+) -> None:
+    installer, manifest = _release_files(tmp_path)
+    paths = (installer, Path(f"{installer}.sig"), manifest.rename(tmp_path / "latest.json"))
+    present = [path for index, path in enumerate(paths) if index != missing_index]
     (tmp_path / "SHA256SUMS.txt").write_text(
-        f"{'0' * 64}  {asset.name}\n",
+        "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in present),
         encoding="utf-8",
     )
 
-    with pytest.raises(RuntimeError, match="Checksum mismatch"):
-        local_publisher._verify_downloaded_assets(tmp_path)
+    with pytest.raises(RuntimeError, match="missing entries") as error:
+        local_publisher._verify_downloaded_assets(tmp_path, installer_name=installer.name)
+    assert paths[missing_index].name in str(error.value)
 
 
 def test_local_publisher_prefers_environment_credentials(
@@ -342,9 +347,19 @@ def test_github_command_env_inherits_system_proxy_only_when_unset(
     assert "HTTP_PROXY" not in preserved
 
 
+@pytest.mark.parametrize(
+    "cache_state, expected_error",
+    [
+        ("valid", None),
+        ("truncated", "Checksum mismatch"),
+        ("rehashed", "does not match GitHub Release"),
+    ],
+)
 def test_local_publisher_defaults_to_long_timeout_and_reuses_verified_assets_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    cache_state: str,
+    expected_error: str | None,
 ) -> None:
     assert local_publisher.DEFAULT_DOWNLOAD_TIMEOUT_SECONDS >= 600
     published_at = "2026-07-17T12:47:48Z"
@@ -373,6 +388,11 @@ def test_local_publisher_defaults_to_long_timeout_and_reuses_verified_assets_dir
         f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
         for path in (installer, signature, github_manifest)
     ]
+    official_checksums = "\n".join(checksum_lines) + "\n"
+    if cache_state != "valid":
+        installer.write_bytes(b"partial")
+    if cache_state == "rehashed":
+        checksum_lines[0] = f"{hashlib.sha256(installer.read_bytes()).hexdigest()}  {installer.name}"
     (assets_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n", encoding="utf-8")
 
     monkeypatch.setattr(
@@ -384,21 +404,36 @@ def test_local_publisher_defaults_to_long_timeout_and_reuses_verified_assets_dir
             "url": "https://github.com/example/release",
         },
     )
-    monkeypatch.setattr(
-        local_publisher,
-        "_download_release_assets",
-        lambda **kwargs: pytest.fail("should not re-download when assets_dir is provided"),
-    )
+    def fake_download(command: list[str], *, timeout_seconds: int) -> subprocess.CompletedProcess[str]:
+        assert command[:4] == ["gh", "release", "download", TAG]
+        assert command[command.index("--repo") + 1] == local_publisher.DEFAULT_REPOSITORY
+        assert command[command.index("--pattern"):] == ["--pattern", "SHA256SUMS.txt"]
+        assert timeout_seconds == local_publisher.DEFAULT_DOWNLOAD_TIMEOUT_SECONDS
+        download_dir = Path(command[command.index("--dir") + 1])
+        (download_dir / "SHA256SUMS.txt").write_text(official_checksums, encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "", "")
 
+    monkeypatch.setattr(local_publisher, "_run", fake_download)
     work_dir = tmp_path / "work"
     work_dir.mkdir()
-    assets = local_publisher.prepare_release_assets(
-        repository=local_publisher.DEFAULT_REPOSITORY,
-        bucket=BUCKET,
-        region=REGION,
-        requested_tag=TAG,
-        work_dir=work_dir,
-        assets_dir=assets_dir,
-    )
-    assert assets.installer == installer.resolve()
+
+    def prepare() -> local_publisher.ReleaseAssets:
+        return local_publisher.prepare_release_assets(
+            repository=local_publisher.DEFAULT_REPOSITORY,
+            bucket=BUCKET,
+            region=REGION,
+            requested_tag=TAG,
+            work_dir=work_dir,
+            assets_dir=assets_dir,
+        )
+
+    if expected_error:
+        with pytest.raises(RuntimeError, match=expected_error):
+            prepare()
+        assert not (work_dir / "latest-cos.json").exists()
+        return
+    assets = prepare()
+    assert assets.installer.is_relative_to(work_dir)
+    installer.write_bytes(b"cache changed after validation")
+    assert assets.installer.read_bytes() == b"signed-installer"
     assert assets.manifest.is_file()

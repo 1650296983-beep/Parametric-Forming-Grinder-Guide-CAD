@@ -39,6 +39,7 @@ import { usePersistentState } from "./usePersistentState";
 import {
   exampleSpec,
   expectedTokenLabels,
+  formatFixedHalfUp,
   normalizeSpec,
   parseRelief,
   parseSpec,
@@ -80,7 +81,9 @@ export interface RecentSpecEntry {
 }
 
 const mm = (value: number | undefined | null) =>
-  typeof value === "number" && Number.isFinite(value) ? value.toFixed(2) : "—";
+  typeof value === "number" && Number.isFinite(value)
+    ? formatFixedHalfUp(value, 2)
+    : "—";
 
 const BASE_STAGES: Array<[GenerationStage, string]> = [
   ["queued", "任务排队"],
@@ -239,9 +242,9 @@ function formatParsedValue(key: string, value: unknown): string {
   if (typeof value === "number") {
     if (!Number.isFinite(value)) return "—";
     if (key.includes("tolerance")) {
-      return `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
+      return `${value > 0 ? "+" : ""}${formatFixedHalfUp(value, 2)}`;
     }
-    return value.toFixed(2);
+    return formatFixedHalfUp(value, 2);
   }
   if (typeof value === "boolean") return value ? "是" : "否";
   if (key === "finished_shape") {

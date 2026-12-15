@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,26 @@ PARAMETRIC_RELEASE_LAYERS = {
     "SIDE_DERIVED_RELEASE",
     "SIDE_CENTER",
 }
+
+
+def release_geometry_digest(doc: Any) -> str:
+    """Identify machined profiles and projections independently of dimension layout."""
+    keys = []
+    for entity in doc.modelspace():
+        layer = entity.dxf.layer
+        if layer not in PARAMETRIC_RELEASE_LAYERS and layer not in {"FIXED_TEMPLATE", "SIDE_TEMPLATE"}:
+            continue
+        if entity.dxftype() == "LWPOLYLINE":
+            points = tuple(
+                tuple(round(float(x) * 1_000_000) for x in vertex)
+                for vertex in entity.get_points("xyseb")
+            )
+            keys.append((layer, "LWPOLYLINE", entity.closed, points))
+        else:
+            key = _entity_key(entity, scale=1_000_000)
+            if key is not None:
+                keys.append(key)
+    return hashlib.sha256(json.dumps(sorted(keys), separators=(",", ":")).encode()).hexdigest()
 
 
 def build_parametric_duplicate_audit(
@@ -88,8 +110,9 @@ def _template_cross_layer_key(entity: Any) -> tuple[Any, ...] | None:
     return base[1:]
 
 
-def _entity_key(entity: Any) -> tuple[Any, ...] | None:
-    scale = 1.0 / DUPLICATE_ENTITY_TOLERANCE
+def _entity_key(
+    entity: Any, *, scale: float = 1.0 / DUPLICATE_ENTITY_TOLERANCE
+) -> tuple[Any, ...] | None:
 
     def q(value: float) -> int:
         return round(float(value) * scale)

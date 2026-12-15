@@ -252,7 +252,7 @@ def add_guide_thickness_dimension(
         (thickness_reference_x, geometry.top_y),
         (x - 1.0, thickness_base_y),
         (x - 1.0, geometry.top_y),
-        f"{geometry.guide_thickness:.2f}",
+        format_dimension(geometry.guide_thickness),
         (x + 0.4, (thickness_base_y + geometry.top_y) / 2.0 - 0.35),
         angle=90.0,
         text_rotation=90.0,
@@ -268,7 +268,7 @@ def add_r_form_dimension(
     include_fallback: bool = True,
     include_native: bool = True,
 ) -> None:
-    r_text = f"R{tile_section.forming_spec.R_form:.2f}"
+    r_text = f"R{format_dimension(tile_section.forming_spec.R_form)}"
     add_radius_dimension_with_text(
         modelspace,
         (geometry.center_x + 1.4, geometry.top_y + 0.2),
@@ -470,7 +470,7 @@ def add_section_template_dimensions(
     for copied, is_lower in deferred_r_form:
         center = geometry.lower_radius_center if is_lower else geometry.upper_radius_center
         radius = float(tile_section.forming_spec.R_form)
-        label = f"R{radius:.2f}"
+        label = f"R{format_dimension(radius)}"
         prefer_side = "left" if (is_dual_r_form and not is_lower) else "right"
         angle_deg, arc_span = select_r_form_aligned_radial_placement(
             doc,
@@ -537,7 +537,7 @@ def add_bed_618_r_form_dimensions(
         copied.dxf.layer = DIMENSION_LAYER
         center = geometry.lower_radius_center if is_lower else geometry.upper_radius_center
         radius = float(tile_section.forming_spec.R_form)
-        label = f"R{radius:.2f}"
+        label = f"R{format_dimension(radius)}"
         copied.dxf.defpoint = (center[0], center[1], 0.0)
         copied.dxf.defpoint4 = (center[0], center[1] + radius, 0.0)
         copied.dxf.text = label
@@ -714,7 +714,7 @@ def _update_section_dimension(
             (geometry.guide_thickness_reference_x, geometry.top_y),
             (geometry.guide_thickness_reference_x, geometry.guide_thickness_base_y),
         )
-        _set_dimension_text(entity, f"{geometry.guide_thickness:.2f}")
+        _set_dimension_text(entity, format_dimension(geometry.guide_thickness))
         return SECTION_GUIDE_THICKNESS
     elif text.startswith("4-") or text.startswith("2-") or measurement < 1.0:
         old_center = entity.dxf.defpoint if entity.dxf.hasattr("defpoint") else None
@@ -805,7 +805,7 @@ def _update_section_dimension(
         }
         if entity.dxf.hasattr("text_midpoint"):
             entity.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], 0.0)
-        _set_dimension_text(entity, f"R{radius:.2f}")
+        _set_dimension_text(entity, f"R{format_dimension(radius)}")
         return SECTION_R_FORM
     return None
 
@@ -1849,7 +1849,7 @@ def _ensure_th_gbdim_dimstyle(doc: Any) -> None:
         pass
 
 
-def _extract_radial_style_metrics(
+def radial_style_metrics(
     doc: Any,
     dimension: Any | None,
     *,
@@ -2149,7 +2149,7 @@ def build_aligned_radial_block(
         ``dimension.dxf.text_midpoint`` synced;
       - 2 ``POINT`` markers at ``defpoint`` and ``defpoint4``.
     """
-    metrics = _extract_radial_style_metrics(
+    metrics = radial_style_metrics(
         doc,
         dimension,
         radius=float(radius),
@@ -2165,7 +2165,7 @@ def build_aligned_radial_block(
         else str(dimension.dxf.get("text", "") or "").strip()
     )
     if not label or "<>" in label:
-        formatted = f"R{float(radius):.2f}"
+        formatted = f"R{format_dimension(float(radius))}"
         label = label.replace("<>", formatted) if "<>" in label else formatted
 
     # Measure STIX width so the shortened radial line covers the rendered text cleanly.
@@ -2396,7 +2396,7 @@ def select_r_form_aligned_radial_placement(
     del is_lower
     cx, cy = float(center[0]), float(center[1])
     r = float(radius)
-    metrics = _extract_radial_style_metrics(doc, dimension, radius=r)
+    metrics = radial_style_metrics(doc, dimension, radius=r)
     arcs = find_matching_physical_arcs(
         modelspace,
         (cx, cy),
@@ -2612,7 +2612,7 @@ def select_wheel_radius_aligned_angle(
     sweep = (end_a - start_a) % 360.0
     cx, cy = float(arc.dxf.center.x), float(arc.dxf.center.y)
     span = (start_a, end_a)
-    metrics = _extract_radial_style_metrics(doc, dimension)
+    metrics = radial_style_metrics(doc, dimension)
 
     mid_a = (start_a + sweep * 0.5) % 360.0
     ref_x = cx + radius * cos(radians(mid_a))

@@ -22,6 +22,7 @@ from .dimension_writer import (
     read_radial_extension_xdata,
     select_nearest_physical_arc,
 )
+from .global_rules import format_dimension, round_dimension
 
 CAD_DIM_BASE_TEXT_APPID = "CAD_DIM_BASE_TEXT"
 _ALIGNED_RADIAL_ROLES = frozenset({SECTION_R_FORM.lower(), WHEEL_RADIUS.lower(), "wheel_r80"})
@@ -143,22 +144,45 @@ def set_dimension_base_text_cad(
         return
     if doc is not None and CAD_DIM_BASE_TEXT_APPID not in doc.appids:
         doc.appids.add(CAD_DIM_BASE_TEXT_APPID)
-    dimension.set_xdata(
-        CAD_DIM_BASE_TEXT_APPID,
-        [(1040, bx), (1040, by)],
-    )
+    tags = [(1040, bx), (1040, by)]
+    if is_aligned_radial_dimension(dimension):
+        # Preserve the original radial line as well as the rendered text center.
+        # Later drags rotate defpoint4, so projecting onto the new line would drift.
+        ox, oy = aligned_radial_drag_origin_cad(dimension, (bx, by))
+        tags.extend([(1040, ox), (1040, oy)])
+    dimension.set_xdata(CAD_DIM_BASE_TEXT_APPID, tags)
+
+
+def _base_text_coords(dimension: Any) -> list[float]:
+    try:
+        tags = dimension.get_xdata(CAD_DIM_BASE_TEXT_APPID)
+    except Exception:
+        return []
+    return [float(tag.value) for tag in tags if tag.code == 1040]
 
 
 def get_dimension_base_text_cad(dimension: Any) -> tuple[float, float] | None:
     """Read the un-offset baseline text midpoint (CAD Y-up) from XDATA when present."""
-    try:
-        tags = list(dimension.get_xdata(CAD_DIM_BASE_TEXT_APPID))
-    except Exception:
-        return None
-    coords = [float(tag.value) for tag in tags if tag.code == 1040]
+    coords = _base_text_coords(dimension)
     if len(coords) >= 2 and isfinite(coords[0]) and isfinite(coords[1]):
         return (coords[0], coords[1])
     return None
+
+
+def aligned_radial_drag_origin_cad(
+    dimension: Any, base_text: tuple[float, float]
+) -> tuple[float, float]:
+    """Return the unshifted text's foot on its radial leader, before the text gap."""
+    coords = _base_text_coords(dimension)
+    if len(coords) >= 4 and isfinite(coords[2]) and isfinite(coords[3]):
+        return coords[2], coords[3]
+    center = dimension.dxf.defpoint
+    radial = dimension.dxf.defpoint4 - center
+    length_squared = radial.x**2 + radial.y**2
+    if length_squared <= 1e-12:
+        return base_text
+    along = ((base_text[0] - center.x) * radial.x + (base_text[1] - center.y) * radial.y) / length_squared
+    return center.x + along * radial.x, center.y + along * radial.y
 
 
 def dimension_text_center_cad(
@@ -318,7 +342,7 @@ def _dimension_key_components(
             tie = (
                 round(pt1[0], 3),
                 round(pt1[1], 3),
-                round(measurement, 3),
+                round_dimension(measurement, 3),
                 0.0,
             )
         else:
@@ -340,7 +364,9 @@ def _dimension_key_components(
         anchor_y = 0.0
         tie = (0.0, 0.0, 0.0, 0.0)
 
-    meas_r = _zero_safe(round(measurement, 2))
+    # Subtracting DXF coordinates to measure a rotated radius can straddle a
+    # half-step by a few ulps. Use the label's precision for the stable key.
+    meas_r = round_dimension(measurement) if dimtype == 4 else _zero_safe(round(measurement, 2))
     ax_x_r = _zero_safe(round(anchor_x, 1))
     ax_y_r = _zero_safe(round(anchor_y, 1))
     base = f"{role}:{axis}:{meas_r:.2f}:{ax_x_r:.1f}:{ax_y_r:.1f}"
@@ -1445,7 +1471,7 @@ def rebuild_radial_dogleg_block(
         except Exception:
             meas_val = float(dimension.dxf.get("actual_measurement", 0.0) or 0.0)
         prefix = "∅" if is_diameter else "R"
-        formatted = f"{prefix}{meas_val:.2f}"
+        formatted = f"{prefix}{format_dimension(meas_val)}"
         if raw_dim_text:
             text_str = raw_dim_text.replace("<>", formatted) if "<>" in raw_dim_text else raw_dim_text
         else:
@@ -1833,9 +1859,13 @@ def _translate_radial_dimension_text(
         if record_base_text:
             set_dimension_base_text_cad(doc, dimension, base_xy)
 
+    aligned = is_aligned_radial_dimension(dimension)
+    if aligned and record_base_text:
+        # build_aligned_radial_block adds the perpendicular MTEXT gap itself.
+        base_xy = aligned_radial_drag_origin_cad(dimension, base_xy)
     target_xy = (base_xy[0] + delta_x, base_xy[1] + delta_y)
 
-    if is_aligned_radial_dimension(dimension):
+    if aligned:
         p_def = dimension.dxf.defpoint
         p_def4 = dimension.dxf.defpoint4
         cx, cy = float(p_def.x), float(p_def.y)

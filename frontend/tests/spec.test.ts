@@ -4,6 +4,7 @@ import {
   exampleSpec,
   expandSymmetricTolerances,
   expectedTokenLabels,
+  formatFixedHalfUp,
   formatToleranceValue,
   normalizeSpec,
   parseRelief,
@@ -447,4 +448,20 @@ test("P1 #17 parity: validateShapeCombination rejects bread_shape + same_r_tile 
   const invalidMsg = validateShapeCombination("bread_shape", "same_r_tile");
   assert.ok(invalidMsg);
   assert.match(invalidMsg, /馒头型.*同 R 瓦型/);
+});
+
+test("formatFixedHalfUp avoids binary-float midpoint drift on .xx5 values", () => {
+  assert.equal(formatFixedHalfUp(2.295), "2.30");
+  assert.equal(formatFixedHalfUp(47.849685 + 2.295 - 47.849685), "2.30");
+  assert.equal(formatFixedHalfUp(1.005), "1.01");
+  assert.equal(formatFixedHalfUp(9.995), "10.00");
+  assert.equal(formatFixedHalfUp(-0.0000001), "0.00");
+  assert.equal(formatFixedHalfUp(-2.295), "-2.30");
+  assert.equal(formatFixedHalfUp(80.005), "80.01");
+  assert.equal(formatFixedHalfUp(14.545), "14.55");
+  assert.equal(formatFixedHalfUp(12.464999962280757), "12.46");
+  assert.equal(formatFixedHalfUp(-13.16499996228076), "-13.16");
+  assert.equal(formatFixedHalfUp(2.2949999), "2.29");
+  assert.equal(formatFixedHalfUp(1e-8), "0.00");
+  assert.equal(formatFixedHalfUp(1e21), "1000000000000000000000.00");
 });

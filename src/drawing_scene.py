@@ -17,6 +17,7 @@ from ezdxf import path as dxf_path
 from ezdxf.tools.text import plain_text
 
 from .dimension_layout import (
+    aligned_radial_drag_origin_cad,
     compute_dimension_keys,
     dimension_axis,
     dimension_text_bounds_cad,
@@ -27,6 +28,7 @@ from .dimension_layout import (
 from .dimension_roles import SECTION_R_FORM, WHEEL_RADIUS, get_dimension_role
 from .dimension_writer import (
     find_matching_physical_arcs,
+    radial_style_metrics,
     read_radial_extension_xdata,
     select_nearest_physical_arc,
 )
@@ -272,6 +274,15 @@ def _build_dimension_metadata(
                 _round_meta(base_cad[0]),
                 _round_meta(-base_cad[1]),
             ]
+            if meta['radial_style'] == 'aligned_arc_extension' and has_def and has_def4:
+                ox, oy = aligned_radial_drag_origin_cad(entity, base_cad)
+                metrics = radial_style_metrics(resolved_doc, entity, radius=radius_val)
+                meta['radial_layout'] = {
+                    'origin': {'x': _round_meta(ox), 'y': _round_meta(-oy)},
+                    'arrow_length': _round_meta(metrics['arrow_len']),
+                    'dim_gap': _round_meta(metrics['dim_gap']),
+                    'dim_exe': _round_meta(metrics['dim_exe']),
+                }
 
         text_height: float | None = None
         for value in values:

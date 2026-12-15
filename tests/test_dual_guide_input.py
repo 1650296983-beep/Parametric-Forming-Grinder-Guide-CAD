@@ -1,9 +1,35 @@
+from dataclasses import replace
+
 import pytest
 
 from src.block_geometry import BlockGuideSection
 from src.dual_guide_input import build_dual_guide_profile_from_input
 from src.geometry import TileSection
 from src.machine_config import load_machine_config
+from src.validation_report import _dual_spec_validation_payload
+
+
+def test_dual_length_reference_rejects_absent_tolerance_at_input_and_audit():
+    machine = load_machine_config("triple_double_down_up_up")
+    payload = {
+        "finished_product_spec": "R30*9.1*4*3",
+        "pre_grinding_spec": "9.1*4*3",
+        "finished_product_shape": "bread",
+        "pre_grinding_shape": "block",
+        "guide_profile_source": "pre_grinding_spec",
+        "slot_reference": "length",
+    }
+    with pytest.raises(ValueError, match="长度必须包含上下公差"):
+        build_dual_guide_profile_from_input(payload, machine)
+    payload["pre_grinding_spec"] = "9.1(+0/0)*4*3"
+    _, spec, profile, decision = build_dual_guide_profile_from_input(payload, machine)
+    assert _dual_spec_validation_payload(profile, decision.as_dict())["all_pass"]
+    missing = replace(spec, length_tolerance_upper=None, length_tolerance_lower=None)
+    audit = _dual_spec_validation_payload(replace(profile, block_spec=missing), decision.as_dict())
+    assert not audit["all_pass"]
+    check = next(c for c in audit["checks"] if c["name"] == "slot_width_uses_pre_grinding_tolerance")
+    assert not check["ok"]
+    assert check["details"]["pre_grinding_tolerance"] == [None, None]
 
 
 def test_bread_finished_with_block_pregrinding_uses_block_profile():

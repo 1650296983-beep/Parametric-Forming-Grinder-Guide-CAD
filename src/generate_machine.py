@@ -15,7 +15,7 @@ from .dxf_writer import build_dxf_document, write_dxf
 from .generation_progress import emit, geometry_ready
 from .dual_guide_release_audit import write_dimension_definition_point_audit
 from .groove_profile import resolve_arc_center_side, uses_lower_arc_center_rule
-from .guide_design_input import build_single_guide_profile_from_input
+from .guide_design_input import build_single_guide_profile_from_input, preform_slot_base_height
 from .global_rules import BLOCK_THICKNESS_CLEARANCE
 from .geometry import (
     TileSection,
@@ -300,6 +300,9 @@ def _build_profile(
     thickness_clearance_mid: float | None = None,
     preform_spec: str | None = None,
 ) -> tuple[FinishedSpec | BlockSpec, TileSection | BlockGuideSection]:
+    block_clearance = (
+        default_block_thickness_clearance if thickness_clearance_mid is None else thickness_clearance_mid
+    )
     if spec.strip().upper().startswith("R"):
         is_bread_spec = len([part for part in re.split(r"[*xX×]", spec) if part.strip()]) == 4
         tile_spec = (
@@ -311,19 +314,16 @@ def _build_profile(
             if machine is None:
                 raise ValueError("--preform-spec requires a selected machine configuration.")
             block_preform = parse_block_spec(preform_spec)
+            slot_base_height = preform_slot_base_height(machine, block_preform.thickness_mid, block_clearance)
             if tile_spec.finished_shape == "bread":
                 return tile_spec, build_block_guide_section(
                     block_preform,
                     relief=relief,
                     slot_reference="width",
                     slot_clearance=None,
-                    thickness_clearance_mid=(
-                        default_block_thickness_clearance
-                        if thickness_clearance_mid is None
-                        else thickness_clearance_mid
-                    ),
+                    thickness_clearance_mid=block_clearance,
                     outer_width=machine.section_outer_width,
-                    slot_base_height=machine.section_slot_base_height,
+                    slot_base_height=slot_base_height,
                     center_opening=machine.section_center_opening,
                     finished_spec=tile_spec,
                     process_type="block_to_bread_rectangular",
@@ -344,24 +344,9 @@ def _build_profile(
                 tile_spec,
                 block_preform,
                 relief=relief,
-                thickness_clearance_mid=(
-                    default_block_thickness_clearance
-                    if thickness_clearance_mid is None
-                    else thickness_clearance_mid
-                ),
+                thickness_clearance_mid=block_clearance,
                 outer_width=machine.section_outer_width,
-                slot_base_height=(
-                    27.0
-                    - machine.side_layout.block_fixed_top_gap
-                    - block_preform.thickness_mid
-                    - (
-                        default_block_thickness_clearance
-                        if thickness_clearance_mid is None
-                        else thickness_clearance_mid
-                    )
-                    if machine.side_layout.block_side_mode == "fixed_top_gap"
-                    else machine.section_slot_base_height
-                ),
+                slot_base_height=slot_base_height,
                 center_opening=machine.section_center_opening,
                 arc_side=first_wheel_side,
                 arc_center_side=arc_center_side,
@@ -402,11 +387,7 @@ def _build_profile(
         outer_width=block_outer_width,
         slot_base_height=12.0 if machine is None else machine.section_slot_base_height,
         center_opening=2.0 if machine is None else machine.section_center_opening,
-        thickness_clearance_mid=(
-            default_block_thickness_clearance
-            if thickness_clearance_mid is None
-            else thickness_clearance_mid
-        ),
+        thickness_clearance_mid=block_clearance,
     )
 
 

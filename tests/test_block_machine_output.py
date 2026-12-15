@@ -85,21 +85,26 @@ def test_double_head_up_up_block_spec_uses_selected_slot_reference(tmp_path):
     assert not any("DEBUG" in entity.dxf.layer for entity in doc.modelspace())
 
 
-def test_block_slot_width_uses_zero_tolerance_when_not_provided():
-    spec = parse_block_spec("9.1*4*3")
-    profile = build_block_guide_section(spec, slot_reference="length", slot_clearance=0.05)
+@pytest.mark.parametrize("reference,raw", [
+    ("length", "9.1*4*3"),
+    ("length", "9.1*4(+0.01/-0.01)*3"),
+    ("width", "9.1(+0.01/-0.01)*4*3"),
+])
+def test_block_slot_rejects_missing_reference_tolerance(reference, raw):
+    with pytest.raises(ValueError, match="上下公差"):
+        build_block_guide_section(parse_block_spec(raw), slot_reference=reference)
 
-    assert spec.width_tolerance_upper is None
-    assert spec.width_tolerance_lower is None
-    assert profile.guide_spec.preform_tolerance.upper == pytest.approx(0.0)
-    assert profile.guide_spec.preform_tolerance.lower == pytest.approx(0.0)
+
+def test_block_slot_accepts_explicit_zero_tolerance():
+    spec = parse_block_spec("9.1(+0/0)*4*3")
+    profile = build_block_guide_section(spec, slot_reference="length", slot_clearance=0.05)
     assert profile.guide_spec.guide_slot_width == pytest.approx(9.15)
 
 
 def test_block_side_view_rejects_missing_machine_recipe():
     machine = load_machine_config("double_head_up_up")
     profile = build_block_guide_section(
-        parse_block_spec("9.1*4*3"),
+        parse_block_spec("9.1(+0.01/-0.01)*4*3"),
         slot_reference="length",
         slot_clearance=0.05,
     )
@@ -142,7 +147,7 @@ def test_block_slot_width_uses_length_tolerance_for_length_reference():
 
 def test_double_head_up_up_side_r80_closes_for_variable_thickness(tmp_path):
     machine = load_machine_config("double_head_up_up")
-    spec = parse_block_spec("9.1*4*3")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*3")
     profile = build_block_guide_section(
         spec,
         slot_reference="length",

@@ -11,6 +11,7 @@ from .dimension_arrow_audit import (
 )
 from .dimension_writer import DIMENSION_LAYER, DIMENSION_TEXT_FALLBACK_LAYER, TEXT_NOTE_LAYER
 from .geometry import ArcSegment, LineSegment, SectionProfile, TileSection
+from .global_rules import format_dimension
 from .spec_parser import FinishedSpec
 
 
@@ -272,13 +273,13 @@ def write_dimension_report(
     r_form = tile_section.forming_spec.R_form
     dimension_specs = [
         ("slot_width", "horizontal_linear", guide.slot_width_dimension_text, guide.guide_slot_width, "PARAM_SLOT left/right relief centers"),
-        ("guide_thickness", "vertical_linear", f"{guide.guide_thickness:.2f}", guide.guide_thickness, "PARAM_SLOT upper/lower relief centers"),
-        ("center_opening", "horizontal_linear", f"{guide.center_opening:.2f}", guide.center_opening, "PARAM_SLOT top opening vertical boundaries"),
-        ("slot_base_height", "vertical_linear", f"{guide.slot_base_height:.2f}", guide.slot_base_height, "FIXED_TEMPLATE bottom baseline to slot base"),
-        ("outer_width", "horizontal_linear", f"{guide.outer_width:.2f}", guide.outer_width, "FIXED_TEMPLATE outer frame width"),
-        ("outer_height", "vertical_linear", f"{guide.outer_height:.2f}", guide.outer_height, "FIXED_TEMPLATE outer frame height"),
-        ("upper_r_form", "radius", f"R{r_form:.2f}", r_form, "PARAM_SLOT upper R_form arc"),
-        ("lower_r_form", "radius", f"R{r_form:.2f}", r_form, "PARAM_SLOT lower R_form arc"),
+        ("guide_thickness", "vertical_linear", format_dimension(guide.guide_thickness), guide.guide_thickness, "PARAM_SLOT upper/lower relief centers"),
+        ("center_opening", "horizontal_linear", format_dimension(guide.center_opening), guide.center_opening, "PARAM_SLOT top opening vertical boundaries"),
+        ("slot_base_height", "vertical_linear", format_dimension(guide.slot_base_height), guide.slot_base_height, "FIXED_TEMPLATE bottom baseline to slot base"),
+        ("outer_width", "horizontal_linear", format_dimension(guide.outer_width), guide.outer_width, "FIXED_TEMPLATE outer frame width"),
+        ("outer_height", "vertical_linear", format_dimension(guide.outer_height), guide.outer_height, "FIXED_TEMPLATE outer frame height"),
+        ("upper_r_form", "radius", f"R{format_dimension(r_form)}", r_form, "PARAM_SLOT upper R_form arc"),
+        ("lower_r_form", "radius", f"R{format_dimension(r_form)}", r_form, "PARAM_SLOT lower R_form arc"),
     ]
 
     native_texts: list[str] = []
@@ -340,7 +341,7 @@ def write_dimension_report(
         "dimension_checks:",
     ]
     for name, dim_type, text, actual, source in dimension_specs:
-        expected_count = 2 if text == f"R{r_form:.2f}" else 1
+        expected_count = 2 if text == f"R{format_dimension(r_form)}" else 1
         native_count = native_texts.count(text) if native_texts else 0
         release_text_count = release_texts.count(text) if release_texts else 0
         fallback_count = fallback_texts.count(text) if fallback_texts else 0
@@ -485,11 +486,11 @@ def _guide_report_lines(tile_section: TileSection) -> list[str]:
         ),
         (
             "  guide_thickness_dimension: source=PARAM_SLOT upper/lower slot boundary Y distance; "
-            f"actual={guide.guide_thickness:.6f} mm; text={guide.guide_thickness:.2f}"
+            f"actual={guide.guide_thickness:.6f} mm; text={format_dimension(guide.guide_thickness)}"
         ),
         (
             "  radius_dimension: source=PARAM_SLOT upper/lower R_form arc entities; "
-            f"actual={R_form:.6f} mm; text=R{R_form:.2f}"
+            f"actual={R_form:.6f} mm; text=R{format_dimension(R_form)}"
         ),
         (
             "  relief_note: source=ReliefSpec and four PARAM_SLOT relief arcs; "
@@ -498,19 +499,19 @@ def _guide_report_lines(tile_section: TileSection) -> list[str]:
         ),
         (
             "  center_offset_dimension: source=PARAM_SLOT center opening vertical line X distance; "
-            f"actual={guide.center_opening:.6f} mm; text={guide.center_opening:.2f}"
+            f"actual={guide.center_opening:.6f} mm; text={format_dimension(guide.center_opening)}"
         ),
         (
             "  slot_base_dimension: source=FIXED_TEMPLATE bottom baseline to slot base line; "
-            f"actual={guide.slot_base_height:.6f} mm; text={guide.slot_base_height:.2f}"
+            f"actual={guide.slot_base_height:.6f} mm; text={format_dimension(guide.slot_base_height)}"
         ),
         (
             "  outer_width_dimension: source=FIXED_TEMPLATE outer frame width; "
-            f"actual={guide.outer_width:.6f} mm; text={guide.outer_width:.2f}"
+            f"actual={guide.outer_width:.6f} mm; text={format_dimension(guide.outer_width)}"
         ),
         (
             "  outer_height_dimension: source=FIXED_TEMPLATE outer frame height; "
-            f"actual={guide.outer_height:.6f} mm; text={guide.outer_height:.2f}"
+            f"actual={guide.outer_height:.6f} mm; text={format_dimension(guide.outer_height)}"
         ),
     ]
 

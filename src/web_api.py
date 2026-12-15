@@ -89,6 +89,7 @@ from .guide_design_input import (
 from .machine_config import MachineConfig, load_machine_config
 from .output_naming import build_profile_output_stem
 from .preview import write_block_png_preview, write_png_preview
+from .release_entity_audit import release_geometry_digest
 from .spec_parser import parse_company_bread_spec, parse_company_tile_spec
 from . import validation_report as _validation_report
 from .validation_report import (
@@ -413,12 +414,14 @@ def _promote_layout_artifacts_transactionally(
         try:
             if kind in {"dwg", "file"}:
                 _atomic_copy_file(payload, target)
+            elif kind == "retire_dwg":
+                target.unlink()
             else:
                 atomic_write_text(target, payload)
             promoted.append(target)
         except PermissionError as error:
             _rollback_promoted_artifacts(promoted, backups)
-            if kind == "dwg":
+            if kind in {"dwg", "retire_dwg"}:
                 raise HTTPException(
                     status_code=409,
                     detail="正式 DWG 文件正被 AutoCAD 或其他程序占用，请关闭图纸后重试。",
@@ -1582,15 +1585,8 @@ def update_task_dimension_layout(
                     )
                     raise HTTPException(status_code=422, detail=detail)
 
-                _add_autocad_2007_dwg_export(report)
                 staged_release_dxf: Path = staged["staged_release_dxf"]
-                staged_release_dwg: Path | None = None
-                raw_staged_dwg = report.get("paths", {}).get("release_dwg")
-                if raw_staged_dwg:
-                    candidate_dwg = Path(str(raw_staged_dwg))
-                    if candidate_dwg.is_file() and candidate_dwg.stat().st_size > 0:
-                        staged_release_dwg = candidate_dwg
-
+                _check_layout_geometry(record, staged)
                 audit_by_handle = _build_dimension_audit_by_handle(report, stage_root)
                 scene = scene_from_dxf(
                     staged_release_dxf,
@@ -1598,6 +1594,25 @@ def update_task_dimension_layout(
                     source="release_dxf",
                     audit_by_handle=audit_by_handle,
                 )
+                if normalized_offsets:
+                    rendered_keys = {
+                        item.get("dim_key")
+                        for view in scene["views"]
+                        for item in view["primitives"]
+                    }
+                    if any(offset["dim_key"] not in rendered_keys for offset in normalized_offsets):
+                        raise HTTPException(
+                            status_code=422,
+                            detail="部分标注无法匹配当前图纸，请刷新后重试。原正式图纸已保留。",
+                        )
+
+                _add_autocad_2007_dwg_export(report)
+                staged_release_dwg: Path | None = None
+                raw_staged_dwg = report.get("paths", {}).get("release_dwg")
+                if raw_staged_dwg:
+                    candidate_dwg = Path(str(raw_staged_dwg))
+                    if candidate_dwg.is_file() and candidate_dwg.stat().st_size > 0:
+                        staged_release_dwg = candidate_dwg
 
                 final_debug_dxf: Path = staged["final_debug_dxf"]
                 final_release_dxf: Path = staged["final_release_dxf"]
@@ -1624,8 +1639,20 @@ def update_task_dimension_layout(
                 # Promote lock-prone formal DWG FIRST and roll back cleanly if any file is locked,
                 # so task_dir never splits into new DXF + old DWG.
                 operations: list[tuple[str, Path, Any]] = []
+                previous_dwg = resolve_task_artifact_path(
+                    (record.report or {}).get("paths", {}).get("release_dwg"),
+                    task_dir,
+                    allow_basename=False,
+                )
+                dwg_target = final_release_dxf.with_suffix(".dwg")
+                if previous_dwg is not None and previous_dwg != dwg_target:
+                    raise HTTPException(status_code=409, detail="原 DWG 路径已变化，请另建任务生成图纸。")
                 if staged_release_dwg is not None and final_release_dwg is not None:
+                    if final_release_dwg.exists() and previous_dwg is None:
+                        raise HTTPException(status_code=409, detail="同名 DWG 不属于当前任务，已保留原文件。")
                     operations.append(("dwg", final_release_dwg, staged_release_dwg))
+                elif previous_dwg is not None:
+                    operations.append(("retire_dwg", previous_dwg, None))
                 operations.extend(
                     [
                         ("file", final_release_dxf, staged_release_dxf),
@@ -1656,19 +1683,6 @@ def update_task_dimension_layout(
                     stage_root=stage_root,
                     operations=operations,
                 )
-
-                keep_paths = {
-                    path.resolve()
-                    for path in (
-                        final_debug_dxf,
-                        final_release_dxf,
-                        final_preview_png,
-                        final_report_json,
-                        final_audit_json,
-                        *([final_release_dwg] if final_release_dwg is not None else []),
-                    )
-                }
-                _remove_stale_task_artifacts(task_dir / "artifacts", keep_paths)
 
                 repository.finish(task_dir, status="passed")
 
@@ -1945,23 +1959,35 @@ def _rewrite_layout_report_paths(
         report["dimension_definition_point_audit"]["dxf_path"] = str(release_dxf)
 
 
-def _remove_stale_task_artifacts(artifacts_dir: Path, keep_paths: set[Path]) -> None:
-    if not artifacts_dir.is_dir():
-        return
-    for candidate in list(artifacts_dir.rglob("*")):
-        if candidate.is_symlink() or not candidate.is_file():
-            continue
+def _check_layout_geometry(record: StoredWebTask, staged: dict[str, Any]) -> None:
+    """A layout edit cannot migrate an older task to a different machining profile."""
+    import ezdxf
+
+    original = record.report or {}
+    previous = original.get("release_geometry_sha256")
+    candidate = staged["report"].get("release_geometry_sha256")
+    previous_path = resolve_task_artifact_path(
+        original.get("paths", {}).get("release_dxf"),
+        record.task_dir.resolve(),
+        allow_basename=False,
+    )
+    if record.status != "passed" or not original.get("release_allowed"):
+        raise HTTPException(status_code=409, detail="仅已通过校验的正式图纸可调整标注。")
+    if previous_path is not None:
+        if previous_path != staged["final_release_dxf"]:
+            raise HTTPException(status_code=409, detail="原 DXF 路径已变化，请另建任务生成图纸。")
         try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if resolved in keep_paths:
-            continue
-        if candidate.suffix.lower() in {".dxf", ".dwg", ".png", ".json"}:
-            try:
-                candidate.unlink()
-            except OSError:
-                pass
+            measured = release_geometry_digest(ezdxf.readfile(previous_path))
+        except (OSError, ezdxf.DXFError) as error:
+            raise HTTPException(status_code=409, detail="无法复核原 DXF，请保留原图并另建任务。") from error
+        if previous and previous != measured:
+            raise HTTPException(status_code=409, detail="原 DXF 几何已被修改，请另建任务。")
+        previous = measured
+    if not previous or previous != candidate:
+        raise HTTPException(
+            status_code=409,
+            detail="无法确认型腔和机台几何与原图一致。已保留原图，请复用参数另建任务。",
+        )
 
 
 @app.get("/api/tasks/{task_id}/files/{relative_path:path}")
@@ -2027,6 +2053,12 @@ def _resolve_task_file(task_id: str, relative_path: str) -> Path:
             or (record.report is not None and not bool(record.report.get("release_allowed")))
         ):
             raise HTTPException(status_code=404, detail="正式图纸尚未通过校验。")
+        if record.report and "paths" in record.report:
+            key = "release_dwg" if requested.suffix.lower() == ".dwg" else "release_dxf"
+            paths = record.report["paths"]
+            if key in paths or (key == "release_dwg" and "dwg_export" in record.report):
+                if resolve_task_artifact_path(paths.get(key), task_dir, allow_basename=False) != requested:
+                    raise HTTPException(status_code=404, detail="当前任务未提供该正式图纸。")
     return requested
 
 

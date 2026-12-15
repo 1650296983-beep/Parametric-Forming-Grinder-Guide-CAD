@@ -327,6 +327,32 @@ def test_dragging_r27_03_and_r80_preserves_style_dim_key_and_passes_audits() -> 
     assert inspect_release_doc(profile, machine, dragged_doc)["release_allowed"] is True
 
 
+@pytest.mark.parametrize("machine_id,side", SINGLE_MACHINES + DUAL_MACHINES)
+def test_first_fine_drag_uses_radial_line_not_offset_text_center(machine_id, side) -> None:
+    machine = load_machine_config(machine_id)
+    profile = _build_profile(machine, side, "tile_block", 6.6, 2.35)
+    doc = _generate_release_doc(machine, profile)
+    keys = compute_dimension_keys(doc)
+    radial = {
+        keys[d.dxf.handle]: d
+        for d in doc.modelspace().query("DIMENSION")
+        if get_dimension_role(d) in {SECTION_R_FORM, WHEEL_RADIUS}
+    }
+    assert {get_dimension_role(d) for d in radial.values()} == {SECTION_R_FORM, WHEEL_RADIUS}
+    before = {k: (d.dxf.text_midpoint, d.dxf.defpoint4) for k, d in radial.items()}
+    offsets = [{"dim_key": k, "dx": 0.1, "dy": 0.0} for k in radial]
+    assert len(apply_custom_dimension_offsets(doc, offsets)) == len(radial)
+    for key, dim in radial.items():
+        text, tip = before[key]
+        # The text gap rotates with the radius, so the resulting translation
+        # need not be exactly horizontal. The old double gap moved the tip 6 mm.
+        assert (dim.dxf.text_midpoint - text).x == pytest.approx(0.1, abs=0.025)
+        assert abs((dim.dxf.text_midpoint - text).y) < 0.025
+        assert (dim.dxf.defpoint4 - tip).magnitude < 0.2
+    assert compute_dimension_keys(doc) == keys
+    assert build_dimension_definition_point_audit_from_doc(doc, profile, machine)["release_allowed"]
+
+
 def test_p1_16_second_drag_has_zero_jump_on_dogleg_and_aligned_radial(tmp_path: Path) -> None:
     # 1. Dogleg (bed_618 4-Ø1.00 + 2-R0.50): persist base_text_position through DXF save/load.
     bed = load_machine_config("bed_618")
@@ -419,6 +445,9 @@ def test_p1_16_second_drag_has_zero_jump_on_dogleg_and_aligned_radial(tmp_path: 
     assert uu_drag1_dims[r80_key]["base_text_position"] == pytest.approx(
         r80_prim["base_text_position"], abs=1e-3
     )
+    for key in (r27_key, r80_key):
+        assert uu_drag1_dims[key]["radial_layout"] == uu_base_dims[key]["radial_layout"]
+    uu_drag1 = ezdxf.readfile(uu_dxf)
 
     drag2_offsets = [
         {"dim_key": r27_key, "dx": -20.0, "dy": 2.0},

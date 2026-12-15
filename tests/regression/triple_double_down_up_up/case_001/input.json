@@ -1,7 +1,7 @@
 {
   "machine_id": "triple_double_down_up_up",
   "finished_product_spec": "R30*9.1*4*3",
-  "pre_grinding_spec": "9.1*4*3",
+  "pre_grinding_spec": "9.1(+0.01/-0.01)*4*3",
   "finished_product_shape": "bread",
   "pre_grinding_shape": "block",
   "guide_profile_source": "pre_grinding_spec",

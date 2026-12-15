@@ -21,7 +21,7 @@ from matplotlib.patches import Arc
 
 from .block_geometry import BlockGuideSection
 from .geometry import Point, SectionProfile, TileSection, sample_profile
-from .global_rules import CENTER_TRANSITION_RADIUS
+from .global_rules import CENTER_TRANSITION_RADIUS, format_dimension
 from .machine_config import MachineConfig
 from .side_view_config import SideViewLayoutConfig
 
@@ -659,13 +659,13 @@ def _draw_dimension_annotations(
     ax.text(
         thickness_x + 0.45,
         (thickness_reference_y + top_y) / 2.0,
-        f"{guide.guide_thickness:.2f}",
+        format_dimension(guide.guide_thickness),
         va="center",
         **text_style,
     )
 
     if isinstance(section, TileSection):
-        r_label = f"R{section.forming_spec.R_form:.2f}"
+        r_label = f"R{format_dimension(section.forming_spec.R_form)}"
         for item in r_targets:
             tx, ty = item["target"]
             lx, ly = item["label_end"]
@@ -701,25 +701,25 @@ def _draw_dimension_annotations(
     _plot_dimension_line(ax, (x_center - opening_half, guide.outer_height), (x_center - opening_half, opening_dim_y), color)
     _plot_dimension_line(ax, (x_center + opening_half, guide.outer_height), (x_center + opening_half, opening_dim_y), color)
     _plot_dimension_line(ax, (x_center - opening_half, opening_dim_y), (x_center + opening_half, opening_dim_y), color)
-    ax.text(x_center, opening_dim_y + 0.45, f"{guide.center_opening:.2f}", ha="center", va="bottom", **text_style)
+    ax.text(x_center, opening_dim_y + 0.45, format_dimension(guide.center_opening), ha="center", va="bottom", **text_style)
 
     outer_width_y = guide.outer_height + 7.2
     _plot_dimension_line(ax, (-half_outer, guide.outer_height), (-half_outer, outer_width_y), color)
     _plot_dimension_line(ax, (half_outer, guide.outer_height), (half_outer, outer_width_y), color)
     _plot_dimension_line(ax, (-half_outer, outer_width_y), (half_outer, outer_width_y), color)
-    ax.text(x_center, outer_width_y + 0.45, f"{guide.outer_width:.2f}", ha="center", va="bottom", **text_style)
+    ax.text(x_center, outer_width_y + 0.45, format_dimension(guide.outer_width), ha="center", va="bottom", **text_style)
 
     outer_height_x = -half_outer - 5.2
     _plot_dimension_line(ax, (-half_outer, 0.0), (outer_height_x, 0.0), color)
     _plot_dimension_line(ax, (-half_outer, guide.outer_height), (outer_height_x, guide.outer_height), color)
     _plot_dimension_line(ax, (outer_height_x, 0.0), (outer_height_x, guide.outer_height), color)
-    ax.text(outer_height_x - 0.45, guide.outer_height / 2.0, f"{guide.outer_height:.2f}", ha="right", va="center", **text_style)
+    ax.text(outer_height_x - 0.45, guide.outer_height / 2.0, format_dimension(guide.outer_height), ha="right", va="center", **text_style)
 
     slot_base_x = half_outer + 7.4
     _plot_dimension_line(ax, (half_outer, 0.0), (slot_base_x, 0.0), color)
     _plot_dimension_line(ax, (right_x, base_y), (slot_base_x, base_y), color)
     _plot_dimension_line(ax, (slot_base_x, 0.0), (slot_base_x, base_y), color)
-    ax.text(slot_base_x + 0.45, base_y / 2.0, f"{base_y:.2f}", va="center", gid="slot_base_text", **text_style)
+    ax.text(slot_base_x + 0.45, base_y / 2.0, format_dimension(base_y), va="center", gid="slot_base_text", **text_style)
 
 
 def _plot_dimension_line(ax: Axes, start: tuple[float, float], end: tuple[float, float], color: str) -> None:

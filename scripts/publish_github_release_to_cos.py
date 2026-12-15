@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -187,11 +188,15 @@ def _read_checksums(path: Path) -> dict[str, str]:
     return checksums
 
 
-def _verify_downloaded_assets(download_dir: Path) -> dict[str, str]:
+def _verify_downloaded_assets(download_dir: Path, *, installer_name: str) -> None:
     checksum_file = download_dir / "SHA256SUMS.txt"
     if not checksum_file.is_file():
         raise RuntimeError("GitHub Release is missing SHA256SUMS.txt.")
     checksums = _read_checksums(checksum_file)
+    required = {installer_name, f"{installer_name}.sig", "latest.json"}
+    missing = required.difference(checksums)
+    if missing:
+        raise RuntimeError(f"SHA256SUMS.txt is missing entries: {', '.join(sorted(missing))}")
     for filename, expected in checksums.items():
         asset = download_dir / filename
         if not asset.is_file():
@@ -201,7 +206,6 @@ def _verify_downloaded_assets(download_dir: Path) -> dict[str, str]:
             raise RuntimeError(
                 f"Checksum mismatch for {filename}: expected {expected}, got {actual}"
             )
-    return checksums
 
 
 def _validate_github_manifest(
@@ -231,7 +235,11 @@ def _download_release_assets(
     work_dir: Path,
     attempts: int = 3,
     timeout_seconds: int = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
+    checksums_only: bool = False,
 ) -> Path:
+    patterns = ["SHA256SUMS.txt"]
+    if not checksums_only:
+        patterns.extend(["Forming-Grinder-CAD_*_x64-setup.exe*", "latest.json"])
     errors: list[str] = []
     for attempt in range(1, attempts + 1):
         download_dir = work_dir / f"github-release-attempt-{attempt}"
@@ -247,12 +255,7 @@ def _download_release_assets(
                     repository,
                     "--dir",
                     str(download_dir),
-                    "--pattern",
-                    "Forming-Grinder-CAD_*_x64-setup.exe*",
-                    "--pattern",
-                    "latest.json",
-                    "--pattern",
-                    "SHA256SUMS.txt",
+                    *(arg for pattern in patterns for arg in ("--pattern", pattern)),
                 ],
                 timeout_seconds=timeout_seconds,
             )
@@ -290,7 +293,6 @@ def prepare_release_assets(
             work_dir=work_dir,
             timeout_seconds=download_timeout_seconds,
         )
-    _verify_downloaded_assets(download_dir)
     installers = [
         path
         for path in download_dir.iterdir()
@@ -304,6 +306,30 @@ def prepare_release_assets(
     installer_match = INSTALLER_PATTERN.fullmatch(installer.name)
     if installer_match is None or installer_match.group(1) != version:
         raise RuntimeError(f"Installer version does not match {tag}: {installer.name}")
+    if assets_dir is not None:
+        # Anchor cached assets to this release's published hashes. Keep the
+        # verified snapshot separate from the user's mutable download folder.
+        cached_dir = download_dir
+        cached_sums = cached_dir / "SHA256SUMS.txt"
+        if not cached_sums.is_file():
+            raise RuntimeError("Cached release is missing SHA256SUMS.txt.")
+        download_dir = _download_release_assets(
+            repository=repository,
+            tag=tag,
+            work_dir=work_dir,
+            timeout_seconds=download_timeout_seconds,
+            checksums_only=True,
+        )
+        official_sums = download_dir / "SHA256SUMS.txt"
+        if not official_sums.is_file() or _read_checksums(cached_sums) != _read_checksums(official_sums):
+            raise RuntimeError(f"Cached SHA256SUMS.txt does not match GitHub Release {tag}.")
+        for name in (installer.name, f"{installer.name}.sig", "latest.json"):
+            source = cached_dir / name
+            if not source.is_file():
+                raise RuntimeError(f"Cached release is missing {name}.")
+            shutil.copyfile(source, download_dir / name)
+        installer = download_dir / installer.name
+    _verify_downloaded_assets(download_dir, installer_name=installer.name)
     signature_path = Path(f"{installer}.sig")
     if not signature_path.is_file():
         raise RuntimeError(f"Updater signature is missing: {signature_path.name}")
@@ -430,7 +456,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--assets-dir",
         type=Path,
-        help="Reuse already-downloaded GitHub Release assets in this directory after verifying checksums.",
+        help="Check cached assets against a fresh SHA256SUMS.txt from the selected GitHub Release.",
     )
     default_timeout = int(
         os.environ.get(CHECK_TIMEOUT_ENV, str(DEFAULT_DOWNLOAD_TIMEOUT_SECONDS))

@@ -375,7 +375,9 @@ def is_debug_dxf_path(path: Path) -> bool:
     )
 
 
-def resolve_task_artifact_path(raw_path: Any, resolved_task_dir: Path) -> Path | None:
+def resolve_task_artifact_path(
+    raw_path: Any, resolved_task_dir: Path, *, allow_basename: bool = True
+) -> Path | None:
     """Resolve an artifact path within task_dir without following symlinks."""
     if not raw_path:
         return None
@@ -408,7 +410,7 @@ def resolve_task_artifact_path(raw_path: Any, resolved_task_dir: Path) -> Path |
                     pass
 
     basename = Path(normalized).name
-    if basename:
+    if basename and allow_basename:
         matches: list[Path] = []
         for item in resolved_task_dir.rglob("*"):
             if item.is_symlink() or item.name != basename:
@@ -640,37 +642,25 @@ def _plan_task_compaction(
     report_release_dxf = resolve_task_artifact_path(
         _report_path_value(report, "release_dxf"),
         resolved_task_dir,
+        allow_basename=False,
     )
     report_debug_dxf = resolve_task_artifact_path(
         _report_path_value(report, "debug_dxf"),
         resolved_task_dir,
+        allow_basename=False,
     )
 
-    debug_dxfs: list[Path] = []
-    release_dxfs: list[Path] = []
-    seen: set[Path] = set()
-    for candidate in sorted(task_dir.rglob("*")):
-        if candidate.is_symlink() or not candidate.is_file():
-            continue
-        if candidate.suffix.lower() != ".dxf":
-            continue
-        try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if not resolved.is_relative_to(resolved_task_dir) or resolved in seen:
-            continue
-        seen.add(resolved)
-        if is_candidate_dxf_path(resolved):
-            continue
-        if is_debug_dxf_path(resolved) or (
-            report_debug_dxf is not None
-            and resolved == report_debug_dxf
-            and resolved != report_release_dxf
-        ):
-            debug_dxfs.append(resolved)
-        else:
-            release_dxfs.append(resolved)
+    # Only the two exact outputs named by the report belong to the engine.
+    # A second DXF saved by the operator must survive automatic compaction.
+    def eligible_dxf(path: Path | None) -> bool:
+        return path is not None and path.suffix.lower() == ".dxf" and not is_candidate_dxf_path(path)
+
+    debug_dxfs = (
+        [report_debug_dxf]
+        if eligible_dxf(report_debug_dxf) and report_debug_dxf != report_release_dxf
+        else []
+    )
+    release_dxfs = [report_release_dxf] if eligible_dxf(report_release_dxf) else []
 
     dwg_export = _extract_dwg_export(report, progress)
     targets: list[Path] = []

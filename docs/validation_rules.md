@@ -28,8 +28,14 @@ PyInstaller 未处理异常弹窗。不得因尺寸定义点审计通过而忽�
 2. 闭合轮廓必须严格闭合。
 3. forming profile 内外 R 必须相等，且均为 `R_form`。
 4. 弦宽实测必须等于对应参数。
-5. 导轨厚度实测必须等于 `preform_thickness_mid + thickness_clearance_mid`，其中厚度间隙中间值按成型磨前产品类型取 `0.12/0.18/0.25 mm`，特殊高要求可显式覆盖。
+5. `guide_thickness_raw = preform_thickness_mid + thickness_clearance_mid`。默认间隙按磨前形状取 `0.12/0.18/0.25 mm`，显式勾选“磨单边/高要求”时取 `0.09 mm`。将原始厚度按十进制 `ROUND_HALF_UP` 取到 `0.01 mm` 得到 `guide_thickness`。截面、侧视、定义点与正式标注均使用此结果。
 6. 五段同 R 成型磨前规格若带第五项厚度公差，`preform_thickness_mid` 必须使用厚度上下公差平均值计算。
+
+### 取整与报告
+
+- 磨前方块的固定顶隙机台，CLI 与 JSON 入口均先算最终导轨厚度，再从外框高度扣减固定顶隙和该厚度。例如 `2.175 + 0.12 = 2.295 → 2.30 mm`，槽底为 `27.00 - 3.00 - 2.30 = 21.70 mm`。砂轮目标吃入量继续使用磨前厚度中值。
+- `report.json` 的单导轨 `process_parameters.guide_thickness` 与双导轨 `shared_parameters` 均保留 `guide_thickness_raw`、加工精度和取整规则。双导轨的槽宽和厚度算式保留原始中值，发生取整时同时列出原始和最终结果。
+- 正式尺寸、文件名型腔参数和前端数值按同一规则取两位小数。后端统一调用 `format_dimension`，前端调用 `formatFixedHalfUp`。仅对距离半分位不超过 `1e-12 mm` 的坐标浮点误差做修正，禁止先取六位小数再取两位。`12.46499996228` 应标为 `12.46`，`R80.005` 应标为 `R80.01`。入丝口仍按规定向下取整。
 
 ## 槽宽校验
 

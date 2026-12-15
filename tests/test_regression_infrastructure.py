@@ -92,7 +92,7 @@ def test_regression_block_preview_receives_machine_config(tmp_path, monkeypatch)
     regression = _load_regression_script()
     machine = load_machine_config("bed_618")
     profile = build_block_guide_section(
-        parse_block_spec("9.1*4*3"),
+        parse_block_spec("9.1(+0.01/-0.01)*4*3"),
         relief=parse_relief_spec("4-1"),
         slot_reference="length",
         slot_clearance=0.05,

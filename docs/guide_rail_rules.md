@@ -153,7 +153,8 @@ R_form = max(R_outer_finished, R_inner_finished)
 
 ```text
 preform_thickness_mid = preform_thickness + (upper_tol + lower_tol) / 2
-guide_thickness = preform_thickness_mid + thickness_clearance_mid
+guide_thickness_raw = preform_thickness_mid + thickness_clearance_mid
+guide_thickness = round_half_up(guide_thickness_raw, 2)
 ```
 
 只有在未单独提供成型磨前厚度、且对应工艺规则明确允许时，才可使用成品厚度派生默认值；这属于工艺缺省计算，不应表述为“用户覆盖导轨厚度”。

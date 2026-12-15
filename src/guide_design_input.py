@@ -23,11 +23,14 @@ from .global_rules import (
     BLOCK_THICKNESS_CLEARANCE,
     default_thickness_clearance,
     process_options_from_mapping,
+    round_dimension,
 )
 from .machine_config import MachineConfig
 from .spec_parser import (
     BlockSpec,
     FinishedSpec,
+    GuideSpec,
+    calculate_raw_guide_thickness,
     parse_block_spec,
     parse_company_bread_spec,
     parse_company_tile_spec,
@@ -231,10 +234,8 @@ def build_single_guide_profile_from_input(
                 slot_clearance=process_options.slot_clearance_override,
                 outer_width=machine.section_outer_width,
                 thickness_clearance_mid=thickness_clearance,
-                slot_base_height=_block_to_tile_slot_base_height(
-                    pre_grinding_spec,
-                    machine,
-                    thickness_clearance,
+                slot_base_height=preform_slot_base_height(
+                    machine, pre_grinding_spec.thickness_mid, thickness_clearance
                 ),
                 center_opening=machine.section_center_opening,
                 finished_spec=finished_spec,
@@ -254,10 +255,8 @@ def build_single_guide_profile_from_input(
                 thickness_clearance_mid=thickness_clearance,
                 tolerance_slot_clearance=process_options.slot_clearance_override,
                 outer_width=machine.section_outer_width,
-                slot_base_height=_block_to_tile_slot_base_height(
-                    pre_grinding_spec,
-                    machine,
-                    thickness_clearance,
+                slot_base_height=preform_slot_base_height(
+                    machine, pre_grinding_spec.thickness_mid, thickness_clearance
                 ),
                 center_opening=machine.section_center_opening,
                 arc_side=groove.arc_side,
@@ -613,9 +612,9 @@ def _machine_first_wheel_side(machine: MachineConfig) -> str:
         ) from exc
 
 
-def _block_to_tile_slot_base_height(
-    preform: BlockSpec,
+def preform_slot_base_height(
     machine: MachineConfig,
+    thickness_mid: float,
     thickness_clearance_mid: float,
 ) -> float:
     top_gap = machine.side_layout.block_fixed_top_gap
@@ -623,5 +622,5 @@ def _block_to_tile_slot_base_height(
         return machine.section_slot_base_height
     if top_gap is None:
         raise ValueError("fixed_top_gap block side-view mode requires block_fixed_top_gap.")
-    guide_thickness = preform.thickness_mid + thickness_clearance_mid
-    return 27.0 - top_gap - guide_thickness
+    guide_thickness = round_dimension(calculate_raw_guide_thickness(thickness_mid, thickness_clearance_mid))
+    return GuideSpec.outer_height - top_gap - guide_thickness

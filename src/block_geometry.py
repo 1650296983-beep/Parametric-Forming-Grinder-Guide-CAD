@@ -349,26 +349,21 @@ def build_block_guide_section(
 ) -> BlockGuideSection:
     if slot_reference not in {"length", "width"}:
         raise ValueError("slot_reference must be 'length' or 'width'.")
-    if (
-        process_type == "block_to_bread_rectangular"
-        and slot_reference == "width"
-        and not spec.has_width_tolerance
-    ):
-        raise ValueError(
-            "方块成型磨前宽度必须包含上下公差，例如 22(-0.02/-0.04)。"
-        )
-    slot_reference_value = getattr(spec, slot_reference)
-    preform_tolerance = ProductPreFormTolerance(upper=0.0, lower=0.0)
-    if slot_reference == "length" and spec.has_length_tolerance:
+    if slot_reference == "length":
+        if not spec.has_length_tolerance:
+            raise ValueError("按长度开槽时，磨前长度必须包含上下公差，例如 9.1(+0.01/-0.01)。")
         preform_tolerance = ProductPreFormTolerance(
             upper=spec.length_tolerance_upper,
             lower=spec.length_tolerance_lower,
         )
-    elif slot_reference == "width" and spec.has_width_tolerance:
+    else:
+        if not spec.has_width_tolerance:
+            raise ValueError("方块成型磨前宽度必须包含上下公差，例如 22(-0.02/-0.04)。")
         preform_tolerance = ProductPreFormTolerance(
             upper=spec.width_tolerance_upper,
             lower=spec.width_tolerance_lower,
         )
+    slot_reference_value = getattr(spec, slot_reference)
     guide_spec = GuideSpec(
         # QG thickness clearance is based on the actual preform thickness
         # midpoint, so asymmetric incoming tolerances must affect the groove.

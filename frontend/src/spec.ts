@@ -512,12 +512,35 @@ export function validateShapeCombination(
   return null;
 }
 
+const fixedFormatters = new Map<number, Intl.NumberFormat>();
+
+export function formatFixedHalfUp(value: number, digits = 2): string {
+  if (!Number.isFinite(value)) return "—";
+  let formatter = fixedFormatters.get(digits);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat("en-US", {
+      useGrouping: false,
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+    });
+    fixedFormatters.set(digits, formatter);
+  }
+  // Match global_rules.py for coordinate subtraction noise at exact half-steps.
+  const magnitude = Math.abs(value);
+  const scale = 10 ** digits;
+  const midpoint = (Math.floor(magnitude * scale) + 0.5) / scale;
+  const rounded = formatter.format(
+    Math.abs(magnitude - midpoint) <= 1e-12 ? midpoint : magnitude,
+  );
+  return value < 0 && Number(rounded) !== 0 ? `-${rounded}` : rounded;
+}
+
 export function formatToleranceValue(
   upper: number | null | undefined,
   lower: number | null | undefined,
 ): string {
   if (upper == null && lower == null) return "—";
   const format = (value: number | null | undefined) =>
-    value == null ? "—" : `${value > 0 ? "+" : ""}${value.toFixed(2)}`;
+    value == null ? "—" : `${value > 0 ? "+" : ""}${formatFixedHalfUp(value, 2)}`;
   return `${format(upper)} / ${format(lower)}`;
 }

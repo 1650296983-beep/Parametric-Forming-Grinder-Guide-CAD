@@ -65,7 +65,7 @@ from .block_geometry import (
 from .geometry import Point
 from .geometry import ArcSegment, LineSegment, SectionProfile, TileSection
 from .machine_config import MachineConfig, load_machine_config
-from .global_rules import CENTER_TRANSITION_RADIUS
+from .global_rules import CENTER_TRANSITION_RADIUS, format_dimension
 from .side_view_config import DEFAULT_SIDE_VIEW_TEMPLATE
 from .side_view_writer import (
     SIDE_CAVITY_LAYER,
@@ -1159,7 +1159,7 @@ def _add_second_down_up_flat_arc_r_dimension(
 ) -> None:
     """Emit the second R_form dimension for same_r_tile on single-carrier templates."""
     center = geometry.lower_radius_center
-    label = f"R{radius:.2f}"
+    label = f"R{format_dimension(radius)}"
     dim = modelspace.add_radius_dim(
         center=(center[0], center[1]),
         radius=radius,
@@ -1238,7 +1238,7 @@ def _update_down_up_flat_arc_r_dimension(
 ) -> None:
     del leader_y_override
     new_center = geometry.upper_radius_center if upper_arc else geometry.lower_radius_center
-    label = f"R{radius:.2f}"
+    label = f"R{format_dimension(radius)}"
     resolved_side = prefer_side if prefer_side is not None else ("left" if upper_arc else "right")
     angle_deg, arc_span = select_r_form_aligned_radial_placement(
         doc,
@@ -1554,7 +1554,7 @@ def _add_block_slot_dimensions(
         (geometry.right_x, geometry.top_y),
         (geometry.right_x + 12.0, geometry.base_y),
         (geometry.right_x + 12.0, geometry.top_y),
-        f"{guide.guide_thickness:.2f}",
+        format_dimension(guide.guide_thickness),
         (geometry.right_x + 13.6, (geometry.base_y + geometry.top_y) / 2.0 - 0.35),
         angle=90.0,
         text_rotation=90.0,
@@ -1960,7 +1960,7 @@ def _update_block_relief_radius_dimension(doc, dimension, geometry: SlotDimensio
         doc,
         dimension,
         target_text_xy=target_text_xy,
-        text_override=f"2-R{radius:.2f}",
+        text_override=f"2-R{format_dimension(radius)}",
     )
 
 
@@ -1994,7 +1994,7 @@ def _update_block_relief_size_dimension(
         doc,
         dimension,
         target_text_xy=target_text_xy,
-        text_override=f"4-\u2205{geometry.relief_radius * 2.0:.2f}",
+        text_override=f"4-\u2205{format_dimension(geometry.relief_radius * 2.0)}",
     )
 
 
@@ -2031,7 +2031,7 @@ def _update_flat_arc_relief_diameter_dimension(
         doc,
         dimension,
         target_text_xy=text_insert,
-        text_override=f"4-\u2205{radius * 2.0:.2f}",
+        text_override=f"4-\u2205{format_dimension(radius * 2.0)}",
     )
 
 
@@ -2073,7 +2073,7 @@ def _set_dimension_actual_measurement(dimension, value: float) -> None:
 
 
 def _format_compact_decimal(value: float) -> str:
-    return f"{value:.2f}"
+    return format_dimension(value)
 
 
 def _extract_template_anchor(modelspace, tile_section: TileSection) -> TemplateAnchor:
@@ -2687,14 +2687,14 @@ def _assert_native_dimensions_present(modelspace, tile_section: TileSection) -> 
         if entity.dxf.layer == DIMENSION_LAYER and entity.dxftype() == "DIMENSION"
     ]
     guide = tile_section.guide_spec
-    r_text = f"R{tile_section.forming_spec.R_form:.2f}"
+    r_text = f"R{format_dimension(tile_section.forming_spec.R_form)}"
     expected = [
         guide.slot_width_dimension_text,
-        f"{guide.guide_thickness:.2f}",
-        f"{guide.center_opening:.2f}",
-        f"{guide.outer_width:.2f}",
-        f"{guide.outer_height:.2f}",
-        f"{guide.slot_base_height:.2f}",
+        format_dimension(guide.guide_thickness),
+        format_dimension(guide.center_opening),
+        format_dimension(guide.outer_width),
+        format_dimension(guide.outer_height),
+        format_dimension(guide.slot_base_height),
     ]
     expected_r_dimension_count = _expected_r_form_dimension_count(tile_section)
     if expected_r_dimension_count:

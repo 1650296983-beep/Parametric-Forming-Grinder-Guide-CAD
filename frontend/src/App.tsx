@@ -46,7 +46,7 @@ import { useInterruptibleDrawer, usePointerSpringPress } from "./motion";
 import { useToast } from "./Toast";
 import { CopyIconButton, CrossfadeIcon } from "./UiControls";
 import { GateAuditStrip, Workbench } from "./Workbench";
-import { exampleSpec } from "./spec";
+import { exampleSpec, formatFixedHalfUp } from "./spec";
 import { useDesignJob } from "./useDesignJob";
 import {
   readStoredString,
@@ -71,7 +71,7 @@ declare const __APP_VERSION__: string | undefined;
 const FALLBACK_APP_VERSION =
   typeof __APP_VERSION__ === "string" && __APP_VERSION__
     ? __APP_VERSION__
-    : "1.3.4";
+    : "1.3.5";
 
 type Page = "workspace" | "history" | "templates" | "rules" | "settings";
 type ThemeMode = "system" | "light" | "dark";
@@ -1460,7 +1460,7 @@ function formatSlotThickness(task: TaskSummary): string {
   const w = task.derived?.slot_width;
   const t = task.derived?.guide_thickness;
   if (w == null && t == null) return "—";
-  return `${w != null ? w.toFixed(2) : "—"} × ${t != null ? t.toFixed(2) : "—"}`;
+  return `${w != null ? formatFixedHalfUp(w, 2) : "—"} × ${t != null ? formatFixedHalfUp(t, 2) : "—"}`;
 }
 
 function TaskRows({
@@ -1945,13 +1945,13 @@ function shapeLabel(shape: string) {
 
 function formatMillimeter(value: number | null | undefined) {
   return typeof value === "number" && Number.isFinite(value)
-    ? `${value.toFixed(2)} mm`
+    ? `${formatFixedHalfUp(value, 2)} mm`
     : "—";
 }
 
 function formatWheelRadius(value: number | null | undefined) {
   return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? `R${value.toFixed(2)}`
+    ? `R${formatFixedHalfUp(value, 2)}`
     : "—";
 }
 

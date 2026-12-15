@@ -26,6 +26,7 @@ from .dimension_roles import (
     SECTION_TOP_GAP,
     set_dimension_role,
 )
+from .global_rules import format_dimension
 
 
 class DimensionSpecError(ValueError):
@@ -296,7 +297,7 @@ def emit_section_dimensions(
 
 
 def _format(value: float) -> str:
-    return f"{value:.2f}"
+    return format_dimension(value)
 
 
 def block_section_specs(
@@ -339,7 +340,7 @@ def block_section_specs(
                 SECTION_RELIEF_DIAMETER,
                 "diameter",
                 geometry.relief_radius * 2.0,
-                f"4-∅{geometry.relief_radius * 2.0:.2f}",
+                f"4-∅{format_dimension(geometry.relief_radius * 2.0)}",
             )
         )
     if index.entities(SECTION_RELIEF_RADIUS):
@@ -348,7 +349,7 @@ def block_section_specs(
                 SECTION_RELIEF_RADIUS,
                 "radius",
                 geometry.center_transition_radius,
-                f"2-R{geometry.center_transition_radius:.2f}",
+                f"2-R{format_dimension(geometry.center_transition_radius)}",
             )
         )
     if index.entities(SECTION_SLOT_BASE_HEIGHT):
@@ -415,7 +416,7 @@ def flat_arc_section_specs(
                 SECTION_RELIEF_DIAMETER,
                 "diameter",
                 geometry.relief_radius * 2.0,
-                f"4-∅{geometry.relief_radius * 2.0:.2f}",
+                f"4-∅{format_dimension(geometry.relief_radius * 2.0)}",
             )
         )
     if index.entities(SECTION_RELIEF_RADIUS):
@@ -424,7 +425,7 @@ def flat_arc_section_specs(
                 SECTION_RELIEF_RADIUS,
                 "radius",
                 geometry.center_transition_radius,
-                f"2-R{geometry.center_transition_radius:.2f}",
+                f"2-R{format_dimension(geometry.center_transition_radius)}",
             )
         )
     if include_slot_base and index.entities(SECTION_SLOT_BASE_HEIGHT):
@@ -452,7 +453,7 @@ def flat_arc_section_specs(
                 SECTION_R_FORM,
                 "radius",
                 r_form,
-                f"R{r_form:.2f}",
+                f"R{format_dimension(r_form)}",
                 slot=slot,
                 variant=(
                     "upper"

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from .block_geometry import BlockGuideSection
 from .cavity_projection import derive_cavity_projection_profile, horizontal_arc_gap
 from .geometry import TileSection
-from .global_rules import DEFAULT_WHEEL_RADIUS
+from .global_rules import DEFAULT_WHEEL_RADIUS, format_dimension
 from .machine_config import MachineConfig
 from .side_view import SideViewGeometry, build_side_view_geometry
 from .side_view_config import DEFAULT_SIDE_VIEW_TEMPLATE, SideViewTemplateConfig
@@ -40,7 +40,7 @@ class SideClearanceConsistency:
             abs(self.measured_geometry - self.expected) <= 0.001
             and abs(self.measured_dimension_points - self.expected) <= 0.001
             and abs(self.measured_dimension_group_42 - self.expected) <= 0.001
-            and self.text_label == f"{self.expected:.2f}"
+            and self.text_label == format_dimension(self.expected)
         )
 
 
@@ -219,8 +219,8 @@ def write_side_view_report(
                 wheel_radius=geometry.template.wheel_radius,
             )
             dimension_texts_present = (
-                f"{geometry.derived.side_projected_slot_height:.2f}" in labels
-                and f"{geometry.derived.side_clearance_height:.2f}" in labels
+                format_dimension(geometry.derived.side_projected_slot_height) in labels
+                and format_dimension(geometry.derived.side_clearance_height) in labels
             )
             template_counts = _fixed_entity_counts(template_doc, geometry.layout)
             target_counts = _target_side_fixed_entity_counts(doc)
@@ -386,7 +386,7 @@ def _fixed_lengths_ok(geometry: SideViewGeometry) -> bool:
 
 def measure_side_clearance_consistency(doc, geometry: SideViewGeometry) -> SideClearanceConsistency:
     expected = geometry.derived.side_clearance_height
-    label = f"{expected:.2f}"
+    label = format_dimension(expected)
     return SideClearanceConsistency(
         expected=expected,
         measured_geometry=_measure_side_clearance_from_geometry(doc, geometry),
@@ -398,7 +398,7 @@ def measure_side_clearance_consistency(doc, geometry: SideViewGeometry) -> SideC
 
 def measure_side_projected_slot_consistency(doc, geometry: SideViewGeometry) -> SideClearanceConsistency:
     expected = geometry.derived.side_projected_slot_height
-    label = f"{expected:.2f}"
+    label = format_dimension(expected)
     return SideClearanceConsistency(
         expected=expected,
         measured_geometry=_measure_side_projected_slot_from_geometry(doc, geometry),
@@ -575,11 +575,11 @@ def _side_dimension_labels(
             except Exception:
                 continue
             labels.add(f"{measurement:.0f}")
-            labels.add(f"{measurement:.1f}")
-            labels.add(f"{measurement:.2f}")
+            labels.add(format_dimension(measurement, digits=1))
+            labels.add(format_dimension(measurement))
             if abs(measurement - wheel_radius) < 1e-6:
                 labels.add(f"R{wheel_radius:g}")
-                labels.add(f"R{wheel_radius:.2f}")
+                labels.add(f"R{format_dimension(wheel_radius)}")
         elif entity.dxftype() == "TEXT":
             labels.add(entity.dxf.text)
         elif entity.dxftype() == "MTEXT":

@@ -19,6 +19,14 @@ def test_machine_output_stem_uses_calculated_slot_dimensions() -> None:
     assert stem == "8.85×20×2（8.89×2.07）双头机（上下）"
 
 
+def test_machine_output_stem_rounds_forming_radius_like_dxf() -> None:
+    stem = build_machine_output_stem(
+        "R14.545*R12.445*5.65*12.0*2.1", 5.68, 2.30, "三头机单导轨（上上）",
+        forming_arc_count=1, forming_radius=14.545,
+    )
+    assert "（R14.55×5.68×2.30）" in stem
+
+
 @pytest.mark.parametrize(
     ("arc_count", "expected"),
     (

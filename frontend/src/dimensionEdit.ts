@@ -8,6 +8,7 @@ import type {
   DrawingView,
   RadialArcSpan,
   RadialDimensionStyle,
+  RadialLayout,
 } from "./types";
 
 export const DIM_OFFSET_MIN_MM = -60;
@@ -58,6 +59,7 @@ export interface ViewDimensionItem {
   radial_target: DrawingPoint2D | null;
   radial_opposite: DrawingPoint2D | null;
   radial_style: RadialDimensionStyle | null;
+  radial_layout?: RadialLayout;
   arc_span: RadialArcSpan | null;
   base_text_position: DrawingPoint2D | null;
   radius: number | null;
@@ -1239,6 +1241,7 @@ export function extractViewDimensions(
       radial_target: DrawingPoint2D | null;
       radial_opposite: DrawingPoint2D | null;
       radial_style: RadialDimensionStyle | null;
+      radial_layout?: RadialLayout;
       arc_span: RadialArcSpan | null;
       base_text_position: DrawingPoint2D | null;
       radius: number | null;
@@ -1302,6 +1305,7 @@ export function extractViewDimensions(
             }
           : null,
         base_text_position: parseBaseTextPosition(primitive.base_text_position),
+        radial_layout: primitive.radial_layout,
         radius:
           typeof primitive.radius === "number" &&
           Number.isFinite(primitive.radius) &&
@@ -1592,6 +1596,7 @@ export function extractViewDimensions(
       radial_target: radialTarget,
       radial_opposite: radialOpposite,
       radial_style: entry.radial_style,
+      radial_layout: entry.radial_layout,
       arc_span: entry.arc_span,
       base_text_position: entry.base_text_position,
       radius: entry.radius,
@@ -1613,26 +1618,27 @@ export function extractViewDimensions(
 
 /**
  * Resolve the target cursor/text point for a radial dimension drag preview.
- * When backend provides un-offset `base_text_position`, offsets are always applied
- * relative to `base_text_position` (never the already-clamped rendered `text_position`)
- * so 2nd-drag and subsequent drags never jump or drift relative to backend output.
+ * Aligned text sits above the radial line. Start at its original projected
+ * position since the preview adds that perpendicular gap after rotation.
+ * Doglegs and older scenes continue to use the original text center.
  */
 export function resolveRadialTargetTextCenter(
   dim: Pick<
     ViewDimensionItem,
-    "base_text_position" | "text_position" | "text_bounds"
+    "radial_layout" | "base_text_position" | "text_position" | "text_bounds"
   >,
   visualDelta: SvgDelta | null | undefined,
   effectiveSvgOffset?: SvgDelta | null,
 ): DrawingPoint2D | null {
-  if (isFinitePoint(dim.base_text_position)) {
+  const origin = dim.radial_layout?.origin ?? dim.base_text_position;
+  if (isFinitePoint(origin)) {
     const applied =
       effectiveSvgOffset !== undefined
         ? (effectiveSvgOffset ?? { svgDx: 0, svgDy: 0 })
         : (visualDelta ?? { svgDx: 0, svgDy: 0 });
     return {
-      x: cleanFloat(dim.base_text_position.x + applied.svgDx),
-      y: cleanFloat(dim.base_text_position.y + applied.svgDy),
+      x: cleanFloat(origin.x + applied.svgDx),
+      y: cleanFloat(origin.y + applied.svgDy),
     };
   }
   const baseCenter = isFinitePoint(dim.text_position)
@@ -1713,6 +1719,9 @@ export function computeViewDimensionAlignedRadialPreview(
     arcSpan: dim.arc_span,
     radius: dim.radius,
     textHeight: dim.text_height,
+    arrowLength: dim.radial_layout?.arrow_length,
+    dimGap: dim.radial_layout?.dim_gap,
+    dimExe: dim.radial_layout?.dim_exe,
   });
 }
 

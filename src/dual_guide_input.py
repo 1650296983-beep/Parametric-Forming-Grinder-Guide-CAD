@@ -20,7 +20,6 @@ from .global_rules import (
 )
 from .groove_profile import determine_groove_profile, normalize_shape
 from .guide_design_input import (
-    _block_to_tile_slot_base_height,
     _legacy_finished_shape,
     _legacy_pre_grinding_shape,
     _machine_first_wheel_side,
@@ -28,6 +27,7 @@ from .guide_design_input import (
     _parse_finished_spec,
     _validate_explicit_metadata,
     machine_template_rules,
+    preform_slot_base_height,
     side_vector_in_template,
 )
 from .machine_config import MachineConfig
@@ -101,19 +101,6 @@ class DualGuideInputDecision:
         if self.template_coordinate_system is not None:
             payload["template_coordinate_system"] = self.template_coordinate_system
         return payload
-
-
-def _dual_slot_base_height(
-    thickness_mid: float,
-    thickness_clearance_mid: float,
-    machine: MachineConfig,
-) -> float:
-    if machine.side_layout.block_side_mode != "fixed_top_gap":
-        return machine.section_slot_base_height
-    top_gap = machine.side_layout.block_fixed_top_gap
-    if top_gap is None:
-        raise ValueError("fixed_top_gap block side-view mode requires block_fixed_top_gap.")
-    return 27.0 - float(top_gap) - (float(thickness_mid) + float(thickness_clearance_mid))
 
 
 def build_dual_guide_profile_from_input(
@@ -232,10 +219,8 @@ def build_dual_guide_profile_from_input(
                 slot_clearance=process_options.slot_clearance_override,
                 outer_width=machine.section_outer_width,
                 thickness_clearance_mid=thickness_clearance,
-                slot_base_height=_dual_slot_base_height(
-                    pre_grinding_spec.thickness_mid,
-                    thickness_clearance,
-                    machine,
+                slot_base_height=preform_slot_base_height(
+                    machine, pre_grinding_spec.thickness_mid, thickness_clearance
                 ),
                 center_opening=machine.section_center_opening,
                 finished_spec=finished_spec,
@@ -277,10 +262,8 @@ def build_dual_guide_profile_from_input(
             thickness_clearance_mid=thickness_clearance,
             tolerance_slot_clearance=process_options.slot_clearance_override,
             outer_width=machine.section_outer_width,
-            slot_base_height=_block_to_tile_slot_base_height(
-                pre_grinding_spec,
-                machine,
-                thickness_clearance,
+            slot_base_height=preform_slot_base_height(
+                machine, pre_grinding_spec.thickness_mid, thickness_clearance
             ),
             center_opening=machine.section_center_opening,
             arc_side=groove.arc_side,
@@ -335,10 +318,8 @@ def build_dual_guide_profile_from_input(
         thickness_clearance_mid=same_r_thickness_clearance,
         tolerance_slot_clearance=process_options.slot_clearance_override,
         outer_width=machine.section_outer_width,
-        slot_base_height=_dual_slot_base_height(
-            pre_grinding_spec.preform_thickness_mid,
-            same_r_thickness_clearance,
-            machine,
+        slot_base_height=preform_slot_base_height(
+            machine, pre_grinding_spec.preform_thickness_mid, same_r_thickness_clearance
         ),
         center_opening=machine.section_center_opening,
     )

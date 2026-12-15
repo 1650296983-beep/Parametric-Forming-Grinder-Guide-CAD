@@ -7,6 +7,7 @@ import re
 
 from .block_geometry import BlockGuideSection
 from .geometry import ArcSegment, TileSection
+from .global_rules import format_dimension
 
 
 _FILENAME_TRANSLATION = str.maketrans(
@@ -113,7 +114,7 @@ def _format_calculated_dimension(value: float, label: str) -> str:
     numeric = float(value)
     if not isfinite(numeric) or numeric <= 0.0:
         raise ValueError(f"{label}必须是大于 0 的有限数值，无法生成输出文件名。")
-    return f"{numeric:.2f}"
+    return format_dimension(numeric)
 
 
 def _normalize_spec(value: str, label: str) -> str:

@@ -692,3 +692,91 @@ def test_tier1_slimming_config_and_frontend_font_preservation() -> None:
     # 4. User constraint guardrail: frontend Noto Sans SC fonts untouched!
     assert (ROOT / "frontend" / "src" / "noto-sans-sc.css").is_file()
     assert len(list((ROOT / "frontend" / "public" / "fonts" / "noto-sans-sc").glob("*.woff2"))) >= 50
+
+
+def _resave_layout(task_id, offsets=()):
+    status, _, raw = _call_asgi(
+        "POST", f"/api/tasks/{task_id}/dimension-layout",
+        body=json.dumps({"dimension_offsets": offsets}).encode(),
+        headers={"content-type": "application/json"},
+    )
+    return status, json.loads(raw)
+
+
+@pytest.mark.parametrize("mode", ["full", "compact"])
+def test_layout_preserves_operator_files_on_save_and_reset(tmp_path, monkeypatch, mode):
+    task_id, task_dir = _create_generated_task_with_dwg(tmp_path, monkeypatch)
+    monkeypatch.setenv("CAD_STORAGE_MODE", mode)
+    folder = next(task_dir.rglob("*.dwg")).parent
+    copies = [folder / "手工修订副本.dwg", folder / "另存" / "手工图.dxf",
+              folder / "另存" / "手工图_debug.dxf", folder / "记录.json", folder / "截图.png"]
+    for path in copies:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"manual copy")
+    status, result = _resave_layout(task_id)
+    assert status == 200, result.get("detail")
+    key = next(p["dim_key"] for v in result["scene"]["views"] for p in v["primitives"]
+               if p.get("role") == "slot_width")
+    for offsets in ([{"dim_key": key, "dy": -1}], []):
+        status, result = _resave_layout(task_id, offsets)
+        assert status == 200, result.get("detail")
+        assert all(path.read_bytes() == b"manual copy" for path in copies)
+
+
+def test_layout_retires_only_previous_dwg_and_rolls_back_if_locked(tmp_path, monkeypatch):
+    task_id, task_dir = _create_generated_task_with_dwg(tmp_path, monkeypatch)
+    old_dwg = next(task_dir.rglob("*.dwg"))
+    before = _snapshot_tree(task_dir)
+    monkeypatch.setattr(web_api, "dwg_conversion_available", lambda: False)
+    unlink = Path.unlink
+
+    def locked(path, *args, **kwargs):
+        if path.resolve() == old_dwg.resolve():
+            raise PermissionError("AutoCAD lock")
+        return unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "unlink", locked)
+        status, body = _resave_layout(task_id)
+        assert status == 409 and "DWG" in body["detail"]
+        assert _snapshot_tree(task_dir) == before
+    status, body = _resave_layout(task_id)
+    assert status == 200 and "release_dxf" in body["files"]
+    assert not old_dwg.exists() and "release_dwg" not in body["files"]
+    old_dwg.write_bytes(b"restored outdated drawing")
+    with pytest.raises(web_api.HTTPException) as exc:
+        web_api._resolve_task_file(task_id, old_dwg.relative_to(task_dir).as_posix())
+    assert exc.value.status_code == 404
+
+
+def test_layout_checks_physical_geometry_on_pre_digest_tasks(tmp_path, monkeypatch):
+    task_id, task_dir = _create_generated_task_with_dwg(tmp_path, monkeypatch)
+    report_path = next(task_dir.rglob("*_report.json"))
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report.pop("release_geometry_sha256")
+    report_path.write_text(json.dumps(report), encoding="utf-8")
+    release = Path(report["paths"]["release_dxf"])
+    original = release.read_bytes()
+    doc = ezdxf.readfile(release)
+    arc = next(iter(doc.modelspace().query('ARC[layer=="PARAM_SLOT"]')))
+    arc.dxf.center = arc.dxf.center + (0, 0.005, 0)
+    doc.saveas(release)
+    before = _snapshot_tree(task_dir)
+    status, body = _resave_layout(task_id)
+    assert status == 409 and "另建任务" in body["detail"]
+    assert _snapshot_tree(task_dir) == before
+    # A legacy compacted task lacks both DXF and digest, so it cannot be re-certified.
+    release.unlink()
+    before = _snapshot_tree(task_dir)
+    assert _resave_layout(task_id)[0] == 409
+    assert _snapshot_tree(task_dir) == before
+    release.write_bytes(original)
+    assert _resave_layout(task_id)[0] == 200
+
+
+def test_layout_rejects_unknown_dimension_without_saving(tmp_path, monkeypatch):
+    task_id, task_dir = _create_generated_task_with_dwg(tmp_path, monkeypatch)
+    before = _snapshot_tree(task_dir)
+    status, body = _resave_layout(task_id, [{"dim_key": "obsolete:radial", "dx": 1}])
+    assert status == 422 and "无法匹配" in body["detail"]
+    assert _snapshot_tree(task_dir) == before

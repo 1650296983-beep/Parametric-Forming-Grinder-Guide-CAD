@@ -53,6 +53,13 @@ export interface RadialArcSpan {
   end_angle_deg: number;
 }
 
+export interface RadialLayout {
+  origin: DrawingPoint2D;
+  arrow_length: number;
+  dim_gap: number;
+  dim_exe: number;
+}
+
 export interface DimensionTextBounds {
   min_x: number;
   min_y: number;
@@ -336,6 +343,7 @@ export interface DrawingPrimitiveMeta {
   radial_target?: DrawingPoint2D;
   radial_opposite?: DrawingPoint2D;
   radial_style?: RadialDimensionStyle;
+  radial_layout?: RadialLayout;
   arc_span?: RadialArcSpan | null;
   base_text_position?: [number, number] | null;
   text_height?: number;

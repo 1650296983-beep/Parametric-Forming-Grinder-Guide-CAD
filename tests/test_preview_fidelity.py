@@ -89,7 +89,7 @@ def test_preview_uses_no_global_pyplot_and_renders_thread_safely(tmp_path: Path)
             assert node.attr != "pyplot"
 
     finished = parse_company_tile_spec("R23.57*R21.53*6.56(-0.02/-0.04)*13.73*2.04")
-    preform = parse_block_spec("13.73*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
+    preform = parse_block_spec("13.73(+0.01/-0.01)*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
     same_r_section = build_tile_section(
         finished,
         preform_tolerance=ProductPreFormTolerance(upper=0.01, lower=-0.01),
@@ -125,7 +125,7 @@ def test_preview_uses_no_global_pyplot_and_renders_thread_safely(tmp_path: Path)
 def test_r_form_leader_points_to_actual_curved_surface_all_modes() -> None:
     """Fidelity Fix 1: R_form leader must always bind to the curved R arc, never a flat plane."""
     finished = parse_company_tile_spec("R23.57*R21.53*6.56(-0.02/-0.04)*13.73*2.04")
-    preform = parse_block_spec("13.73*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
+    preform = parse_block_spec("13.73(+0.01/-0.01)*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
 
     # 1. block_to_tile with arc_side="lower" (standard arc_center_side="upper").
     lower_sec = build_block_to_tile_section(finished, preform, arc_side="lower")
@@ -221,7 +221,7 @@ def test_six_arc_relief_topology_across_all_cavity_types(
     """Fidelity Fix 2: all preview sections render the exact 4-outer + 2-R0.50 topology."""
     relief = parse_relief_spec(relief_text)
     finished = parse_company_tile_spec("R23.57*R21.53*6.56(-0.02/-0.04)*13.73*2.04")
-    preform = parse_block_spec("13.73*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
+    preform = parse_block_spec("13.73(+0.01/-0.01)*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
 
     if cavity_mode == "rectangular_block":
         section = build_block_guide_section(preform, relief=relief)
@@ -290,7 +290,7 @@ def test_fixed_top_gap_block_preview_matches_real_dxf_base_height(
 ) -> None:
     """Fidelity Fix 3: fixed_top_gap block previews use outer_height - top_gap - thickness."""
     machine = load_machine_config(machine_id)
-    preform = parse_block_spec("13.73*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
+    preform = parse_block_spec("13.73(+0.01/-0.01)*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
     # Intentionally leave slot_base_height at default 12.0 to verify fixed_top_gap override.
     block_section = build_block_guide_section(
         preform,
@@ -367,7 +367,7 @@ def test_fixed_base_block_preview_uses_machine_slot_base_height(
 ) -> None:
     """Fixed-base machines retain their configured slot_base_height in block previews."""
     machine = load_machine_config(machine_id)
-    preform = parse_block_spec("13.73*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
+    preform = parse_block_spec("13.73(+0.01/-0.01)*6.6(-0.02/-0.04)*2.4(+0.01/-0.01)")
     block_section = build_block_guide_section(
         preform,
         outer_width=machine.block_outer_width,

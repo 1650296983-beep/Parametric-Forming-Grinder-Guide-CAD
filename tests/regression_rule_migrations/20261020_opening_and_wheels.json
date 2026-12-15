@@ -3150,7 +3150,7 @@
         "expected_preview.png": "2d344192535f139735ce9b889feb30f31003dc46f44b60a8cfffd628d4096a24",
         "expected_release.dxf": "5c436d09d3443249d4195585a99a576fd4c5e39c62db77a4cbed77654e1d113e",
         "expected_report.json": "ac907f57084e17d480a299d20054b230ae4a9a03a7c2f020459a4114a89ef5a3",
-        "input.json": "17d7e697512aeac19b510aebbef38c9f8a1968f0bb5d7a7640951fcfa9e250eb"
+        "input.json": "f19c5fff994498fe4f844471ed9299f2becf71d633dce2c7acb7764121c001bb"
       },
       "changes": [
         {
@@ -4378,7 +4378,7 @@
         "expected_preview.png": "af3abc3166cff79f2b0d9723f75774a7d39671bfa0cbe651bb27a0e6dbd9a61c",
         "expected_release.dxf": "f7bd73f23b58a77482073234782e4f06fcb03630ca25882e11f2dfc40f3f1e30",
         "expected_report.json": "d755606a3d6bb030d0cceb71eb37b814d3f453c85899582a894a3e46257bb7de",
-        "input.json": "03b1e8b348e039336fb1745aeb3e983f742c50b336590034eb05918c4c4da0e8"
+        "input.json": "a0fa8952aa9fa3c50aaa5059c0ea01d92d5f39d74716bc4daee481151492ea6b"
       },
       "changes": [
         {
@@ -7313,7 +7313,7 @@
         "expected_preview.png": "d3f8cc82d07bbdbc48b636e4db82ff754698d2bbd5270ff3bc52b6769f5f5531",
         "expected_release.dxf": "e317a1d45274f19768439922eb7d192214a5149f15ac55f7e08e1e3f88c1a0d8",
         "expected_report.json": "e0ea2388d41b2bdd0d9f326a23642c63cefbeeeb164360dea8cc9923fc384691",
-        "input.json": "ddf24b576c5c4b6374dbb145bd9ef4e7a4e3358285ebe28c0de6611cdb6c6717"
+        "input.json": "fc9a2a22caad9f9991bca67104ec197dd531bdb52697284e1c52cc7558aa4b70"
       },
       "changes": [
         {
@@ -10932,7 +10932,7 @@
         "expected_preview.png": "4e6fd038d62028963b26695b2dd21a754b91442ee37e601c3cdbbf1acfec66b9",
         "expected_release.dxf": "12f3bb48e5c93e7cbc0dae245e131a30f68d84e49bd409d411b45ba49afa2649",
         "expected_report.json": "943fb28494aaa35fb6418618ccfc78e9735b7bdc43240dd252c7038eb503ce0d",
-        "input.json": "175a8245a3ea16ea080b23becbebd08efb108d4edd612fdfea9636a69db7049a"
+        "input.json": "013bd908be5bd2c549dd116c6193a178a9467978bce7ba62107a40416de57b86"
       },
       "changes": [
         {

@@ -33,7 +33,7 @@ from .geometry import TileSection
 from .side_view import SideViewGeometry, build_side_view_geometry
 from .side_view_config import SideViewLayoutConfig
 from .side_view_config import DEFAULT_SIDE_VIEW_TEMPLATE, SideViewTemplateConfig
-from .global_rules import DEFAULT_WHEEL_RADIUS
+from .global_rules import DEFAULT_WHEEL_RADIUS, format_dimension
 
 
 SIDE_TEMPLATE_LAYER = "SIDE_TEMPLATE"
@@ -250,7 +250,7 @@ def _add_triple_single_down_up_block_bread_process_dimensions(
 
 def _format_dimension_value(value: float, digits: int = 2) -> str:
     del digits
-    return f"{value:.2f}"
+    return format_dimension(value)
 
 
 def _ensure_side_layers(doc, output_mode: str) -> None:
@@ -370,7 +370,7 @@ def _bind_r80_dimensions_to_formal_arcs(
         start_angle = float(arc.dxf.start_angle) % 360.0
         end_angle = float(arc.dxf.end_angle) % 360.0
         prefer_right = float(old_target.x) > float(old_center.x) + 1e-3
-        label = f"R{radius:.2f}"
+        label = f"R{format_dimension(radius)}"
         angle_deg = select_wheel_radius_aligned_angle(
             doc,
             modelspace,
@@ -1100,12 +1100,12 @@ def _update_derived_dimension(entity, geometry: SideViewGeometry, side_style: st
     if abs(measurement - derived.side_projected_slot_height) < 0.05:
         _set_vertical_dimension_measurement(entity, derived.side_projected_slot_height)
         _set_actual_measurement(entity, derived.side_projected_slot_height)
-        entity.dxf.text = f"{derived.side_projected_slot_height:.2f}"
+        entity.dxf.text = format_dimension(derived.side_projected_slot_height)
         return True
     elif side_style == "bed_618" and 2.0 <= measurement <= 8.0:
         _set_bed_618_side_clearance_dimension_points(entity, geometry)
         _set_actual_measurement(entity, derived.side_clearance_height)
-        entity.dxf.text = f"{derived.side_clearance_height:.2f}"
+        entity.dxf.text = format_dimension(derived.side_clearance_height)
         return True
     elif (
         geometry.layout.block_side_mode in {"fixed_projected_height", "fixed_top_gap"}
@@ -1113,7 +1113,7 @@ def _update_derived_dimension(entity, geometry: SideViewGeometry, side_style: st
     ) and 2.0 <= measurement <= 8.0:
         _set_block_side_clearance_dimension_points(entity, geometry)
         _set_actual_measurement(entity, derived.side_clearance_height)
-        entity.dxf.text = f"{derived.side_clearance_height:.2f}"
+        entity.dxf.text = format_dimension(derived.side_clearance_height)
         entity._cad_custom_dimension_layout = {
             "kind": "linear_outside",
             "direction": "up",
@@ -1122,7 +1122,7 @@ def _update_derived_dimension(entity, geometry: SideViewGeometry, side_style: st
     elif 12.8 <= measurement <= 13.8:
         _set_side_clearance_dimension_points(entity, geometry)
         _set_actual_measurement(entity, derived.side_clearance_height)
-        entity.dxf.text = f"{derived.side_clearance_height:.2f}"
+        entity.dxf.text = format_dimension(derived.side_clearance_height)
         entity._cad_custom_dimension_layout = {
             "kind": "linear_outside",
             "direction": "up",
@@ -1163,7 +1163,7 @@ def _bind_double_head_up_down_wheel_dimension(
         dimline = entity.dxf.defpoint
         entity.dxf.defpoint = (dimline.x, datum_y, dimline.z)
     _set_actual_measurement(entity, measured)
-    entity.dxf.text = f"{measured:.2f}"
+    entity.dxf.text = format_dimension(measured)
     entity._cad_custom_dimension_layout = {
         "kind": "linear_outside",
         "direction": outside_direction,
@@ -1370,7 +1370,7 @@ def _add_bed_618_projected_height_dimension(modelspace, geometry: SideViewGeomet
         (layout.right_x, projected_y),
         (dim_x, layout.lower_y),
         (dim_x, projected_y),
-        f"{geometry.derived.side_projected_slot_height:.2f}",
+        format_dimension(geometry.derived.side_projected_slot_height),
         (dim_x + 1.5, (layout.lower_y + projected_y) / 2.0),
         angle=90.0,
         text_rotation=90.0,

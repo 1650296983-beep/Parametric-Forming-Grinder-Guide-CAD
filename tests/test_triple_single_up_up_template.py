@@ -27,7 +27,7 @@ def test_triple_single_up_up_config_matches_clean_template():
 
 def test_triple_single_up_up_block_release_updates_native_dimensions(tmp_path):
     machine = load_machine_config("triple_single_up_up")
-    spec = parse_block_spec("9.1*4*2.5")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*2.5")
     profile = build_block_guide_section(
         spec,
         slot_reference="length",

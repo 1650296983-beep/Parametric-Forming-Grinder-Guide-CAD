@@ -43,7 +43,7 @@ def test_guide_section_analysis_exports_dual_synchronized_fields():
 
 def test_dual_release_style_audit_rejects_red_parametric_cavity(tmp_path):
     machine = load_machine_config("triple_double_up_up_up")
-    spec = parse_block_spec("9.1*4*3")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*3")
     profile = build_block_guide_section(
         spec,
         relief=parse_relief_spec("4-1"),
@@ -76,7 +76,7 @@ def test_dual_release_style_audit_rejects_red_parametric_cavity(tmp_path):
 
 def test_dual_guide_engine_updates_both_sections_synchronously(tmp_path):
     machine = load_machine_config("triple_double_up_up_up")
-    spec = parse_block_spec("9.1*4*3")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*3")
     profile = build_block_guide_section(
         spec,
         relief=parse_relief_spec("4-1"),
@@ -182,7 +182,7 @@ def test_dual_guides_bind_machine_specific_center_opening_and_relief_annotations
     expected_center_opening: float,
 ):
     machine = load_machine_config(machine_id)
-    spec = parse_block_spec("9.1*4*3")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*3")
     profile = build_block_guide_section(
         spec,
         relief=parse_relief_spec("4-1"),
@@ -228,7 +228,7 @@ def test_dual_guides_bind_machine_specific_center_opening_and_relief_annotations
 
 def test_dual_guide_release_audit_rejects_relief_annotation_block_misalignment(tmp_path):
     machine = load_machine_config("triple_double_down_up_up")
-    spec = parse_block_spec("9.1*4*3")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*3")
     profile = build_block_guide_section(
         spec,
         relief=parse_relief_spec("4-1"),
@@ -279,7 +279,7 @@ def test_dual_guide_release_audit_rejects_relief_annotation_block_misalignment(t
 
 def test_dual_guide_engine_down_up_up_enforces_lower_wheel_notch_safety(tmp_path):
     machine = load_machine_config("triple_double_down_up_up")
-    spec = parse_block_spec("9.1*4*3")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*3")
     profile = build_block_guide_section(
         spec,
         relief=parse_relief_spec("4-1"),

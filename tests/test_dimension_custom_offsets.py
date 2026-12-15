@@ -1244,6 +1244,37 @@ def test_dimension_layout_endpoint_works_in_compact_mode_after_dxf_compacted_awa
         worker.shutdown(wait=True)
 
 
+def test_half_step_radius_key_survives_two_layout_saves(tmp_path: Path, monkeypatch) -> None:
+    design = {**_single_tile_design(), "finished_spec": "R27.035*R23.53*5.24*40*3.5"}
+    with _setup_job_env(tmp_path, monkeypatch) as worker:
+        job = web_api.create_generation_job(
+            web_api.GenerationRequest(design=web_api.DesignInput(**design)), LOCAL_ADMIN,
+        )
+        task_id = job["task_id"]
+        worker.submit(lambda: None).result(timeout=60)
+        progress = web_api.get_generation_progress(task_id, LOCAL_ADMIN)
+        assert progress["status"] == "passed"
+        dims = _scene_dim_index(progress["scene"])
+        key = next(k for k in dims if k.startswith("R_form:radial:"))
+        assert key.split(":")[2] == "27.04"
+        original_layout = dims[key]["radial_layout"]
+        for dx in (1.0, 3.0):
+            offset = {"dim_key": key, "dx": dx, "dy": 0.0}
+            status, _, raw = _call_asgi(
+                "POST",
+                f"/api/tasks/{task_id}/dimension-layout",
+                body=json.dumps({"dimension_offsets": [offset]}).encode(),
+                headers={"content-type": "application/json"},
+            )
+            assert status == 200, raw
+            body = json.loads(raw)
+            updated = _scene_dim_index(body["scene"])
+            assert updated[key]["radial_layout"] == original_layout
+            assert updated[key]["text_bounds"] != dims[key]["text_bounds"]
+            assert body["dimension_offsets"][0]["dim_key"] == key
+            dims = updated
+
+
 def test_dimension_layout_endpoint_404_and_409_guards(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(web_api, "WEB_OUTPUT_ROOT", tmp_path)
     status_404, _, _ = _call_asgi(

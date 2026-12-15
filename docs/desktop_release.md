@@ -275,12 +275,17 @@ Legacy clients also exited through the updater before their normal sidecar
 shutdown event ran. v1.0.2 therefore includes an NSIS pre-install fallback that
 terminates only `forming_grinder_cad_sidecar.exe` before files are copied. The
 v1.0.2 UI first requests graceful engine shutdown, so the installer fallback is
-normally a no-op and exists only to bridge older installed clients. From v1.3.4,
-`NSIS_HOOK_PREINSTALL` also clears `$INSTDIR\sidecar` after stopping the sidecar
-so removed packages from older PyInstaller onedir builds (such as legacy
-`_internal\websockets` or `_internal\httptools` directories) never remain as
-empty namespace packages across in-place upgrades, and `desktop/sidecar_entry.py`
-explicitly pins `loop="asyncio"`, `http="h11"`, `ws="none"`, and `lifespan="on"`.
+normally a no-op and exists only to bridge older installed clients.
+
+Before stopping the old engine, `NSIS_HOOK_PREINSTALL` checks for both
+`sidecar\forming_grinder_cad_sidecar.exe` and
+`sidecar\_internal\templates\triple_single_down_up\config.yaml` under the
+chosen installation directory. If either is missing, the hook skips cleanup.
+For a recognized installation the hook removes only the PyInstaller
+`sidecar\_internal` runtime before extraction. Sibling files in `sidecar`
+are preserved. This clears obsolete Python packages such as `websockets`
+and `httptools`. The engine also explicitly pins `loop="asyncio"`,
+`http="h11"`, `ws="none"`, and `lifespan="on"`.
 
 The release workflow now fails if Tauri cannot patch the bundle type, if the
 signing private key does not match the configured public key, or if `rsign`
@@ -368,16 +373,24 @@ existing `.venv` when needed. The Python publisher obtains credentials from
 the macOS Keychain. It never prints either value.
 
 The command downloads the installer, updater signature, GitHub `latest.json`,
-and `SHA256SUMS.txt` (default 600s timeout per attempt, automatically inheriting
-the macOS system HTTP/HTTPS proxy for `gh` while bypassing proxies for direct
-mainland Tencent COS uploads and verification; `--assets-dir <dir>` can also
-reuse an already-downloaded local directory without skipping checksum or
-signature validation); validates all checksums and signature metadata; creates a
-COS manifest whose publication timestamp comes from the GitHub Release; uploads
-immutable versioned objects; downloads them anonymously for SHA-256 and length
-comparison; and promotes `updates/stable/latest.json` last. Existing identical
-objects are reused. Different content under the same version, stable
-downgrades, unsigned installers, drafts, and prereleases are rejected.
+and `SHA256SUMS.txt`. Each attempt has a 600-second timeout by default.
+The GitHub CLI inherits the macOS system HTTP/HTTPS proxy. COS uploads and
+verification use a direct connection.
+
+Both normal publication and `--dry-run` require SHA-256 entries for the exact
+versioned installer, its `.sig` file and `latest.json`. With `--assets-dir <dir>`,
+the publisher downloads only the selected GitHub Release's `SHA256SUMS.txt`
+after fetching release metadata. It compares this list with the cached one
+and verifies private copies of all three assets against the published hashes.
+This reuses the installer verified by `rsign` in the release workflow. Missing
+entries, mismatches, and inconsistent signature metadata stop publication.
+
+The publisher uses the GitHub publication timestamp for the COS manifest,
+uploads immutable versioned objects, checks their SHA-256 hashes and lengths
+through anonymous downloads, and promotes `updates/stable/latest.json` last.
+Existing identical objects are reused. Different content under the same
+version, stable downgrades, unsigned installers, drafts, and prereleases
+are rejected.
 
 `.github/workflows/publish-cos-mirror.yml` remains available only as an explicit
 manual recovery dispatch. It does not run automatically when a Release is

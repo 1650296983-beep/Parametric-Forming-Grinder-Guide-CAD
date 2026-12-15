@@ -352,10 +352,18 @@ def test_pyinstaller_spec_preserves_matplotlib_last_resort_fallback_font() -> No
 
 def test_windows_upgrade_cleans_stale_sidecar_and_pins_uvicorn_protocols() -> None:
     hooks_text = (ROOT / "packaging" / "windows" / "updater_hooks.nsh").read_text(encoding="utf-8")
-    kill_index = hooks_text.index("forming_grinder_cad_sidecar.exe")
-    clean_index = hooks_text.index('RMDir /r "$INSTDIR\\sidecar"')
-    assert kill_index < clean_index
-    assert 'StrCmp $INSTDIR ""' in hooks_text
+    kill_index = hooks_text.index("nsExec::ExecToStack")
+    end_label = "${_FGCAD_SIDECAR_CLEANUP_DONE}"
+    for guard in (
+        'StrCmp $INSTDIR ""',
+        r'IfFileExists "$INSTDIR\sidecar\forming_grinder_cad_sidecar.exe" 0',
+        r'IfFileExists "$INSTDIR\sidecar\_internal\templates\triple_single_down_up\config.yaml" 0',
+    ):
+        assert hooks_text.index(f"{guard} {end_label}") < kill_index
+    removals = [line.strip() for line in hooks_text.splitlines() if line.strip().startswith("RMDir")]
+    assert removals == [r'RMDir /r "$INSTDIR\sidecar\_internal"'] * 2
+    assert kill_index < hooks_text.index(removals[0])
+    assert hooks_text.rindex(removals[-1]) < hooks_text.index(f"{end_label}:")
 
     sidecar_text = (ROOT / "desktop" / "sidecar_entry.py").read_text(encoding="utf-8")
     for setting in ('loop="asyncio"', 'http="h11"', 'ws="none"', 'lifespan="on"'):

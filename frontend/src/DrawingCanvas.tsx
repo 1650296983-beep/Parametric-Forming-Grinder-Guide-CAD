@@ -11,6 +11,7 @@ import {
 } from "react";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeFile } from "@tauri-apps/plugin-fs";
+import { formatFixedHalfUp } from "./spec";
 import { gsap } from "gsap";
 import {
   AlertTriangle,
@@ -215,8 +216,7 @@ const finite = (values: number[]) => values.every(Number.isFinite);
 
 const formatCoord = (value: number): string => {
   if (!Number.isFinite(value)) return "—";
-  const clean = Math.abs(value) < 0.0005 ? 0 : value;
-  return clean.toFixed(2);
+  return formatFixedHalfUp(value, 2);
 };
 
 const formatSignedDelta = (value: number): string => {

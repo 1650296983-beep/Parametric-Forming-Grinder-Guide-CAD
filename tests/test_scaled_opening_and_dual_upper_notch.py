@@ -117,7 +117,7 @@ def test_down_up_up_upper_wheels_reach_cavity_in_section_two_and_assembly(tmp_pa
     machine = replace(load_machine_config("triple_double_down_up_up"), wheel_radius=radius)
     engine = DualGuideTemplateEngine(machine)
     if profile_type == "block":
-        spec = parse_block_spec(f"{length}*4*3")
+        spec = parse_block_spec(f"{length}*4(+0.01/-0.01)*3")
         profile = build_block_guide_section(spec, slot_reference="width", outer_width=machine.section_outer_width)
     else:
         data = {
@@ -159,7 +159,7 @@ def test_down_up_up_upper_wheels_reach_cavity_in_section_two_and_assembly(tmp_pa
 
 def test_missing_upper_wheel_update_cannot_promote_release(tmp_path, monkeypatch):
     machine = load_machine_config("triple_double_down_up_up")
-    spec = parse_block_spec("9.1*4*3")
+    spec = parse_block_spec("9.1(+0.01/-0.01)*4*3")
     profile = build_block_guide_section(spec)
     engine = DualGuideTemplateEngine(machine)
     monkeypatch.setattr(engine, "_update_side_r80_arcs", lambda *args: None)

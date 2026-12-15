@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
+from decimal import Decimal
 import json
 from math import atan2, cos, degrees, hypot, radians, sin, sqrt
 from pathlib import Path
@@ -80,12 +81,15 @@ from .dxf_writer import (
 from .geometry import TileSection
 from .global_rules import (
     DEFAULT_WHEEL_RADIUS,
+    MACHINE_PRECISION,
     WHEEL_CUT_IN_RATIO,
+    format_dimension,
     wheel_notch_opening_limit,
 )
 from .machine_config import MachineConfig
 from .release_entity_audit import (
     build_modelspace_parametric_duplicate_audit,
+    release_geometry_digest,
 )
 from .relief_arc_audit import build_four_outer_relief_arc_audit
 from .section_contour_audit import (
@@ -402,6 +406,8 @@ class DualGuideTemplateEngine:
             section_contour_audit=section_contour_audit,
             release_gate=release_gate,
         )
+        if release_gate:
+            report["release_geometry_sha256"] = release_geometry_digest(release_doc)
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         if not release_gate:
             raise ValueError(validation_failure_message(report))
@@ -877,7 +883,7 @@ class DualGuideTemplateEngine:
             _update_block_thickness_dimension(
                 doc,
                 thickness_dim,
-                f"{profile.guide_spec.guide_thickness:.2f}",
+                format_dimension(profile.guide_spec.guide_thickness),
                 geometry,
                 point_1=point_1,
                 point_2=point_2,
@@ -1980,7 +1986,7 @@ class DualGuideTemplateEngine:
                     measured = abs(surface_y - crown_y)
                     _bind_dimension_to_wheel_crown(dimension, crown_x, crown_y, surface_y)
                     _set_dimension_actual_measurement(dimension, measured)
-                    dimension.dxf.text = f"{measured:.2f}"
+                    dimension.dxf.text = format_dimension(measured)
                     try:
                         render_linear_dimension(dimension)
                     except Exception:
@@ -2189,7 +2195,7 @@ class DualGuideTemplateEngine:
             start_angle = float(arc.dxf.start_angle) % 360.0
             end_angle = float(arc.dxf.end_angle) % 360.0
             prefer_right = float(old_target.x) > float(old_center.x) + 1e-3
-            label = f"R{radius:.2f}"
+            label = f"R{format_dimension(radius)}"
             angle_deg = select_wheel_radius_aligned_angle(
                 modelspace.doc,
                 modelspace,
@@ -2291,7 +2297,7 @@ class DualGuideTemplateEngine:
                     float(arc.dxf.start_angle) % 360.0,
                     float(arc.dxf.end_angle) % 360.0,
                 ),
-                text_override=f"R{float(arc.dxf.radius):.2f}",
+                text_override=f"R{format_dimension(float(arc.dxf.radius))}",
             )
 
     def _remove_unexplained_release_side_dimensions(self, doc: Any, modelspace: Any) -> dict[str, Any]:
@@ -2436,6 +2442,7 @@ class DualGuideTemplateEngine:
             "sections": [],
         }
         release_gate = bool(release_gate)
+        guide = profile.guide_spec
         return {
             "machine_id": self.machine.machine_id,
             "machine_name": self.machine.machine_name,
@@ -2458,23 +2465,17 @@ class DualGuideTemplateEngine:
             ),
             "R_form_source": input_rule.get("R_form_source"),
             "formulas": {
-                "slot_width": (
-                    (
-                        f"{profile.slot_reference_value:.2f} + {profile.slot_clearance:.2f} = "
-                        f"{profile.guide_spec.guide_slot_width:.2f}"
-                    )
-                    if isinstance(profile, BlockGuideSection)
-                    and profile.slot_clearance is not None
-                    else (
-                        f"{profile.guide_spec.product_preform_width_average:.2f} + "
-                        f"{profile.guide_spec.tolerance_slot_clearance:.2f} = "
-                        f"{profile.guide_spec.guide_slot_width:.2f}"
-                    )
+                "slot_width": _clearance_formula(
+                    guide.product_preform_width_average,
+                    guide.tolerance_slot_clearance,
+                    guide.guide_slot_width_raw,
+                    guide.guide_slot_width,
                 ),
-                "guide_thickness": (
-                    f"{self._process_thickness(profile):.2f} + "
-                    f"{profile.guide_spec.thickness_clearance_mid_value:.2f} = "
-                    f"{profile.guide_spec.guide_thickness:.2f}"
+                "guide_thickness": _clearance_formula(
+                    guide.finished_thickness,
+                    guide.thickness_clearance_mid_value,
+                    guide.guide_thickness_raw,
+                    guide.guide_thickness,
                 ),
                 "slot_depth": self._slot_depth_formula(template, profile, release_sections[0]["slot_depth"]),
             },
@@ -2501,11 +2502,15 @@ class DualGuideTemplateEngine:
                     if isinstance(profile, TileSection)
                     else None
                 ),
-                "slot_width": profile.guide_spec.guide_slot_width,
+                "slot_width": guide.guide_slot_width,
+                "slot_width_raw": guide.guide_slot_width_raw,
                 "center_opening": profile.guide_spec.center_opening,
                 "center_opening_max": self.machine.section_center_opening,
                 "center_opening_rule": "floor(min(slot_width * 0.30, machine.section_center_opening), 0.01 mm)",
-                "guide_thickness": profile.guide_spec.guide_thickness,
+                "guide_thickness": guide.guide_thickness,
+                "guide_thickness_raw": guide.guide_thickness_raw,
+                "machine_precision": MACHINE_PRECISION,
+                "rounding": "round_half_up_to_0.01",
                 "relief": profile.guide_spec.relief.relief_size,
                 "relief_size": profile.guide_spec.relief.relief_size,
                 "relief_radius": profile.guide_spec.relief.relief_size / 2.0,
@@ -2697,10 +2702,11 @@ class DualGuideTemplateEngine:
         slot_depth: float,
     ) -> str:
         if self._uses_down_up_lower_wheel_rule:
-            return f"fixed section_slot_base_height = {slot_depth:.2f}"
+            return f"fixed section_slot_base_height = {format_dimension(slot_depth)}"
         return (
-            f"{template.fixed_geometry.outer_height:.2f} - {self.machine.side_layout.block_fixed_top_gap:.2f} - "
-            f"{profile.guide_spec.guide_thickness:.2f} = {slot_depth:.2f}"
+            f"{format_dimension(template.fixed_geometry.outer_height)} - "
+            f"{format_dimension(self.machine.side_layout.block_fixed_top_gap)} - "
+            f"{format_dimension(profile.guide_spec.guide_thickness)} = {format_dimension(slot_depth)}"
         )
 
     @staticmethod
@@ -3058,7 +3064,7 @@ def _add_guide_thickness_dimension(
         point_2,
         (x, point_1[1]),
         (x, point_2[1]),
-        f"{geometry.guide_thickness:.2f}",
+        format_dimension(geometry.guide_thickness),
         (x + 1.2, (point_1[1] + point_2[1]) / 2.0),
         angle=90.0,
         text_rotation=90.0,
@@ -3125,7 +3131,7 @@ def _bind_relief_dimension(
     # The archived annotation is a diameter dimension.  The release label is
     # a radius callout, so retain DXF flags but switch its base type to radius.
     dimension.dxf.dimtype = (int(dimension.dxf.dimtype) & ~0x0F) | 4
-    dimension.dxf.text = f"4-R{geometry.relief_radius:.2f}"
+    dimension.dxf.text = f"4-R{format_dimension(geometry.relief_radius)}"
     dimension.dxf.text_midpoint = (text_midpoint[0], text_midpoint[1], 0.0)
     _set_dimension_actual_measurement(
         dimension,
@@ -3253,7 +3259,7 @@ def _apply_dual_r_form_geometry(
     keep_side_of_center: bool = False,
 ) -> None:
     center = (float(arc.dxf.center.x), float(arc.dxf.center.y))
-    label = f"R{float(radius):.2f}"
+    label = f"R{format_dimension(float(radius))}"
     angle_deg, arc_span = select_r_form_aligned_radial_placement(
         doc,
         doc.modelspace(),
@@ -3345,7 +3351,7 @@ def _add_dual_section_r_form_dimension(
         return None
     center = (float(arc.dxf.center.x), float(arc.dxf.center.y))
     start_angle = float(arc.dxf.start_angle) % 360.0
-    label = f"R{float(radius):.2f}"
+    label = f"R{format_dimension(float(radius))}"
     # Match archived dual-section radial text scale (~1.0-1.5 mm) rather than 3.5 mm side scale.
     dim = modelspace.add_radius_dim(
         center=center,
@@ -3454,7 +3460,7 @@ def _add_center_opening_dimension(modelspace: Any, geometry: Any):
         (geometry.opening_right_x, geometry.outer_top),
         (geometry.opening_left_x, dimension_y),
         (geometry.opening_right_x, dimension_y),
-        f"{geometry.center_opening:.2f}",
+        format_dimension(geometry.center_opening),
         (geometry.center_x - 1.2, dimension_y + 1.0),
         angle=0.0,
         layer=DIMENSION_LAYER,
@@ -4131,8 +4137,20 @@ def _dimension_is_in_dual_cross_section(dimension: Any) -> bool:
     return 3180.0 <= center_x <= 3290.0 and -230.0 <= center_y <= -70.0
 
 
+def _clearance_formula(base: float, clearance: float, raw: float, result: float) -> str:
+    """Show unrounded inputs and make any change to machining precision explicit."""
+    def exact(value: float) -> str:
+        number = Decimal(str(value))
+        return format(number, "f") if number.as_tuple().exponent < -2 else format_dimension(value)
+
+    formula = f"{exact(base)} + {exact(clearance)} = {exact(raw)}"
+    if raw != result:
+        formula += f" → {format_dimension(result)}"
+    return formula
+
+
 def _format_compact_decimal(value: float) -> str:
-    return f"{value:.2f}"
+    return format_dimension(value)
 
 
 def _text_matches_number(text: str, expected: float) -> bool:

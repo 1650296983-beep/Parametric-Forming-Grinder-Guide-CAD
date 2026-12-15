@@ -20,6 +20,7 @@ from .geometry import TileSection
 from .global_rules import (
     DIMENSION_POINT_BINDING_TOLERANCE,
     WHEEL_CUT_IN_RATIO,
+    format_dimension,
     wheel_notch_opening_limit,
 )
 from .machine_config import MachineConfig
@@ -493,12 +494,12 @@ def _dimension_role(
         not in_side_view
         and r_form is not None
         and dimension.dxf.hasattr("defpoint4")
-        and normalized.startswith(f"R{r_form:.2f}")
+        and normalized.startswith(f"R{format_dimension(r_form)}")
     ):
         return "R_form"
     if in_side_view and dimension.dxf.hasattr("defpoint4") and _close(measurement, machine.wheel_radius):
         return "wheel_radius"
-    if not in_side_view and _close(measurement, guide.guide_thickness) and normalized == f"{guide.guide_thickness:.2f}":
+    if not in_side_view and _close(measurement, guide.guide_thickness) and normalized == format_dimension(guide.guide_thickness):
         return "guide_thickness"
     if _close(measurement, _lower_wheel_crown_depth(profile, machine)):
         return "lower_wheel_crown_depth"

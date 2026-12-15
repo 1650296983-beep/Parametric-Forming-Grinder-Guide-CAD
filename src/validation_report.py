@@ -12,7 +12,7 @@ from .inspection import inspect_release_doc
 from .machine_config import MachineConfig
 from .global_rules import WHEEL_CUT_IN_RATIO
 from .groove_profile import LARGE_INNER_RADIUS_DIFFERENCE_THRESHOLD
-from .release_entity_audit import build_modelspace_parametric_duplicate_audit
+from .release_entity_audit import build_modelspace_parametric_duplicate_audit, release_geometry_digest
 from .spec_parser import BlockSpec, FinishedSpec
 from .side_view import build_side_view_geometry
 from .side_view_config import SideViewTemplateConfig
@@ -501,6 +501,7 @@ def build_validation_report_payload(
 
     return {
         "workflow": list(WORKFLOW_STEPS),
+        "release_geometry_sha256": release_geometry_digest(doc_for_audit) if release_allowed else None,
         "paths": {
             "debug_dxf": str(debug_dxf),
             "release_dxf": str(release_dxf),
@@ -535,6 +536,9 @@ def build_validation_report_payload(
                 ),
                 "base_thickness": guide.finished_thickness,
                 "thickness_clearance_mid": guide.thickness_clearance_mid_value,
+                "guide_thickness_raw": guide.guide_thickness_raw,
+                "machine_precision": 0.01,
+                "rounding": "round_half_up_to_0.01",
                 "result": guide.guide_thickness,
             },
             "relief": {
@@ -653,46 +657,21 @@ def _dual_spec_validation_payload(
             pre_grinding_width=expected_ref_nominal,
             finished_width=finished.chord_width,
         )
-        if uses_length_ref:
-            tol_upper = (
-                float(preform.length_tolerance_upper)
-                if preform.has_length_tolerance
-                else 0.0
-            )
-            tol_lower = (
-                float(preform.length_tolerance_lower)
-                if preform.has_length_tolerance
-                else 0.0
-            )
-            tol_ok = (
-                abs(guide.preform_tolerance.upper - tol_upper) <= 1e-9
-                and abs(guide.preform_tolerance.lower - tol_lower) <= 1e-9
-            )
-            preform_tol_payload = [
-                preform.length_tolerance_upper,
-                preform.length_tolerance_lower,
-            ]
-        else:
-            tol_ok = (
-                preform.has_width_tolerance
-                and abs(
-                    guide.preform_tolerance.upper - float(preform.width_tolerance_upper)
-                )
-                <= 1e-9
-                and abs(
-                    guide.preform_tolerance.lower - float(preform.width_tolerance_lower)
-                )
-                <= 1e-9
-            )
-            preform_tol_payload = [
-                preform.width_tolerance_upper,
-                preform.width_tolerance_lower,
-            ]
+        upper, lower = (
+            (preform.length_tolerance_upper, preform.length_tolerance_lower)
+            if uses_length_ref
+            else (preform.width_tolerance_upper, preform.width_tolerance_lower)
+        )
+        tol_ok = (
+            upper is not None and lower is not None
+            and abs(guide.preform_tolerance.upper - upper) <= 1e-9
+            and abs(guide.preform_tolerance.lower - lower) <= 1e-9
+        )
         add(
             "slot_width_uses_pre_grinding_tolerance",
             tol_ok,
             guide_tolerance=[guide.preform_tolerance.upper, guide.preform_tolerance.lower],
-            pre_grinding_tolerance=preform_tol_payload,
+            pre_grinding_tolerance=[upper, lower],
         )
         add(
             "guide_thickness_uses_pre_grinding_thickness",
